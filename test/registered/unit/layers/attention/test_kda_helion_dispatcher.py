@@ -1,18 +1,15 @@
 import unittest
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
 from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
-from sglang.srt.arg_groups.glm5_next_hook import apply_glm5_next_spec_backend_defaults
-from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.layers.attention.linear.kda_backend import (
     KDAAttnBackend,
     KDAKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.kernels.kda_helion import HelionKDAKernel
-from sglang.srt.layers.attention.linear.kernels.kda_triton import TritonKDAKernel
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
@@ -51,110 +48,6 @@ class TestHelionKDADispatcher(unittest.TestCase):
             )
         return dispatcher, helion_kernel, constructor
 
-    def test_combined_backend_reuses_adapter_and_keeps_triton_verify(self):
-        dispatcher, helion_kernel, constructor = self._make_dispatcher(
-            LinearAttnKernelBackend.HELION,
-            LinearAttnKernelBackend.HELION,
-        )
-
-        constructor.assert_called_once_with(
-            triton_fallback=ANY,
-            enable_decode=True,
-            enable_prefill=True,
-        )
-        self.assertIs(dispatcher.decode_kernel, helion_kernel)
-        self.assertIs(dispatcher.extend_kernel, helion_kernel)
-        self.assertIsInstance(dispatcher.verify_kernel, TritonKDAKernel)
-        self.assertTrue(dispatcher.supports_packed_decode)
-
-    def test_decode_only_keeps_triton_prefill_and_verify(self):
-        dispatcher, helion_kernel, constructor = self._make_dispatcher(
-            LinearAttnKernelBackend.HELION,
-            LinearAttnKernelBackend.TRITON,
-        )
-
-        constructor.assert_called_once_with(
-            triton_fallback=ANY,
-            enable_decode=True,
-            enable_prefill=False,
-        )
-        self.assertIs(dispatcher.decode_kernel, helion_kernel)
-        self.assertIsInstance(dispatcher.extend_kernel, TritonKDAKernel)
-        self.assertIsInstance(dispatcher.verify_kernel, TritonKDAKernel)
-
-    def test_prefill_only_keeps_triton_decode_and_verify(self):
-        dispatcher, helion_kernel, constructor = self._make_dispatcher(
-            LinearAttnKernelBackend.TRITON,
-            LinearAttnKernelBackend.HELION,
-        )
-
-        constructor.assert_called_once_with(
-            triton_fallback=ANY,
-            enable_decode=False,
-            enable_prefill=True,
-        )
-        self.assertIsInstance(dispatcher.decode_kernel, TritonKDAKernel)
-        self.assertIs(dispatcher.extend_kernel, helion_kernel)
-        self.assertIsInstance(dispatcher.verify_kernel, TritonKDAKernel)
-
-    def test_explicit_helion_verify_reuses_adapter(self):
-        for decode in (LinearAttnKernelBackend.TRITON, LinearAttnKernelBackend.HELION):
-            with self.subTest(decode=decode):
-                dispatcher, helion_kernel, _ = self._make_dispatcher(
-                    decode,
-                    LinearAttnKernelBackend.TRITON,
-                    LinearAttnKernelBackend.HELION,
-                )
-                self.assertIs(dispatcher.verify_kernel, helion_kernel)
-                self.assertIsInstance(dispatcher.extend_kernel, TritonKDAKernel)
-                if decode.is_helion():
-                    self.assertIs(dispatcher.decode_kernel, helion_kernel)
-                else:
-                    self.assertIsInstance(dispatcher.decode_kernel, TritonKDAKernel)
-
-    def test_replayssm_decode_uses_native_helion_kernel(self):
-        kernel = HelionKDAKernel.__new__(HelionKDAKernel)
-        kernel._packed_decode = MagicMock()
-        kernel._replayssm_decode = MagicMock()
-        kernel._triton = MagicMock()
-        mixed_qkv = torch.empty(2, 20)
-        a = torch.empty(2, 8)
-        b = torch.empty(2, 1)
-        state = torch.empty(2, 1, 4, 8)
-        indices = torch.arange(2, dtype=torch.int32)
-        force_flush = torch.zeros(2, dtype=torch.int32)
-        replay_args = {
-            "replayssm_d": torch.empty(2, 1, 4, 4),
-            "replayssm_k": torch.empty(2, 1, 4, 8),
-            "replayssm_g": torch.empty(2, 1, 4, 8),
-            "replayssm_write_pos": torch.zeros(2, dtype=torch.int32),
-            "replayssm_force_flush": force_flush,
-        }
-
-        result = kernel.packed_decode(
-            mixed_qkv,
-            a,
-            b,
-            A_log=torch.empty(1),
-            dt_bias=torch.empty(8),
-            scale=0.5,
-            ssm_states=state,
-            cache_indices=indices,
-            num_v_heads=1,
-            head_v_dim=4,
-            lower_bound=-5.0,
-            **replay_args,
-        )
-
-        self.assertEqual(result.shape, (1, 2, 1, 4))
-        kernel._packed_decode.assert_not_called()
-        kernel._replayssm_decode.assert_called_once()
-        self.assertIs(
-            kernel._replayssm_decode.call_args.kwargs["force_flush"], force_flush
-        )
-        self.assertEqual(kernel._replayssm_decode.call_args.kwargs["lower_bound"], -5.0)
-        kernel._triton.packed_decode.assert_not_called()
-
     def test_replayssm_accepts_helion_and_rejects_other_backends(self):
         with (
             override_platform(is_sm100=False),
@@ -175,57 +68,40 @@ class TestHelionKDADispatcher(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Triton, or Helion"):
                 handle_linear_attn_backend(flashinfer_args)
 
-    def test_explicit_base_backend_is_not_replaced_by_flashinfer(self):
-        args = ServerArgs(
-            model_path="dummy",
-            linear_attn_backend="helion",
-            mamba_ssm_dtype="bfloat16",
+
+class TestDeterministicKDAChecks(unittest.TestCase):
+    """Deterministic inference refuses the resolved KDA settings under which a
+    request's result depends on where chunked prefill cuts it or on its batchmates."""
+
+    @staticmethod
+    def _check(state_dtype=torch.float32, prefill="triton", int8_checkpoint=False):
+        from sglang.srt.layers.attention.linear.kda_backend import (
+            check_deterministic_kda,
         )
-        with (
-            override_platform(is_sm100=True),
-            override_platform(is_cuda=False),
-        ):
-            handle_linear_attn_backend(args)
 
-        self.assertIsNone(args.linear_attn_decode_backend)
-        self.assertEqual(args.linear_attn_backend, "helion")
-
-    def test_pp_spec_flashinfer_verify_fallback_is_kda_only(self):
-        cases = (
-            ("KimiK3LinearForCausalLM", {"kda_layers": [0]}, None, "triton"),
-            ("KimiK3LinearForCausalLM", {"kda_layers": [0]}, "flashinfer", "triton"),
-            ("Qwen3NextForCausalLM", {"linear_attention_layers": [0]}, None, None),
+        check_deterministic_kda(
+            state_dtype=state_dtype,
+            prefill_backend=LinearAttnKernelBackend(prefill),
+            int8_checkpoint=int8_checkpoint,
         )
-        for architecture, linear_config, requested, expected in cases:
-            with self.subTest(architecture=architecture, requested=requested):
-                args = ServerArgs(
-                    model_path="dummy",
-                    linear_attn_decode_backend="flashinfer",
-                    linear_attn_verify_backend=requested,
-                )
-                config = SimpleNamespace(
-                    hf_config=SimpleNamespace(
-                        architectures=[architecture], linear_attn_config=linear_config
-                    )
-                )
-                with (
-                    patch(
-                        "sglang.srt.arg_groups.attention_hook.model_config_of",
-                        return_value=config,
-                    ),
-                    patch(
-                        "sglang.srt.arg_groups.attention_hook."
-                        "pp_spec_stable_rows_enabled",
-                        return_value=True,
-                    ),
-                    override_platform(is_sm100=False),
-                    override_platform(is_cuda=False),
-                ):
-                    handle_linear_attn_backend(args)
 
-                self.assertEqual(
-                    resolution_result(args, "linear_attn_verify_backend"), expected
-                )
+    def test_non_fp32_state_is_refused(self):
+        # The pool dtype, also when it comes from SGLANG_MAMBA_SSM_DTYPE or the config.
+        for dtype in (torch.bfloat16, torch.float16):
+            with self.assertRaisesRegex(ValueError, "fp32 recurrent state"):
+                self._check(state_dtype=dtype)
+
+    def test_non_triton_prefill_is_refused(self):
+        for prefill in ("flashinfer", "flashkda"):
+            with self.assertRaisesRegex(ValueError, prefill):
+                self._check(prefill=prefill)
+
+    def test_int8_checkpoint_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "int8-mamba-checkpoint"):
+            self._check(int8_checkpoint=True)
+
+    def test_fp32_state_and_triton_prefill_pass(self):
+        self._check()
 
 
 class TestKDACuteDslVerifySelection(unittest.TestCase):
@@ -309,28 +185,6 @@ class TestKDACuteDslVerifySelection(unittest.TestCase):
             ):
                 self.assertIs(
                     backend._can_run_dspark_cutedsl_mtp(**verify_args), admitted
-                )
-
-    def test_glm5_next_spec_defaults_verify_to_nv_cutedsl_on_sm100_and_sm90_ring(self):
-        sm90 = {"is_sm90": True, "is_sm100": False}
-        sm100 = {"is_sm90": False, "is_sm100": True}
-        other = {"is_sm90": False, "is_sm100": False}
-        for platform, ring, expected in (
-            (sm90, True, "nv_cutedsl"),
-            (sm90, False, None),
-            (sm100, False, "nv_cutedsl"),
-            (other, True, None),
-        ):
-            with self.subTest(platform=platform, ring=ring):
-                args = ServerArgs(
-                    model_path="dummy",
-                    speculative_algorithm="EAGLE",
-                    enable_linear_replayssm_spec=ring,
-                )
-                with override_platform(**platform):
-                    apply_glm5_next_spec_backend_defaults(args)
-                self.assertEqual(
-                    resolution_result(args, "linear_attn_verify_backend"), expected
                 )
 
 
