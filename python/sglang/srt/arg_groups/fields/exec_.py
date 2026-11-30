@@ -335,7 +335,7 @@ class ExecKernel(msgspec.Struct):
     fp4_gemm_runner_backend: A[
         str,
         Arg(
-            help="Choose the runner backend for FP4 GEMM operations (NVFP4 on CUDA, Quark MXFP4 dense linear on ROCm). Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, triton on ROCm, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+), 'aiter' (ROCm gfx95 only; AITER CK/ASM MXFP4 GEMM with preshuffled weights, uses AITER's tuned a4w4 GEMM configs), 'triton' (ROCm only; AITER Triton MXFP4 GEMM fallback). ",
+            help="Choose the runner backend for NVFP4 GEMM operations. Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+). ",
             cli_name="--fp4-gemm-backend",
             choices=FP4_GEMM_RUNNER_BACKEND_CHOICES,
             resolvable=True,
@@ -905,8 +905,8 @@ class ExecComm(msgspec.Struct):
             help=(
                 "Enable FlashInfer allreduce fusion and choose backend. "
                 "Requires SM90 or SM10X NVIDIA GPUs. "
-                "When unspecified, supported MiMo configurations use cutedsl; "
-                "other supported models use auto. "
+                "When unspecified, it can be enabled automatically only on "
+                "SM10X for supported models; on SM90, fusion is opt-in. "
                 "'auto': choose mnnvl on Blackwell (SM100/SM103) systems "
                 "(single- and multi-node) and trtllm on SM90 single-node systems. "
                 "'trtllm': available on single-node systems only. "
@@ -1027,6 +1027,12 @@ class ExecMoe(msgspec.Struct):
             resolvable=True,
         ),
     ] = "auto"
+    # Recorded from the raw input: a backend resolved from auto, the
+    # quantization or a model default leaves it False.
+    _moe_runner_backend_explicitly_set: A[
+        Optional[bool],
+        Arg(no_cli=True),
+    ] = None
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
         "Choose the computation precision of flashinfer mxfp4 moe. "

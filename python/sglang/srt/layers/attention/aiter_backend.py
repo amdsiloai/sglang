@@ -20,6 +20,7 @@ from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_ragged_to_page_table_kernel,
     scatter_req_to_token_to_page_table_kernel,
 )
+from sglang.kernels.ops.attention.kv_gather_repeat import gather_repeat_kv_heads
 from sglang.kernels.ops.attention.kv_indices import (
     create_flashinfer_kv_indices_triton,
     create_flashmla_kv_indices_triton,
@@ -126,6 +127,14 @@ try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
     muse_verify_fly_gfx1250 = None
+
+try:
+    # Whether AITER's FP8 varlen prefill writes into a caller's output buffer.
+    _FP8_VARLEN_PREFILL_TAKES_OUT = (
+        "out" in inspect.signature(flash_attn_varlen_fp8_pertensor_func).parameters
+    )
+except NameError:
+    _FP8_VARLEN_PREFILL_TAKES_OUT = False
 
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
@@ -545,7 +554,7 @@ class ForwardMetadata:
     qo_indptr: torch.Tensor
     kv_last_page_len: torch.Tensor
     max_q_len: int
-    max_kv_len: Optional[int]
+    batch_max_kv_len: Optional[int]
     work_metadata: Optional[torch.Tensor] = None
     work_info_set: Optional[torch.Tensor] = None
     work_indptr: Optional[torch.Tensor] = None
@@ -655,6 +664,25 @@ def _aiter_fp8_asm_supports_gqa(num_q_heads: int, num_kv_heads: int) -> bool:
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
         return False
     return (num_q_heads // num_kv_heads) in _AITER_FP8_ASM_GQA_RATIOS
+
+
+def _aiter_fp8_asm_gqa_repeat(num_q_heads: int, num_kv_heads: int) -> int:
+    """KV-head repeat factor that maps an unsupported GQA ratio onto a supported
+    one (6 -> 2 with a factor of 3); 1 if no repeat is needed or none helps."""
+    if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
+        return 1
+    ratio = num_q_heads // num_kv_heads
+    if ratio in _AITER_FP8_ASM_GQA_RATIOS:
+        return 1
+    pow2 = ratio & -ratio
+    return ratio // pow2 if pow2 in _AITER_FP8_ASM_GQA_RATIOS else 1
+
+
+# Cap on the repeated K + V gather of one batch. The scheduler charges a shared
+# prefix once, but the gather copies it per request; above the cap the batch
+# takes the paged path. 2 GiB holds one 256K-token context at Qwen3.8-27B TP1
+# (4 KV heads x 3 x 256 B x 2 = 6 KiB per token).
+_FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES = 2 << 30
 
 
 # Cross-check the per-batch fast indices against the generic gather (syncs).
@@ -1820,7 +1848,7 @@ class AiterAttnBackend(AttentionBackend):
         bs: int,
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
-        max_kv_len: int,
+        batch_max_kv_len: int,
     ):
         """Build the 2D block page_table (+ SWA translation) that
         unified_attention needs for a plain extend/prefill batch. Mirrors the
@@ -1828,7 +1856,7 @@ class AiterAttnBackend(AttentionBackend):
         longest sequence since extend is never graph-captured."""
         device = seq_lens.device
         page_size = self.page_size
-        max_blocks = max((max_kv_len + page_size - 1) // page_size, 1)
+        max_blocks = max((batch_max_kv_len + page_size - 1) // page_size, 1)
 
         page_table = torch.zeros(bs, max_blocks, dtype=torch.int32, device=device)
 
@@ -1962,9 +1990,12 @@ class AiterAttnBackend(AttentionBackend):
             cu_seqlens_q = fm.qo_indptr
             assert page_table.ndim == 2 and cu_seqlens_q is not None
         else:
-            max_kv_len = int(forward_batch.seq_lens_cpu.max().item())
+            batch_max_kv_len = int(forward_batch.seq_lens_cpu.max().item())
             page_table, swa_page_table = self._build_extend_unified_page_table(
-                bs, forward_batch.seq_lens, forward_batch.req_pool_indices, max_kv_len
+                bs,
+                forward_batch.seq_lens,
+                forward_batch.req_pool_indices,
+                batch_max_kv_len,
             )
 
             # Build cu_seqlens_q from this batch's extend lengths. The standard
@@ -2236,6 +2267,79 @@ class AiterAttnBackend(AttentionBackend):
             cu_k = cu_k.to(torch.int32)
         fm.asm_ctx_tok_idx, fm.asm_ctx_cu_k = tok_idx, cu_k
         return tok_idx, cu_k
+
+    def _fp8_prefill_out_args(
+        self, forward_batch: ForwardBatch, layer: RadixAttention, num_tokens: int
+    ) -> dict:
+        """The attention output buffer (e.g. a breakable prefill CUDA graph's
+        static output) for the FP8 varlen prefill to write into, so the caller
+        skips copying the result into it."""
+        out = getattr(forward_batch, "_attn_output", None)
+        if (
+            out is None
+            or not _FP8_VARLEN_PREFILL_TAKES_OUT
+            or out.dtype != torch.bfloat16
+            or not out.is_contiguous()
+            or out.numel() != num_tokens * layer.tp_q_head_num * layer.v_head_dim
+        ):
+            return {}
+        return {"out": out.view(num_tokens, layer.tp_q_head_num, layer.v_head_dim)}
+
+    def _forward_extend_fp8_asm_gqa_repeat(
+        self,
+        q: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+        repeat: int,
+        bs0: int,
+        k_descale: torch.Tensor,
+        v_descale: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """fp8 ASM varlen prefill over the gathered paged KV with each KV head
+        repeated ``repeat`` times, for GQA ratios the kernel does not take.
+        Returns None when the batch has no usable gather indices or its gather
+        would exceed _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES."""
+        bs = forward_batch.batch_size
+        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
+        tok_idx, cu_k = self._asm_context_prefill_indices(
+            forward_batch, bs, k_cache.shape[0]
+        )
+        if tok_idx is None:
+            return None
+        num_kv_heads = layer.tp_k_head_num
+        head_dim = layer.qk_head_dim
+        gather_bytes = (
+            2 * tok_idx.numel() * num_kv_heads * repeat * head_dim
+        ) * k_cache.element_size()
+        if gather_bytes > _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES:
+            return None
+
+        def gather_and_repeat(cache: torch.Tensor) -> torch.Tensor:
+            # One pass over the already quantized cache: each context row is
+            # read once and written with its KV heads repeated.
+            return gather_repeat_kv_heads(
+                cache.view(-1, num_kv_heads, head_dim), tok_idx, repeat
+            )
+
+        q_fp8, q_scale = self._quantize_q_fp8(q)
+        o = flash_attn_varlen_fp8_pertensor_func(
+            q_fp8.view(-1, layer.tp_q_head_num, head_dim),
+            gather_and_repeat(k_cache),
+            gather_and_repeat(v_cache),
+            q_scale.reshape(1),
+            k_descale.reshape(1),
+            v_descale.reshape(1),
+            self.forward_metadata.qo_indptr[:bs0],
+            cu_k,
+            self.forward_metadata.max_q_len,
+            int(self.forward_metadata.max_kv_len),
+            softmax_scale=layer.scaling,
+            causal=True,
+            **self._fp8_prefill_out_args(forward_batch, layer, q_fp8.shape[0]),
+        )
+        if o.dtype != self.input_dtype:
+            o = o.to(self.input_dtype)
+        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _set_uniform_qo_indptr(
         self, bs: int, tokens_per_req: int, device: torch.device
@@ -2990,7 +3094,7 @@ class AiterAttnBackend(AttentionBackend):
         qo_indptr = None
         kv_last_page_len = None
         max_q_len = None
-        max_kv_len = None
+        batch_max_kv_len = None
 
         work_metadata = None
         work_indptr = None
@@ -3007,7 +3111,7 @@ class AiterAttnBackend(AttentionBackend):
         # Absent under the sync-free path (needs_cpu_seq_lens=False); unified
         # verify sizes from its page table instead.
         if forward_batch.seq_lens_cpu is not None:
-            max_kv_len = forward_batch.seq_lens_cpu.max().item()
+            batch_max_kv_len = forward_batch.seq_lens_cpu.max().item()
 
         # dcp metadata
         local_kv_lens = None
@@ -3051,11 +3155,11 @@ class AiterAttnBackend(AttentionBackend):
                 else:
                     max_q_len = 1
                     kv_indices = torch.zeros(
-                        bs, max_kv_len, dtype=torch.int32, device=self.device
+                        bs, batch_max_kv_len, dtype=torch.int32, device=self.device
                     )
 
                     create_flashmla_kv_indices_triton[
-                        (bs, get_num_kv_index_blocks_flashmla(max_kv_len, 1))
+                        (bs, get_num_kv_index_blocks_flashmla(batch_max_kv_len, 1))
                     ](
                         self.req_to_token,
                         forward_batch.req_pool_indices,
@@ -3063,7 +3167,7 @@ class AiterAttnBackend(AttentionBackend):
                         None,
                         kv_indices,
                         self.req_to_token.stride(0),
-                        max_kv_len,
+                        batch_max_kv_len,
                         1,
                     )
 
@@ -3104,8 +3208,10 @@ class AiterAttnBackend(AttentionBackend):
                     triton_mla_tables = triton_mla_block_tables(
                         req_to_token=self.req_to_token,
                         req_pool_indices=forward_batch.req_pool_indices[:bs],
-                        max_kv_len=(
-                            self.max_kv_len if max_kv_len is None else max_kv_len
+                        batch_max_kv_len=(
+                            self.max_kv_len
+                            if batch_max_kv_len is None
+                            else batch_max_kv_len
                         ),
                         page_size=self.page_size,
                     )
@@ -3152,7 +3258,7 @@ class AiterAttnBackend(AttentionBackend):
                 qo_indptr,
                 kv_last_page_len,
                 max_q_len,
-                max_kv_len,
+                batch_max_kv_len,
                 work_metadata=work_metadata,
                 work_info_set=work_info_set,
                 work_indptr=work_indptr,
@@ -3164,7 +3270,7 @@ class AiterAttnBackend(AttentionBackend):
                 swa_page_table=swa_page_table,
                 swa_out_cache_loc=swa_out_cache_loc,
                 decode_num_partitions=(
-                    self._partitions_for_max_seq_len(max_kv_len)
+                    self._partitions_for_max_seq_len(batch_max_kv_len)
                     if spec_info is None
                     else None
                 ),
@@ -3256,24 +3362,24 @@ class AiterAttnBackend(AttentionBackend):
                 )
                 # CK fallback: publish this step's short qo_indptr into the
                 # shared buffer (prompt extend left it at the prompt length),
-                # set max_kv_len, and pad the page ids the kernel over-reads.
+                # set batch_max_kv_len, and pad the page ids the kernel over-reads.
                 kv_indices = _pad_mha_prefill_kv_indices(kv_indices)
                 n_qo = qo_indptr.shape[0]
                 self.qo_indptr[:n_qo].copy_(qo_indptr)
                 qo_indptr = self.qo_indptr[:n_qo]
-                # Reuse the guarded max_kv_len computed above: it is None on the
+                # Reuse the guarded batch_max_kv_len computed above: it is None on the
                 # sync-free path (e.g. Muse), where seq_lens_cpu is absent and
                 # the unified draft-extend path sizes from its page table. A bare
                 # seq_lens_cpu.max() here would raise before that path runs.
-                if max_kv_len is not None:
-                    max_kv_len = int(max_kv_len)
+                if batch_max_kv_len is not None:
+                    batch_max_kv_len = int(batch_max_kv_len)
                 self.forward_metadata = ForwardMetadata(
                     kv_indptr,
                     kv_indices,
                     qo_indptr,
                     None,
                     forward_batch.spec_info.num_tokens_per_req,
-                    max_kv_len,
+                    batch_max_kv_len,
                 )
         elif forward_batch.forward_mode.is_target_verify():
             if self.use_mla:
@@ -3331,7 +3437,7 @@ class AiterAttnBackend(AttentionBackend):
                         bs,
                         draft_num,
                         self._dcp_max_local_kv_len(
-                            max_kv_len + (draft_num if use_asm_cprr_verify else 0)
+                            batch_max_kv_len + (draft_num if use_asm_cprr_verify else 0)
                         ),
                     )
 
@@ -3438,7 +3544,7 @@ class AiterAttnBackend(AttentionBackend):
                             draft_num,
                         )
                     )
-                    max_kv_len = page_table.shape[1] * self.page_size
+                    batch_max_kv_len = page_table.shape[1] * self.page_size
                     verify_seqlen_k = (
                         forward_batch.seq_lens[:bs] + draft_num
                         if self.muse_reuse_verify_lengths
@@ -3450,7 +3556,7 @@ class AiterAttnBackend(AttentionBackend):
                         qo_indptr,
                         None,
                         max_q_len,
-                        max_kv_len,
+                        batch_max_kv_len,
                         max_extend_len=max_q_len,
                         swa_page_table=swa_page_table,
                         swa_out_cache_loc=swa_out_cache_loc,
@@ -3546,7 +3652,7 @@ class AiterAttnBackend(AttentionBackend):
                     qo_indptr,
                     self.kv_last_page_len[:bs],
                     max_q_len,
-                    self.mla_indices_updater_prefill.max_kv_len,
+                    self.mla_indices_updater_prefill.batch_max_kv_len,
                     prefill_ps_metadata=prefill_ps_metadata,
                 )
             else:
@@ -3565,8 +3671,10 @@ class AiterAttnBackend(AttentionBackend):
                     # CK's 3D fallback treats every token as a one-token page.
                     # Preserve the configured paging for its 4D KV path so
                     # BUFFER_LOAD and unified_attention use the same blocks.
-                    max_kv_len = forward_batch.seq_lens_cpu.max().item()
-                    max_blocks = (max_kv_len + self.page_size - 1) // self.page_size
+                    batch_max_kv_len = forward_batch.seq_lens_cpu.max().item()
+                    max_blocks = (
+                        batch_max_kv_len + self.page_size - 1
+                    ) // self.page_size
                     kv_indices, swa_page_table = (
                         self._build_unified_page_table_from_ragged(
                             kv_indices,
@@ -3986,7 +4094,7 @@ class AiterAttnBackend(AttentionBackend):
         triton_mla_tables = triton_mla_seqused_k = None
         # Unified verify never reads this host max (replay sizes from
         # self.max_kv_len); torch.max(seq_lens).item() would sync every replay.
-        max_kv_len = (
+        batch_max_kv_len = (
             seq_lens_cpu.max().item()
             if seq_lens_cpu is not None
             else None
@@ -4045,7 +4153,7 @@ class AiterAttnBackend(AttentionBackend):
                     elif self.use_sliding_window_kv_pool and self.page_size > 1:
                         # Both block tables in one launch (the gather / translate / stride / divide sequence
                         # below is ~14 kernels between decode replays); each row fills its own seq_len's blocks.
-                        max_blocks = triton.cdiv(max_kv_len, self.page_size)
+                        max_blocks = triton.cdiv(batch_max_kv_len, self.page_size)
                         scatter_req_to_token_to_page_table_kernel[
                             (bs, triton.cdiv(max(max_blocks, 1), 1024))
                         ](
@@ -4064,7 +4172,7 @@ class AiterAttnBackend(AttentionBackend):
                         )
                     else:
                         page_indices = self.req_to_token[
-                            req_pool_indices[:bs], :max_kv_len
+                            req_pool_indices[:bs], :batch_max_kv_len
                         ]
 
                         if self.use_sliding_window_kv_pool:
@@ -4106,12 +4214,12 @@ class AiterAttnBackend(AttentionBackend):
                 max_q_len = 1
 
                 if self._uses_aiter_triton_mla_decode(forward_mode, spec_info):
-                    # Columns past max_kv_len keep stale ids the kernel never reads.
+                    # Columns past batch_max_kv_len keep stale ids the kernel never reads.
                     triton_mla_tables = self.cuda_graph_triton_mla_block_tables[:bs]
                     tables = triton_mla_block_tables(
                         req_to_token=self.req_to_token,
                         req_pool_indices=req_pool_indices[:bs],
-                        max_kv_len=max_kv_len,
+                        batch_max_kv_len=batch_max_kv_len,
                         page_size=self.page_size,
                     )
                     triton_mla_tables[:, : tables.shape[1]].copy_(tables)
@@ -4153,7 +4261,7 @@ class AiterAttnBackend(AttentionBackend):
                 qo_indptr,
                 kv_last_page_len,
                 max_q_len,
-                max_kv_len,
+                batch_max_kv_len,
                 work_metadata=work_metadata,
                 work_info_set=work_info_set,
                 work_indptr=work_indptr,
@@ -4321,7 +4429,7 @@ class AiterAttnBackend(AttentionBackend):
                     qo_indptr,
                     kv_last_page_len,
                     max_q_len,
-                    max_kv_len,
+                    batch_max_kv_len,
                     work_metadata=work_metadata,
                     work_info_set=work_info_set,
                     work_indptr=work_indptr,
@@ -4399,7 +4507,7 @@ class AiterAttnBackend(AttentionBackend):
                         qo_indptr,
                         kv_last_page_len,
                         max_q_len,
-                        max_kv_len,
+                        batch_max_kv_len,
                         custom_mask=custom_mask,
                         mask_indptr=mask_indptr,
                         max_extend_len=max_q_len,
@@ -4466,7 +4574,7 @@ class AiterAttnBackend(AttentionBackend):
                 qo_indptr,
                 kv_last_page_len,
                 max_q_len,
-                max_kv_len,
+                batch_max_kv_len,
                 work_metadata=work_metadata,
                 work_info_set=work_info_set,
                 work_indptr=work_indptr,
@@ -4892,7 +5000,7 @@ class AiterAttnBackend(AttentionBackend):
 
         if self.use_mla:
             max_q_len = self.forward_metadata.max_q_len
-            max_kv_len = self.forward_metadata.max_kv_len
+            batch_max_kv_len = self.forward_metadata.batch_max_kv_len
             kv_indptr = self.forward_metadata.kv_indptr
             kv_indices = self.forward_metadata.kv_indices
             qo_indptr = self.forward_metadata.qo_indptr
@@ -4930,7 +5038,7 @@ class AiterAttnBackend(AttentionBackend):
                         qo_indptr,
                         forward_batch.attn_dcp_metadata.dcp_kv_indptr,
                         max_q_len,
-                        max_kv_len,
+                        batch_max_kv_len,
                         softmax_scale=layer.scaling,
                         causal=True,
                     )
@@ -5018,7 +5126,7 @@ class AiterAttnBackend(AttentionBackend):
                             qo_indptr,
                             kv_indptr,
                             max_q_len,
-                            max_kv_len,
+                            batch_max_kv_len,
                             softmax_scale=layer.scaling,
                             causal=True,
                         )
@@ -5210,7 +5318,7 @@ class AiterAttnBackend(AttentionBackend):
                 ):
                     k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
                     page_table = self.forward_metadata.kv_indices
-                    max_kv_len = page_table.shape[1] * self.page_size
+                    batch_max_kv_len = page_table.shape[1] * self.page_size
 
                     window_size = (-1, -1)
 
@@ -5243,7 +5351,7 @@ class AiterAttnBackend(AttentionBackend):
                     use_unified_attention_3d_mtp = (
                         _muse_gfx95_like()
                         and 1 < self.forward_metadata.max_q_len <= 4
-                        and max_kv_len > 512
+                        and batch_max_kv_len > 512
                         and (
                             num_queries_per_kv == 16
                             or (
@@ -5284,7 +5392,7 @@ class AiterAttnBackend(AttentionBackend):
                             cu_seqlens_q=self.forward_metadata.qo_indptr,
                             seqused_k=seqused_k,
                             max_seqlen_q=self.forward_metadata.max_q_len,
-                            max_seqlen_k=max_kv_len,
+                            max_seqlen_k=batch_max_kv_len,
                             softmax_scale=layer.scaling,
                             block_table=page_table,
                             k_descale=k_descale,
@@ -5344,7 +5452,7 @@ class AiterAttnBackend(AttentionBackend):
                         cu_seqlens_q=self.forward_metadata.qo_indptr,
                         seqused_k=seqused_k,
                         max_seqlen_q=self.forward_metadata.max_q_len,
-                        max_seqlen_k=max_kv_len,
+                        max_seqlen_k=batch_max_kv_len,
                         softmax_scale=layer.scaling,
                         causal=True,
                         window_size=window_size,
@@ -5523,7 +5631,7 @@ class AiterAttnBackend(AttentionBackend):
                     layer.tp_q_head_num, layer.tp_k_head_num
                 )
                 and not self.kv_cache_is_vectorized_5d
-                and self.forward_metadata.max_kv_len is not None
+                and self.forward_metadata.batch_max_kv_len is not None
             ):
                 k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
                 tok_idx, cu_k = self._asm_context_prefill_indices(
@@ -5553,7 +5661,7 @@ class AiterAttnBackend(AttentionBackend):
                         self.forward_metadata.qo_indptr[:bs0],
                         cu_k,
                         self.forward_metadata.max_q_len,
-                        int(self.forward_metadata.max_kv_len),
+                        int(self.forward_metadata.batch_max_kv_len),
                         softmax_scale=layer.scaling,
                         causal=True,
                     )
@@ -5588,7 +5696,7 @@ class AiterAttnBackend(AttentionBackend):
                     layer.tp_q_head_num, layer.tp_k_head_num
                 )
                 and not self.kv_cache_is_vectorized_5d
-                and self.forward_metadata.max_kv_len is not None
+                and self.forward_metadata.batch_max_kv_len is not None
                 and not paged_asm_available
             ):
                 bs = forward_batch.batch_size
@@ -5625,7 +5733,7 @@ class AiterAttnBackend(AttentionBackend):
                         self.forward_metadata.qo_indptr[:bs0],
                         cu_k,
                         self.forward_metadata.max_q_len,
-                        int(self.forward_metadata.max_kv_len),
+                        int(self.forward_metadata.batch_max_kv_len),
                         softmax_scale=layer.scaling,
                         causal=True,
                     )
@@ -5671,6 +5779,36 @@ class AiterAttnBackend(AttentionBackend):
                 if o.dtype != self.input_dtype:
                     o = o.to(self.input_dtype)
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+
+            # The two hd256 ASM branches above need a GQA ratio the kernel takes.
+            # For other ratios (Qwen3.8-27B: 24/4 = 6) repeat the KV heads instead
+            # of falling through to unified attention or CK batch prefill.
+            gqa_repeat = _aiter_fp8_asm_gqa_repeat(
+                layer.tp_q_head_num, layer.tp_k_head_num
+            )
+            if (
+                gqa_repeat > 1
+                and is_gfx95_supported()
+                and forward_batch.forward_mode.is_extend()
+                and not forward_batch.forward_mode.is_target_verify()
+                and not forward_batch.forward_mode.is_draft_extend_v2()
+                and forward_batch.spec_info is None
+                and not layer.is_cross_attention
+                and window_size == (-1, -1)
+                and sinks is None
+                and self.logits_soft_cap == 0.0
+                and layer.qk_head_dim == layer.v_head_dim == 256
+                and layer.tp_k_head_num == layer.tp_v_head_num
+                and self.kv_cache_dtype == fp8_dtype
+                and not self.kv_cache_is_vectorized_5d
+                and not self.use_sliding_window_kv_pool
+                and self.forward_metadata.max_kv_len is not None
+            ):
+                o = self._forward_extend_fp8_asm_gqa_repeat(
+                    q, layer, forward_batch, gqa_repeat, bs0, k_descale, v_descale
+                )
+                if o is not None:
+                    return o
 
             if self.kv_cache_is_vectorized_5d:
                 return forward_extend_vectorized_5d(
@@ -5781,7 +5919,7 @@ class AiterAttnBackend(AttentionBackend):
                 kv_indptr_arg,
                 page_table,
                 max_q_len,
-                self.forward_metadata.max_kv_len,
+                self.forward_metadata.batch_max_kv_len,
                 softmax_scale=layer.scaling,
                 causal=True,
                 logits_soft_cap=self.logits_soft_cap,
@@ -5944,7 +6082,7 @@ class AiterAttnBackend(AttentionBackend):
                     if self.forward_metadata.swa_page_table is not None:
                         page_table = self.forward_metadata.swa_page_table
 
-                max_kv_len = page_table.shape[1] * self.page_size
+                batch_max_kv_len = page_table.shape[1] * self.page_size
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
                 # verify kernel (in-kernel tail alignment; static shapes, so
                 # the path is cuda-graph capture safe). Must run BEFORE the
@@ -5968,7 +6106,7 @@ class AiterAttnBackend(AttentionBackend):
                         ),
                         out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                         seqused_k=forward_batch.seq_lens,
-                        max_seqlen_k=max_kv_len,
+                        max_seqlen_k=batch_max_kv_len,
                         softmax_scale=layer.scaling,
                         block_table=page_table,
                         k_descale=k_descale,
@@ -6029,7 +6167,7 @@ class AiterAttnBackend(AttentionBackend):
                     cu_seqlens_q=self.forward_metadata.qo_indptr,
                     seqused_k=forward_batch.seq_lens,
                     max_seqlen_q=self.forward_metadata.max_q_len,
-                    max_seqlen_k=max_kv_len,
+                    max_seqlen_k=batch_max_kv_len,
                     softmax_scale=layer.scaling,
                     causal=True,
                     window_size=window_size,
@@ -6185,7 +6323,7 @@ class AiterMlaIndicesUpdaterPrefill:
         self.kv_indices = None
         self.qo_indptr = None
         self.max_q_len = 0
-        self.max_kv_len = 0
+        self.batch_max_kv_len = 0
 
     def update(
         self,
@@ -6194,7 +6332,7 @@ class AiterMlaIndicesUpdaterPrefill:
         kv_lens_sum: int,
         extend_lens: torch.Tensor,
         max_q_len: int,
-        max_kv_len: int,
+        batch_max_kv_len: int,
         spec_info: Optional[SpecInput],
         *,
         plan: IterationIds,
@@ -6209,7 +6347,7 @@ class AiterMlaIndicesUpdaterPrefill:
         kv_lens_sum: int,
         extend_lens: torch.Tensor,
         max_q_len: int,
-        max_kv_len: int,
+        batch_max_kv_len: int,
         spec_info: Optional[SpecInput],
         *,
         plan: IterationIds,
@@ -6255,7 +6393,7 @@ class AiterMlaIndicesUpdaterPrefill:
         self.kv_indices = kv_indices
         self.qo_indptr = qo_indptr
         self.max_q_len = max_q_len
-        self.max_kv_len = max_kv_len
+        self.batch_max_kv_len = batch_max_kv_len
 
 
 class AiterMultiStepDraftBackend:
