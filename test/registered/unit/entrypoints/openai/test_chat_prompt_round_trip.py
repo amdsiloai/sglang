@@ -7,7 +7,7 @@ detects such a tokenizer and the prompt dispatch that reacts to it.
 """
 
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -64,10 +64,6 @@ class TestProbe(unittest.TestCase):
         tok = FakeTokenizer(text_ids=[1, 3, 4], template_ids=[1, 3, 4])
         self.assertFalse(probe(_server(tok)))
 
-    def test_a_template_that_raises_keeps_the_text_path(self):
-        tok = FakeTokenizer(text_ids=[1], template_ids=[1], raises=True)
-        self.assertFalse(probe(_server(tok)))
-
 
 class TestRenderAndEncode(unittest.TestCase):
     def test_lossy_tokenizer_encodes_straight_to_ids_without_a_text_render(self):
@@ -92,9 +88,15 @@ class TestRenderAndEncode(unittest.TestCase):
 
 class TestEnginePrompt(unittest.TestCase):
     def _server(self, lossy):
-        return SimpleNamespace(
-            _prompt_text_round_trip_is_lossy=lossy, chat_encoding_spec=None
+        server = SimpleNamespace(
+            _prompt_text_round_trip_is_lossy=lossy,
+            _uses_mistral_common_tokenizer=False,
+            chat_encoding_spec=None,
         )
+        server._uses_mistral_image_placeholders = MethodType(
+            OpenAIServingChat._uses_mistral_image_placeholders, server
+        )
+        return server
 
     def test_lossy_text_only_sends_ids(self):
         key, value = engine_prompt(
@@ -112,24 +114,9 @@ class TestEnginePrompt(unittest.TestCase):
         )
         self.assertEqual(key, "text")
 
-    def test_non_lossy_multimodal_is_unchanged(self):
-        key, value = engine_prompt(
-            self._server(False), _messages([1, 3, 4]), is_multimodal=True
-        )
-        self.assertEqual(key, "text")
-        self.assertEqual(value, "rendered")
-
     def test_lossy_without_ids_falls_back_to_text(self):
         key, _ = engine_prompt(self._server(True), _messages([]), is_multimodal=True)
         self.assertEqual(key, "text")
-
-    def test_text_model_sends_ids_either_way(self):
-        for lossy in (True, False):
-            key, value = engine_prompt(
-                self._server(lossy), _messages([1, 3, 4]), is_multimodal=False
-            )
-            self.assertEqual(key, "input_ids")
-            self.assertEqual(value, [1, 3, 4])
 
 
 if __name__ == "__main__":

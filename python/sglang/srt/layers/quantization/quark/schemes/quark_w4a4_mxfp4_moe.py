@@ -274,8 +274,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         self.static_input_scales = not self.input_quant.get("is_dynamic")
         self.with_bias = False
-        # Set per layer by create_moe_runner.
-        self._aiter_stage2_fp8 = False
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1243,22 +1241,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             self.runner = MoeRunner(moe_runner_backend, moe_runner_config)
             self._owns_moe_runner = True
             self._owns_moe_weight_layout = True
-            # A speculative draft's MoE keeps the default stage 2.
-            self._aiter_stage2_fp8 = (
-                _is_gfx95
-                and envs.SGLANG_AITER_MOE_STAGE2_FP8.get()
-                and not layer.is_draft
-            )
-            if self._aiter_stage2_fp8:
-                from sglang.srt.layers.moe.moe_runner.aiter import (
-                    _aiter_fused_moe_supports_stage2_fp8,
-                )
-
-                if not _aiter_fused_moe_supports_stage2_fp8():
-                    raise RuntimeError(
-                        "SGLANG_AITER_MOE_STAGE2_FP8=1 needs an AITER build whose "
-                        "aiter.fused_moe accepts stage2_fp8."
-                    )
         else:
             raise NotImplementedError(
                 "Quark MXFP4 MoE currently requires the AITER runner; "
@@ -1300,18 +1282,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             # Quark checkpoints store gate and up projections as separate
             # contiguous row ranges. Keep that ordering for correctness.
             _fused_moe_kwargs = {"gate_mode": GateMode.SEPARATED.value}
-            if self._aiter_stage2_fp8:
-                _fused_moe_kwargs["stage2_fp8"] = True
         else:
             _fused_moe_kwargs = None
-
-        swiglu_oai_limit = aiter_swiglu_oai_limit(self.moe_runner_config)
-        # The pad rows are zero-filled, so computing them is exact; declaring them
-        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
-        # layout (ROCm/aiter#3862).
-        intermediate_pad = (
-            0 if swiglu_oai_limit is not None else getattr(layer, "intermediate_pad", 0)
-        )
 
         quant_info = AiterMoeQuantInfo(
             w13_weight=w13_weight,
@@ -1321,9 +1293,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_scale=layer.w2_weight_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
-            intermediate_pad=intermediate_pad,
+            intermediate_pad=getattr(layer, "intermediate_pad", 0),
             swiglu_limit=(
-                swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
+                aiter_swiglu_oai_limit(self.moe_runner_config)
+                or self.moe_runner_config.swiglu_limit
+                or 0.0
             ),
             fused_moe_kwargs=_fused_moe_kwargs,
         )

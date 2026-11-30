@@ -1754,6 +1754,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         weight_block_size: Optional[List[int]] = None,
         w2_weight_block_size: Optional[List[int]] = None,
         allow_fp8_blockwise_tail: bool = False,
+        is_aiter_moe: Optional[bool] = None,
         **extra_weight_attrs,
     ):
         """
@@ -1766,10 +1767,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         tp_size = layer.moe_tp_size
         w13_num_shards = 2 if layer.moe_runner_config.is_gated else 1
+        # Whether the experts are laid out (padded) for AITER's MoE runner.
+        if is_aiter_moe is None:
+            is_aiter_moe = _use_aiter
 
         w13_up_dim, w2_up_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
-            is_aiter_moe=_use_aiter,
+            is_aiter_moe=is_aiter_moe,
             is_concat=layer.moe_runner_config.is_gated,
             is_packed=False,
         )
@@ -1783,9 +1787,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if block_quant:
             block_n, block_k = weight_block_size[0], w2_weight_block_size[1]
 
-            padding_size = get_moe_padding_size(_use_aiter)
+            padding_size = get_moe_padding_size(is_aiter_moe)
             if not (
-                (_use_aiter and padding_size == block_n == block_k)
+                (is_aiter_moe and padding_size == block_n == block_k)
                 or allow_fp8_blockwise_tail
             ):
                 # NOTE(HandH1998): To ensure proper alignment of the block-wise quantization scales, the output_size of the weights for both the gate and up layers must be divisible by block_n.
@@ -2083,6 +2087,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             weight_block_size=self.weight_block_size,
             w2_weight_block_size=self.w2_weight_block_size,
             allow_fp8_blockwise_tail=self._supports_blockwise_fp8_tail(layer),
+            is_aiter_moe=self._lays_out_experts_for_aiter(
+                intermediate_size_per_partition
+            ),
             **extra_weight_attrs,
         )
 
@@ -2174,14 +2181,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
             # AMD FP4 experts: use aiter's native MXFP4 MoE path.
             elif not self.dequant_fp4_to_fp8:
-                requires_interleave_default = (
-                    _is_gfx1250_supported
-                    or getattr(layer, "fp8_activations", None) is not None
-                )
-                if envs.SGLANG_USE_AITER_MOE_GU_ITLV.is_set():
-                    gu_intv = envs.SGLANG_USE_AITER_MOE_GU_ITLV.get()
-                else:
-                    gu_intv = requires_interleave_default
+                gu_intv = envs.SGLANG_USE_AITER_MOE_GU_ITLV.get()
                 fp4_weight_dtype = _require_fp4_dtype()
 
                 # DeepSeek V4 MoE is implemented by the FlyDSL kernel, which supports
@@ -2309,8 +2309,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                         )
                 layer.w13_weight.is_shuffled = is_shuffled
                 layer.w2_weight.is_shuffled = is_shuffled
-                if is_shuffled:
-                    layer._aiter_gate_up_interleaved = bool(gu_intv)
                 if get_moe_a2a_backend().is_megamoe():
                     from sglang.srt.layers.moe.mega_moe import (
                         build_mega_moe_experts_weights,
@@ -3245,18 +3243,56 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             )
             torch.cuda.empty_cache()
 
+    def _lays_out_experts_for_aiter(self, intermediate_size_per_partition: int) -> bool:
+        """Whether the experts are padded for AITER's MoE: not when deterministic mode
+        moves block-FP8 experts to Triton. Triton reads the gate and up halves on the
+        scale grid unpadded, so a shard whose width is off the w13 grid even after TP
+        refinement (192 wide with 128 x 128 blocks at TP1, which only AITER's padded
+        layout serves) is refused at startup."""
+        if not _use_aiter:
+            return False
+        if not self._deterministic_fp8_experts_on_triton():
+            return True
+        block_n = self.weight_block_size[0]
+        if intermediate_size_per_partition % block_n != 0:
+            raise ValueError(
+                "Deterministic inference runs block-FP8 MoE experts through the "
+                "Triton runner on ROCm, which needs the expert width per GPU "
+                f"({intermediate_size_per_partition}) to be a multiple of the "
+                f"weight scale block ({block_n}); this checkpoint is served only by "
+                "AITER's padded layout. Use a TP size that splits the experts on the "
+                "block grid, or drop --enable-deterministic-inference."
+            )
+        return False
+
     def _deterministic_fp8_experts_on_triton(self) -> bool:
-        """Deterministic mode runs FP8 experts through the Triton runner on ROCm: with
-        AITER's FP8 MoE a token's result depends on its batch, while the Triton runner
-        uses one fixed config in deterministic mode."""
+        """Deterministic mode runs block-FP8 experts through the Triton runner on ROCm:
+        with AITER's FP8 MoE a token's result depends on its batch, while the Triton
+        runner uses one fixed config in deterministic mode. Only when the runner is
+        auto and AITER would take the layer, with the standard dispatcher; other
+        dispatchers have no Triton adapter and are refused at startup."""
         from sglang.srt.runtime_context import get_exec
 
-        return (
-            get_exec().deterministic.enable_deterministic_inference
+        if not (
+            _is_hip
+            and _use_aiter
+            and get_exec().deterministic.enable_deterministic_inference
+            and get_moe_runner_backend().is_auto()
+            and self.block_quant
             and not self.is_fp4_expert
             and not self.use_mxfp8
             and not _use_hip_int4
-        )
+        ):
+            return False
+        a2a_backend = get_moe_a2a_backend()
+        if not a2a_backend.is_none():
+            raise ValueError(
+                "Deterministic inference runs block-FP8 MoE experts through the "
+                "Triton runner on ROCm, which needs the standard token dispatcher, "
+                f"but --moe-a2a-backend is {a2a_backend.value}. Drop "
+                "--moe-a2a-backend or --enable-deterministic-inference."
+            )
+        return True
 
     def _resolve_moe_runner_backend(self) -> MoeRunnerBackend:
         moe_runner_backend = get_moe_runner_backend()
@@ -3789,7 +3825,10 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
         fused_moe_kwargs = None
         gate_up_interleaved = getattr(layer, "_aiter_gate_up_interleaved", None)
-        if self.is_fp4_expert and gate_up_interleaved is not None:
+        if (
+            gate_up_interleaved is not None
+            and (self.moe_runner_config.swiglu_limit or 0.0) > 0
+        ):
             from aiter.ops.flydsl.moe_common import GateMode
 
             fused_moe_kwargs = {
@@ -3799,10 +3838,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                     else GateMode.SEPARATED.value
                 )
             }
-
-        fp8_activations = getattr(layer, "fp8_activations", None)
-        if fp8_activations is None:
-            fp8_activations = _is_shuffle_moe_mxfp4 and gate_up_interleaved is True
 
         return AiterMoeQuantInfo(
             w13_weight=w13_weight,
@@ -3814,7 +3849,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             swiglu_limit=self.moe_runner_config.swiglu_limit or 0.0,
             hidden_pad=getattr(layer, "hidden_pad", 0),
             intermediate_pad=getattr(layer, "intermediate_pad", 0),
-            fp8_activations=self.is_fp4_expert and fp8_activations,
+            fp8_activations=(
+                self.is_fp4_expert and getattr(layer, "fp8_activations", False)
+            ),
             fused_moe_kwargs=fused_moe_kwargs,
         )
 

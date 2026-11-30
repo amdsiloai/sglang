@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import inspect
 import logging
 from types import SimpleNamespace
@@ -67,6 +68,7 @@ from sglang.srt.layers.dp_attention import (
 )
 from sglang.srt.layers.logits_processor import (
     VERIFY_FULL_LOGITS,
+    VERIFY_LOGITS_VARIANTS,
     VERIFY_VOCAB_SHARDS,
     LogitsProcessor,
     LogitsProcessorOutput,
@@ -98,8 +100,10 @@ from sglang.srt.model_executor.runner.early_verify_metadata import (
     VerifyInputSources,
 )
 from sglang.srt.model_executor.runner.flashinfer_autotune import (
+    capture_with_flashinfer_replay,
     flashinfer_tactics_cache_for_persistence,
     maybe_flashinfer_autotune_speculative_draft,
+    uses_flashinfer_capture_replay,
 )
 from sglang.srt.model_executor.runner.metadata_glue_graph import MetadataGlueGraph
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
@@ -450,8 +454,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     tokens_per_request=self.captured_req_width,
                 )
             )
-        # A sharded-verify target captures the logits formats its consumer asked for
-        # (both by default); each batch picks one.
+        # A sharded-verify target captures both logits formats; each batch picks one.
         self._verify_logits_processor = (
             _sharded_verify_logits_processor(model_runner.model)
             if self.capture_forward_mode == ForwardMode.TARGET_VERIFY
@@ -459,7 +462,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             else None
         )
         self.logits_graph_variants = (
-            self._verify_logits_processor.verify_logits_variants
+            VERIFY_LOGITS_VARIANTS
             if self._verify_logits_processor is not None
             else (None,)
         )
@@ -822,11 +825,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             return None
         # The full-logits graph gathers the vocabulary of every padding row too;
         # a padded replay keeps shards so the consumer gathers only real rows.
-        if (
-            padded
-            or VERIFY_FULL_LOGITS not in self.logits_graph_variants
-            or processor.verify_uses_vocab_shards(forward_batch)
-        ):
+        if padded or processor.verify_uses_vocab_shards(forward_batch):
             return VERIFY_VOCAB_SHARDS
         return VERIFY_FULL_LOGITS
 
@@ -1007,8 +1006,11 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         ):
             return False
 
-        # Compact-trie logits and shared-context attention run eagerly.
-        if forward_batch.beam is not None:
+        # Compact-trie logits and shared-context attention run eagerly, unless a
+        # subclass captured a beam graph that fits the batch.
+        if forward_batch.beam is not None and not self._can_run_beam_graph(
+            forward_batch
+        ):
             return False
 
         if self.require_mlp_tp_gather:
@@ -1068,6 +1070,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             and is_tbo_supported
             and is_ngram_supported
         )
+
+    def _can_run_beam_graph(self, forward_batch: ForwardBatch) -> bool:
+        return False
 
     def _can_run_ragged_verify_graph(self, forward_batch: ForwardBatch, ragged_layout):
         if not self.attn_backend.supports_ragged_verify_graph:
@@ -1392,6 +1397,10 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # and write KV -- through the previous batch's live values. Replay is
         # already covered by the registry's padding policy.
         self.buffers.reset_index_buffers()
+        if uses_flashinfer_capture_replay(self):
+            logger.info(
+                "FlashInfer autotune: decode graphs capture only stored tactics."
+            )
 
         # Trigger CUDA graph capture for specific shapes.
         # Capture the large shapes first so that the smaller shapes
@@ -1602,11 +1611,17 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                     post_warmup_hook=post_warmup_hook,
                     run_lm_head=True,
                 )
-                self.backend.capture_one(
-                    shape_key,
+                capture_with_flashinfer_replay(
+                    self,
+                    functools.partial(
+                        self.backend.capture_one,
+                        shape_key,
+                        run_once,
+                        capture_inputs=None,
+                        post_warmup_hook=post_warmup_hook,
+                    ),
                     run_once,
-                    capture_inputs=None,
-                    post_warmup_hook=post_warmup_hook,
+                    post_warmup_hook,
                 )
 
     def _set_dp_real_num_tokens(self, raw_num_token: int) -> None:

@@ -128,6 +128,106 @@ def _resolve_speculative_algorithm_alias(
     return speculative_algorithm
 
 
+def _validate_draft_window_options(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    if cfg.speculative_draft_window_size is not None:
+        window_size = int(cfg.speculative_draft_window_size)
+        if window_size <= 0:
+            raise ValueError(
+                f"--speculative-draft-window-size must be positive, got {window_size}."
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            speculative_draft_window_size=window_size,
+        )
+        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "STANDALONE", "DFLASH"):
+            raise ValueError(
+                "--speculative-draft-window-size is not supported with "
+                f"speculative_algorithm={cfg.speculative_algorithm} (honored by "
+                "DFLASH, Llama EAGLE-3, and the EAGLE/MTP/NEXTN/STANDALONE "
+                "draft-decode path on the Triton/FlashInfer draft backends)."
+            )
+
+    if cfg.speculative_draft_sink_size is not None:
+        sink_size = int(cfg.speculative_draft_sink_size)
+        if sink_size < 0:
+            raise ValueError(
+                f"--speculative-draft-sink-size must be non-negative, got {sink_size}."
+            )
+        if cfg.speculative_draft_window_size is None:
+            raise ValueError(
+                "--speculative-draft-sink-size requires --speculative-draft-window-size."
+            )
+        if sink_size > 0 and cfg.speculative_algorithm not in (
+            "EAGLE",
+            "EAGLE3",
+            "STANDALONE",
+        ):
+            raise ValueError(
+                "--speculative-draft-sink-size is not supported with "
+                f"speculative_algorithm={cfg.speculative_algorithm} (honored only by "
+                "the EAGLE/MTP/NEXTN/STANDALONE draft-decode path on the "
+                "Triton/FlashInfer draft backends)."
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            speculative_draft_sink_size=sink_size,
+        )
+
+
+def _validate_draft_window_honored(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    window_size = int(cfg.speculative_draft_window_size or 0)
+    if window_size <= 0:
+        return
+    sink_size = int(cfg.speculative_draft_sink_size or 0)
+    # lazy: model loading pulls runner dependencies into argument resolution.
+    from sglang.srt.configs.model_config import ModelConfig
+    from sglang.srt.model_executor.model_runner_components.load_model_utils import (
+        resolve_sliding_layer_window_size,
+    )
+    from sglang.srt.model_loader.utils import get_model_architecture
+
+    draft_config = ModelConfig.from_server_args(
+        server_args,
+        model_path=cfg.speculative_draft_model_path,
+        model_revision=cfg.speculative_draft_model_revision,
+        is_draft_model=True,
+    )
+    model_cls, _ = get_model_architecture(draft_config)
+    if model_cls.__name__ == "LlamaForCausalLMEagle3":
+        native_window = window_size
+    else:
+        native_window = resolve_sliding_layer_window_size(model_cls, draft_config) or 0
+    backend = (
+        cfg.speculative_draft_attention_backend
+        or attention_backends_of(resolved_view(server_args))[0]
+    )
+    backend_supports_window = cfg.speculative_num_steps > 1 and backend in (
+        "triton",
+        "flashinfer",
+    )
+    if (
+        native_window == 0
+        and cfg.speculative_algorithm != "DFLASH"
+        and not backend_supports_window
+    ):
+        raise ValueError(
+            f"--speculative-draft-window-size={window_size} is not applied by this "
+            f"draft (draft-decode backend {backend}, {model_cls.__name__}); it is "
+            "honored by DFLASH, LlamaForCausalLMEagle3, and the Triton/FlashInfer "
+            "MHA draft-decode backends with --speculative-num-steps > 1."
+        )
+    if sink_size > 0 and not backend_supports_window:
+        raise ValueError(
+            f"--speculative-draft-sink-size={sink_size} is not applied by this "
+            f"draft (draft-decode backend {backend}); sinks are honored only "
+            "by the Triton/FlashInfer MHA draft-decode backends."
+        )
+
+
 def handle_speculative_decoding(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if (
@@ -144,6 +244,21 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     # _speculative_moe_runner_default), invoked here at its legacy slot.
 
     run_post_process_pass(server_args, _speculative_moe_runner_default)
+    if cfg._speculative_moe_runner_backend_explicitly_set is None:
+        # The record says whether the user passed the draft backend; unset, the
+        # draft counts as explicit only when the target's backend was passed and
+        # the draft resolved to that same backend.
+        if server_args.speculative_moe_runner_backend is not None:
+            explicit = server_args.speculative_moe_runner_backend != "auto"
+        else:
+            explicit = bool(cfg._moe_runner_backend_explicitly_set) and (
+                cfg.speculative_moe_runner_backend == cfg.moe_runner_backend
+            )
+        declare_resolution(
+            server_args,
+            "handle_speculative_decoding",
+            _speculative_moe_runner_backend_explicitly_set=explicit,
+        )
 
     if cfg.speculative_algorithm is not None:
         declare_resolution(
@@ -205,45 +320,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
                 speculative_use_rejection_sampling=True,
             )
 
-    # Validate --speculative-draft-window-size / --speculative-draft-sink-size once,
-    # regardless of algorithm. Consumed by DFLASH (compact draft KV cache), Llama
-    # EAGLE-3 (drafter attention SWA), and the built-in MTP/NEXTN + EAGLE draft-decode
-    # path on the Triton and FlashInfer draft attention backends (StreamingLLM sink +
-    # recent window).
-    if cfg.speculative_draft_window_size is not None:
-        window_size = int(cfg.speculative_draft_window_size)
-        if window_size <= 0:
-            raise ValueError(
-                f"--speculative-draft-window-size must be positive, got {window_size}."
-            )
-        declare_resolution(
-            server_args,
-            "handle_speculative_decoding",
-            speculative_draft_window_size=window_size,
-        )
-        if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3", "DFLASH"):
-            logger.warning(
-                "--speculative-draft-window-size has no effect with "
-                "speculative_algorithm=%s (honored by DFLASH, Llama EAGLE-3, and the "
-                "EAGLE/MTP/NEXTN draft-decode path on the Triton/FlashInfer draft backends).",
-                cfg.speculative_algorithm,
-            )
-
-    if cfg.speculative_draft_sink_size is not None:
-        sink_size = int(cfg.speculative_draft_sink_size)
-        if sink_size < 0:
-            raise ValueError(
-                f"--speculative-draft-sink-size must be non-negative, got {sink_size}."
-            )
-        if cfg.speculative_draft_window_size is None:
-            raise ValueError(
-                "--speculative-draft-sink-size requires --speculative-draft-window-size."
-            )
-        declare_resolution(
-            server_args,
-            "handle_speculative_decoding",
-            speculative_draft_sink_size=sink_size,
-        )
+    _validate_draft_window_options(server_args)
 
     algo = None
     if cfg.speculative_algorithm is not None:
@@ -293,6 +370,8 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+
+    _validate_draft_window_honored(server_args)
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
@@ -618,22 +697,6 @@ def _target_checkpoint_bundles_dspark_draft(server_args: ServerArgs) -> bool:
     return checkpoint_bundles_dspark_draft(model_config_of(server_args).hf_config)
 
 
-def _check_bundled_draft_revision(cfg) -> None:
-    """With ModelScope, handle_modelscope_paths has resolved --model-path to
-    one local snapshot, and a bundled draft loads from it. An unset
-    --revision is master, the default revision of modelscope-hub."""
-    revision = cfg.speculative_draft_model_revision
-    target_revision = cfg.revision or "master"
-    if envs.SGLANG_USE_MODELSCOPE.get() and revision not in (None, target_revision):
-        raise ValueError(
-            f"--speculative-draft-model-revision {revision!r} differs from the "
-            f"target revision {target_revision!r}. With ModelScope, a bundled draft "
-            "loads from the local snapshot of --model-path. Pass the same value to "
-            "--revision, or download the draft revision to a local directory and "
-            "pass it with --speculative-draft-model-path."
-        )
-
-
 _DSPARK_DRAFT_SUBFOLDER = "dspark"
 
 
@@ -758,24 +821,19 @@ def _handle_dspark(server_args: ServerArgs) -> None:
                 "_handle_dspark",
                 speculative_draft_model_path=cfg.model_path,
             )
-            _check_bundled_draft_revision(cfg)
-            if cfg.speculative_draft_model_revision is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_dspark",
-                    speculative_draft_model_revision=cfg.revision,
-                )
+            declare_resolution(
+                server_args,
+                "_handle_dspark",
+                speculative_draft_model_revision=cfg.revision,
+            )
             logger.info(
                 "DSpark draft weights are bundled in the target checkpoint; "
                 "defaulting --speculative-draft-model-path to --model-path (%s).",
                 cfg.model_path,
             )
         elif draft_dir := _target_checkpoint_dspark_subfolder(
-            cfg.model_path,
-            cfg.speculative_draft_model_revision or cfg.revision,
-            cfg.download_dir,
+            cfg.model_path, cfg.revision, cfg.download_dir
         ):
-            _check_bundled_draft_revision(cfg)
             declare_resolution(
                 server_args,
                 "_handle_dspark",
@@ -1358,13 +1416,11 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "_handle_eagle_family",
                 speculative_draft_model_path=cfg.model_path,
             )
-            _check_bundled_draft_revision(cfg)
-            if cfg.speculative_draft_model_revision is None:
-                declare_resolution(
-                    server_args,
-                    "_handle_eagle_family",
-                    speculative_draft_model_revision=cfg.revision,
-                )
+            declare_resolution(
+                server_args,
+                "_handle_eagle_family",
+                speculative_draft_model_revision=cfg.revision,
+            )
         else:
             if model_arch not in [
                 "MistralLarge3ForCausalLM",

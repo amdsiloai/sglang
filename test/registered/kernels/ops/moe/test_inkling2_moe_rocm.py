@@ -104,6 +104,42 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts):
     assert torch.equal(run()[local], out[local])
 
 
+@pytest.mark.parametrize("tokens", [1, 40, 300])
+def test_expert_gemm_tensor_parallel_widths(tokens):
+    """MXFP8 experts sliced for MoE tensor parallelism (moe_tp 8 leaves 288 input and
+    576 output columns per rank, which the swept tiles do not divide) still run and
+    match float64."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    torch.manual_seed(tokens)
+    num_experts, top_k = 16, 8  # 300 tokens: ~150 rows per expert, the prefill tiles
+    for n, k in ((576, 4608), (4608, 288)):
+        w = (torch.randn(num_experts, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+        s = torch.randint(120, 130, (num_experts, n, k // 32), device="cuda").to(
+            torch.uint8
+        )
+        x = torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 2
+        xq = experts_sm90.fake_quantize_mxfp8(x)
+        ids = torch.stack(
+            [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
+        ).int()
+        rows = ids.numel()
+        cfg = experts_hip.default_config(rows, num_experts)
+        route = experts_hip.route(
+            ids.flatten(), 0, num_experts, num_experts, block_m=cfg.bm
+        )
+        partials = experts_hip.expert_gemm(
+            xq, w, s, route, n, top_k, torch.float32, rows, num_experts=num_experts
+        )
+        out = _sum_splits(partials, torch.float32)
+        flat = ids.flatten().long()
+        wd = _dequant(w, s)
+        xr = xq.double()[torch.arange(rows, device="cuda") // top_k]
+        ref = torch.stack([xr[r] @ wd[flat[r]].T for r in range(rows)])
+        assert _rel(out, ref) < 1e-6
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tokens", [1, 40])
 def test_consumers_sum_split_k_partials(fmt, tokens):
@@ -279,6 +315,36 @@ def test_router_matches_exact_sigmoid_selection():
         assert torch.equal(ids.sort(-1).values, ids_ref.sort(-1).values)
         w_ref, _ = renorm_topk_logits_scaled(logits, ids, 0, 8.0, one)
         assert (w - w_ref).abs().max().item() < 1e-6
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 64])
+def test_router_ids_stay_in_range_on_nan_rows(tokens):
+    """Rows of negative-NaN router logits must still select ids in [0, 384); the finite
+    rows next to them keep their ids and weights bitwise."""
+    from sglang.kernels.ops.moe.inkling2_route import route_topk
+    from sglang.kernels.ops.moe.inkling2_route_hip import (
+        ROUTE_FUSED_MAX_TOKENS,
+        route_topk_metadata,
+    )
+
+    experts = 384
+    torch.manual_seed(tokens)
+    one = torch.ones((), device="cuda")
+    bias = torch.randn(experts, device="cuda") * 0.1
+    partials = torch.randn(2, tokens, experts, device="cuda") * 3
+    nan_rows = torch.arange(tokens, device="cuda") % 2 == 0  # rows 0, 2, ...
+    with_nan = partials.clone()
+    with_nan.view(torch.int32)[:, nan_rows] = -0x400000  # bits 0xFFC00000: -NaN
+    _, ids_ref, w_ref = route_topk(partials, bias, 8, 8.0, one)
+    _, ids, w = route_topk(with_nan, bias, 8, 8.0, one)
+    assert int(ids.min()) >= 0 and int(ids.max()) < experts
+    finite = ~nan_rows
+    assert torch.equal(ids[finite], ids_ref[finite])
+    assert torch.equal(w[finite].view(torch.int32), w_ref[finite].view(torch.int32))
+    if tokens <= ROUTE_FUSED_MAX_TOKENS:
+        _, f_ids, _, _ = route_topk_metadata(with_nan, bias, 8.0, one, 0, 48, 16)
+        assert int(f_ids.min()) >= 0 and int(f_ids.max()) < experts
+        assert torch.equal(f_ids[finite], ids_ref[finite])
 
 
 def test_dynamic_conv_projection_partials():

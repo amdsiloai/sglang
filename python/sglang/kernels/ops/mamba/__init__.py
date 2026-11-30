@@ -47,6 +47,19 @@ register_kernel(
         ),
     )
 )
+# AITER FlyDSL on gfx950 under SGLANG_USE_AITER; CausalConv1dOp falls back to
+# Triton where it is unavailable or declines the batch.
+register_kernel(
+    KernelSpec(
+        op="mamba.causal_conv1d_fn",
+        backend=KernelBackend.FLYDSL,
+        target=(
+            "sglang.kernels.ops.mamba.causal_conv1d_triton:"
+            "_CAUSAL_CONV1D_OP.forward_flydsl"
+        ),
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 
 
 def causal_conv1d_fwd(

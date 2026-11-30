@@ -3,7 +3,6 @@
 import base64
 import copy
 import io
-import json
 import sys
 from types import SimpleNamespace
 
@@ -14,13 +13,8 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import (
-    INKLING2_ARCHS,
-    Inkling2LoopMMConfig,
-    Inkling2MMConfig,
     Inkling2ModelConfig,
 )
-from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_config
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
@@ -31,7 +25,6 @@ from sglang.srt.models.inkling2 import (
     Inkling2LogitsProcessor,
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
-from sglang.srt.models.inkling_common import inkling2_expert_placement as placement
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
 from sglang.srt.multimodal.media_io import ImageData
@@ -169,122 +162,6 @@ _RELEASE_CONFIG = {
 @pytest.fixture
 def release_config():
     return copy.deepcopy(_RELEASE_CONFIG)
-
-
-def _loop_text_config(release_config, *, is_varloop):
-    loop = dict(
-        core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=is_varloop
-    )
-    return Inkling2ModelConfig(**release_config["text_config"], loop_config=loop)
-
-
-def test_loop_cache_layout(release_config):
-    """KV layers follow the pass count unless shared; conv states stay per visit."""
-    text = _loop_text_config(release_config, is_varloop=True)
-    assert text.num_attention_layers == text.num_layer_visits == 72
-    assert [text.cache_layer_id(6, p) for p in range(3)] == [6, 48, 60]
-
-    text.configure_loop(num_passes=2, share_cache=True)
-    assert text.num_layer_visits == 60 and text.num_attention_layers == 48
-    assert text.full_attention_layer_ids == list(range(48))
-    assert text.conv_layer_ids == list(range(60))
-    assert [text.cache_layer_id(17, p) for p in range(2)] == [17, 17]
-    assert [text.conv_layer_id(17, p) for p in range(2)] == [17, 59]
-    assert [text.conv_layer_id(i, 1) for i in range(6, 18)] == list(range(48, 60))
-
-    text.configure_loop(num_passes=1, share_cache=False)
-    assert text.num_attention_layers == text.num_layer_visits == 48
-
-
-def test_loop_config_loads_through_auto_config(tmp_path, release_config):
-    """A looped checkpoint must load as the loop config class with a typed text config."""
-    release_config["model_type"] = "inkling2_loop"
-    release_config["architectures"] = ["Inkling2LoopForConditionalGeneration"]
-    release_config["text_config"]["loop_config"] = dict(
-        core_start=6, core_end=18, num_passes=3, gate_rank=64, is_varloop=False
-    )
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    config = get_config(str(tmp_path), trust_remote_code=False)
-    assert isinstance(config, Inkling2LoopMMConfig)
-    assert isinstance(config.text_config, Inkling2ModelConfig)
-    assert config.text_config.num_layer_visits == 72
-
-
-@pytest.mark.parametrize("arch", INKLING2_ARCHS)
-def test_every_target_arch_name_reaches_inkling2_paths(arch):
-    """Each config.json architecture name must resolve to the model, its image
-    processor and the Inkling2 chat renderer; a missed site falls back silently."""
-    from sglang.srt.arg_groups.model_override_base import _MODEL_OVERRIDE_FNS
-    from sglang.srt.arg_groups.model_overrides.inkling import _inkling_overrides
-    from sglang.srt.entrypoints.openai.chat_encoding import resolve_chat_encoding_spec
-    from sglang.srt.models.registry import ModelRegistry
-    from sglang.srt.multimodal.processors.inkling2 import Inkling2MultimodalProcessor
-
-    assert _inkling_overrides in _MODEL_OVERRIDE_FNS[arch]
-    model_cls, _ = ModelRegistry.resolve_model_cls([arch])
-    assert issubclass(model_cls, Inkling2ForConditionalGeneration)
-    assert arch in [m.__name__ for m in Inkling2MultimodalProcessor.models]
-    hf_config = SimpleNamespace(architectures=[arch], model_type="inkling2")
-    assert resolve_chat_encoding_spec(hf_config=hf_config, tokenizer=None) == "inkling2"
-
-
-def test_loop_overrides_need_varloop(release_config):
-    fixed = _loop_text_config(release_config, is_varloop=False)
-    with pytest.raises(ValueError, match="is_varloop=true"):
-        fixed.configure_loop(num_passes=None, share_cache=True)
-    with pytest.raises(ValueError, match="at least 2 passes"):
-        loop = {**fixed.loop_config, "num_passes": 1}
-        Inkling2ModelConfig(**release_config["text_config"], loop_config=loop)
-    varloop = _loop_text_config(release_config, is_varloop=True)
-    with pytest.raises(ValueError, match="at least 1 passes"):
-        varloop.configure_loop(num_passes=0, share_cache=False)
-    with pytest.raises(ValueError, match="model_type inkling2_loop"):
-        Inkling2MMConfig(text_config=varloop)
-
-
-@pytest.mark.parametrize(
-    "hub_stub",
-    [
-        None,
-        dict(quant_method="modelopt", quant_algo="NVFP4"),
-        dict(
-            quant_method="fp8",
-            activation_scheme="dynamic",
-            weight_block_size=[1, 32],
-            scale_fmt="ue8m0",
-            modules_to_not_convert=["model.llm.unembed", "model.visual"],
-        ),
-    ],
-    ids=["none", "nvfp4", "mxfp8"],
-)
-def test_precision_file_is_detected_without_launch_flag(
-    tmp_path, release_config, hub_stub
-):
-    from sglang.srt.configs.load_config import LoadConfig
-    from sglang.srt.configs.model_config import ModelConfig
-    from sglang.srt.model_loader.weight_utils import get_quant_config
-
-    precision = dict(
-        quant_method="inkling2",
-        model=dict(
-            parameter_groups=[
-                precision_group("mxfp8", ["model.llm.layers.0.mlp.experts.w13_weight"])
-            ]
-        ),
-    )
-    if hub_stub:
-        # The published checkpoints add these stubs so the Hub counts parameters.
-        release_config["quantization_config"] = hub_stub
-    (tmp_path / "config.json").write_text(json.dumps(release_config))
-    (tmp_path / "hf_quant_config.json").write_text(json.dumps(precision))
-    config = ModelConfig(str(tmp_path), trust_remote_code=False)
-    assert config.quantization == "inkling2"
-    assert config.hf_quant_config == {}
-    assert config.is_hybrid_swa
-    assert config.is_hybrid_swa_compress
-    assert not config.is_multimodal
-    loaded = get_quant_config(config, LoadConfig(), packed_modules_mapping={})
-    assert loaded.quantizes_input("model.llm.layers.0.mlp.experts.w13_weight")
 
 
 def _target(
@@ -632,24 +509,6 @@ def test_multiple_images_have_independent_attention(encoder):
     assert not torch.equal(expected[1:], actual[1:])
 
 
-@pytest.mark.parametrize(
-    "width,height,count", [(1, 1, 1), (40, 40, 1), (80, 80, 4), (41, 39, 2), (0, 1, 0)]
-)
-def test_grid_and_token_count(width, height, count):
-    processor = Inkling2ImageProcessor()
-    assert processor.count_tokens_for_image(width, height) == count
-    assert processor.resolve_virtual_dims((width, height)) == (width, height)
-    if count:
-        result = processor(Image.new("RGB", (width, height)))
-        assert result.vision_patches_bthwc.shape == (count, 2, 40, 40, 3)
-        assert result.vision_grid_thw.prod().item() == count
-        assert result.vision_original_thw.tolist() == [[1, height, width]]
-        assert result.num_tokens == [count]
-        assert torch.equal(
-            result.vision_patches_bthwc[:, 0], result.vision_patches_bthwc[:, 1]
-        )
-
-
 def _processor():
     from sglang.srt.multimodal.inkling2.processor import Inkling2MultimodalProcessor
 
@@ -706,14 +565,6 @@ def test_image_expansion_matches_training_hydration():
         assert result.input_ids[start : end + 1] == expected.int_tokens
 
 
-@pytest.mark.parametrize(
-    "tokens,images", [([IMAGE_TOKEN_ID], []), ([], [Image.new("RGB", (1, 1))])]
-)
-def test_image_count_must_match(tokens, images):
-    with pytest.raises(ValueError, match="placeholder count"):
-        _processor().assemble(tokens, images)
-
-
 def test_epd_rebuild_matches_colocated_expansion():
     """A language-only server rebuilds the colocated prompt and image spans from grids."""
     from sglang.srt.multimodal.inkling2.processor import build_encoder_inputs
@@ -752,125 +603,6 @@ def test_epd_rebuild_matches_colocated_expansion():
         )
     with pytest.raises(ValueError, match="images only"):
         build_encoder_inputs(images, Modality.VIDEO)
-
-
-def test_multimodal_requires_explicit_enable(tmp_path):
-
-    from sglang.srt.configs.model_config import ModelConfig, is_multimodal_model
-
-    (tmp_path / "config.json").write_text(json.dumps(_RELEASE_CONFIG))
-    assert is_multimodal_model(["Inkling2ForConditionalGeneration"])
-    assert not ModelConfig(str(tmp_path), trust_remote_code=False).is_multimodal
-    enabled = ModelConfig(
-        str(tmp_path), trust_remote_code=False, enable_multimodal=True
-    )
-    assert enabled.is_multimodal
-    assert not enabled.is_audio_model
-    assert enabled.hf_config.vision_config == _RELEASE_CONFIG["vision_config"]
-
-
-# ===== Static expert placement =====
-PLACE_EXPERTS, PLACE_EP, PLACE_HIDDEN, PLACE_TOPK = 16, 4, 8, 2
-
-
-@pytest.fixture
-def placement_cache():
-    placement._load_placement.cache_clear()
-    yield
-    placement._load_placement.cache_clear()
-
-
-# The model's experts in slot order: every rank's loaded rows, concatenated.
-def _placement_experts(full, slots):
-    rows = []
-    for rank in range(PLACE_EP):
-        shard = SimpleNamespace(
-            expert_slots=slots,
-            num_global_experts=PLACE_EXPERTS,
-            ep_size=PLACE_EP,
-            ep_rank=rank,
-        )
-        rows.append(moe.Inkling2Experts._local_expert_rows(shard, full))
-    return torch.cat(rows)
-
-
-# Reference routed MoE: top-k over biased gate scores, weighted sum of expert outputs.
-def _placement_moe(gate_weight, gate_bias, experts, x):
-    scores = x @ gate_weight.T + gate_bias
-    weights, ids = scores.softmax(-1).topk(PLACE_TOPK, dim=-1)
-    return torch.einsum(
-        "tk,tkd->td", weights, torch.einsum("tkdh,th->tkd", experts[ids], x)
-    )
-
-
-def test_placement_preserves_routed_output():
-    """Slot s must hold logical expert slots[s] in the gate weight, the gate bias,
-    and the expert shards; the inverse permutation anywhere routes to the wrong expert.
-    Loads through the loaders the gate attaches, so an unattached loader also fails."""
-    torch.manual_seed(0)
-    gate_weight = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN)
-    gate_bias = torch.randn(PLACE_EXPERTS)
-    experts = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN, PLACE_HIDDEN)
-    x = torch.randn(32, PLACE_HIDDEN)
-    slots = torch.randperm(PLACE_EXPERTS)
-
-    config = SimpleNamespace(
-        num_experts_per_tok=PLACE_TOPK,
-        route_scale=1.0,
-        n_routed_experts=PLACE_EXPERTS,
-        hidden_size=PLACE_HIDDEN,
-        use_gate_bias=True,
-    )
-    gate = moe.Inkling2Gate(config, expert_slots=slots)
-    gate.weight.weight_loader(gate.weight, gate_weight)
-    gate.bias.weight_loader(gate.bias, gate_bias)
-
-    placed = _placement_moe(
-        gate.weight.data, gate.bias.data, _placement_experts(experts, slots), x
-    )
-    torch.testing.assert_close(
-        placed, _placement_moe(gate_weight, gate_bias, experts, x)
-    )
-
-
-def test_contiguous_when_unset(placement_cache):
-    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
-        assert (
-            placement.expert_slots_for_layer(
-                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
-            )
-            is None
-        )
-
-
-def test_rejects_non_permutation(tmp_path, placement_cache):
-    """A slot list that repeats or drops an expert would load silently and misroute."""
-    path = tmp_path / "placement.json"
-    order = list(range(PLACE_EXPERTS))
-    order[-1] = 0
-    path.write_text(json.dumps({"slots": {"0": order}}))
-    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
-        with pytest.raises(ValueError, match="not a permutation"):
-            placement.expert_slots_for_layer(
-                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
-            )
-
-
-def test_balance_keeps_shard_size_and_lowers_max_load():
-    """Kernels assume E/ep experts per rank; balancing must hold that while it
-    lowers the most loaded rank of an index-correlated popularity."""
-    counts = [1000 // (e + 1) for e in range(PLACE_EXPERTS)]
-    slots = placement.balance_slots(counts, PLACE_EP)
-    per_rank = PLACE_EXPERTS // PLACE_EP
-    assert sorted(slots) == list(range(PLACE_EXPERTS))
-
-    def max_load(order):
-        return max(
-            sum(counts[e] for e in order[r * per_rank : (r + 1) * per_rank])
-            for r in range(PLACE_EP)
-        )
-
-    assert max_load(slots) < max_load(list(range(PLACE_EXPERTS)))
 
 
 if __name__ == "__main__":

@@ -38,7 +38,7 @@ from sglang.srt.configs.model_config import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
-from sglang.srt.mem_cache.allocation_sizing import get_spec_decode_reach
+from sglang.srt.mem_cache.allocation_sizing import get_max_decode_ahead
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     collect_sources_by_ratio,
     get_compress_state_write_pad,
@@ -387,10 +387,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     from sglang.srt.layers.cp.utils import (
                         get_glm_dsa_layer_split_effective_num_layers,
                     )
+                    from sglang.srt.mem_cache.kv_cache_configurator import (
+                        dsa_shared_kv_layer_flags,
+                    )
 
                     target_kv_num_layers = get_glm_dsa_layer_split_effective_num_layers(
                         kvc, num_layers
-                    )
+                    ) - sum(dsa_shared_kv_layer_flags(kvc) or ())
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if draft_kv_cache_dtype == kvc.kv_cache_dtype:
                         draft_kv_size = (
@@ -486,6 +489,13 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             if kvc.server_args.enable_hisparse
             else get_glm_dsa_layer_split_effective_num_layers(kvc, num_layers)
         )
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            dsa_shared_kv_layer_flags,
+        )
+
+        shared_kv_layers = dsa_shared_kv_layer_flags(kvc)
+        if shared_kv_layers is not None:
+            effective_num_layers -= sum(shared_kv_layers)
 
         kv_size = torch._utils._element_size(kv_cache_dtype)
         tp_size = get_parallel().attn_tp_size
@@ -1175,11 +1185,7 @@ def compute_swa_request_cap(
     # __________[padding][eviction_interval][window]
     # Padding to make sure eviction point is page-aligned.
     trailing_tokens = window + eviction_interval * draft_tokens + page_size
-    if get_spec().speculative_algorithm is None:
-        decode_alloc = page_size
-    else:
-        decode_alloc = get_spec_decode_reach(page_size)
-    per_request = trailing_tokens + decode_alloc
+    per_request = trailing_tokens + get_max_decode_ahead(page_size)
 
     if max_running_requests is None:
         max_running_requests = get_schedule().max_running_requests

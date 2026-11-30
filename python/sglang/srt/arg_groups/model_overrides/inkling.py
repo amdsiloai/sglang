@@ -9,7 +9,9 @@ from sglang.srt.arg_groups.model_override_base import (
     model_config_of,
     resolving_view,
 )
+from sglang.srt.arg_groups.model_overrides import inkling_hip as _hip
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -58,6 +60,8 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
             overrides["tool_call_parser"] = "inkling2"
         if cfg.reasoning_parser is None:
             overrides["reasoning_parser"] = "inkling"
+        if get_platform().is_hip:
+            _hip.validate(cfg)
         moe_ranks = cfg.tp_size // cfg.moe_dp_size
         # On SM100 / SM103 / SM107, quantized experts above the routed-kernel batch
         # run only on MegaMoE at full speed.
@@ -78,8 +82,12 @@ def _inkling_overrides(server_args: Any, hf_config: Any) -> dict:
         if megamoe and cfg.attn_dp_size == 1:
             overrides["disable_attn_tp_gather"] = True
         # NVFP4 experts need expert parallelism. ep_size == 1 is the field
-        # default; any other value is the user's and wins.
-        if cfg.ep_size == 1 and moe_ranks > 1:
+        # default; any other value is the user's and wins, as does the MoE TP opt-in.
+        if (
+            cfg.ep_size == 1
+            and moe_ranks > 1
+            and not envs.SGLANG_OPT_INKLING2_MOE_TP.get()
+        ):
             overrides["ep_size"] = moe_ranks
         # SM120 hosts may lack PCIe P2P, and the default assumes it works:
         # custom all-reduce would exchange IPC handles before finding out.

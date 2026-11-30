@@ -114,7 +114,6 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
     get_moe_runner_backend,
-    hip_fused_moe_routing,
     post_experts_all_reduce,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
@@ -1056,11 +1055,6 @@ class DeepseekV2MoE(nn.Module):
 
             bind_gluon_moe_backend(self, GlmMxfp4GluonMoeBackend())
 
-        if hip_fused_moe_routing.enabled():
-            hip_fused_moe_routing.prepare(
-                torch.device("cuda", torch.cuda.current_device())
-            )
-
     def get_moe_weights(self):
         # EPLB only rebalances physical routed experts. Fused shared expert
         # slots live after each rank's routed slots and must stay stable.
@@ -1122,14 +1116,6 @@ class DeepseekV2MoE(nn.Module):
             if forward_batch is not None
             else None
         )
-        if hip_fused_moe_routing.enabled():
-            hip_fused_moe_routing.set_decode(
-                forward_batch is not None
-                and (
-                    forward_batch.forward_mode.is_decode()
-                    or forward_batch.forward_mode.is_target_verify()
-                )
-            )
         if should_use_gluon_moe(self):
             output = forward_gluon_moe(
                 self,
@@ -1273,8 +1259,6 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global,
                 )
             else:
-                if hip_fused_moe_routing.enabled():
-                    hip_fused_moe_routing.stage(hidden_states)
                 topk_output = self.topk(
                     hidden_states,
                     router_logits,
@@ -1386,6 +1370,33 @@ class DeepseekV2MoE(nn.Module):
             final_hidden_states += shared_output
         return final_hidden_states
 
+    def _gate_and_topk(
+        self,
+        hidden_states: torch.Tensor,
+        gemm_output_zero_allocator: BumpAllocator,
+        input_ids_global: Optional[torch.Tensor],
+        use_vision_topk: bool,
+    ):
+        # router_logits: (num_tokens, n_experts)
+        if _is_hip:
+            router_logits, router_logits_partials = _hip_moe.forward_gate(
+                self,
+                hidden_states,
+                gemm_output_zero_allocator,
+                fused_gate=not use_vision_topk,
+            )
+        else:
+            router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
+            router_logits_partials = None
+        topk_kwargs = (
+            {"input_ids": input_ids_global} if getattr(self, "is_hash", False) else {}
+        )
+        if router_logits_partials is not None:
+            topk_kwargs["router_logits_partials"] = router_logits_partials
+        if use_vision_topk:
+            return vision_topk(self, router_logits, input_ids_global)
+        return self.topk(hidden_states, router_logits, **topk_kwargs)
+
     def _finalize_normal_output(
         self,
         final_hidden_states: torch.Tensor,
@@ -1439,37 +1450,17 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            # router_logits: (num_tokens, n_experts)
-            if _is_hip:
-                router_logits, router_logits_partials = _hip_moe.forward_gate(
-                    self,
+            topk_output = (
+                _hip_moe.smallm_router_topk_output(self, hidden_states)
+                if _use_aiter_gfx95 and not use_vision_topk
+                else None
+            )
+            if topk_output is None:
+                topk_output = self._gate_and_topk(
                     hidden_states,
                     gemm_output_zero_allocator,
-                    fused_gate=not use_vision_topk,
-                )
-            else:
-                router_logits = self.gate(hidden_states, gemm_output_zero_allocator)
-                router_logits_partials = None
-            topk_kwargs = (
-                {"input_ids": input_ids_global}
-                if getattr(self, "is_hash", False)
-                else {}
-            )
-            if router_logits_partials is not None:
-                topk_kwargs["router_logits_partials"] = router_logits_partials
-            if use_vision_topk:
-                topk_output = vision_topk(
-                    self,
-                    router_logits,
                     input_ids_global,
-                )
-            else:
-                if hip_fused_moe_routing.enabled():
-                    hip_fused_moe_routing.stage(hidden_states)
-                topk_output = self.topk(
-                    hidden_states,
-                    router_logits,
-                    **topk_kwargs,
+                    use_vision_topk,
                 )
         else:
             pre_quant_input = None
@@ -1513,15 +1504,11 @@ class DeepseekV2MoE(nn.Module):
                 topk_output,
                 pre_quant_input=pre_quant_input,
             )
-            if hip_fused_moe_routing.enabled():
-                hip_fused_moe_routing.clear()
         else:
             final_hidden_states = self.experts(
                 hidden_states,
                 topk_output,
             )
-            if hip_fused_moe_routing.enabled():
-                hip_fused_moe_routing.clear()
         if (
             not _is_cuda
             and not _is_musa
@@ -2116,6 +2103,9 @@ class DeepseekV2AttentionMLA(
     DeepseekMLAFusedRopeRocmForwardMixin,
     DeepseekMLACpuForwardMixin,
 ):
+    # False on layers that read another layer's latent cache without writing their own.
+    save_kv_cache = True
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2235,7 +2225,8 @@ class DeepseekV2AttentionMLA(
                     index_head_dim=get_dsa_index_head_dim(config),
                     rope_head_dim=qk_rope_head_dim,
                     index_topk=get_dsa_index_topk(config),
-                    q_lora_rank=q_lora_rank,
+                    # Without q-LoRA the indexer query projects the hidden states.
+                    q_lora_rank=q_lora_rank if q_lora_rank is not None else hidden_size,
                     max_position_embeddings=max_position_embeddings,
                     rope_theta=rope_theta,
                     scale_fmt="ue8m0",
@@ -2735,6 +2726,8 @@ def _use_mnnvl_cutedsl_fusion() -> bool:
 
 
 class DeepseekV2DecoderLayer(nn.Module):
+    attention_cls = DeepseekV2AttentionMLA
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -2768,7 +2761,7 @@ class DeepseekV2DecoderLayer(nn.Module):
             # The NextN draft must match the NoPE target layers, or its Q/K
             # and the KV it verifies against live in different spaces.
             skip_rope = True
-        self.self_attn = DeepseekV2AttentionMLA(
+        self.self_attn = self.attention_cls(
             config=config,
             hidden_size=self.hidden_size,
             num_heads=config.num_attention_heads,
@@ -3114,6 +3107,7 @@ def pp_stage_needs_embedding(pp_group, speculative_algorithm) -> bool:
 
 class DeepseekV2Model(nn.Module):
     fall_back_to_pt_during_load = False
+    decoder_layer_cls = DeepseekV2DecoderLayer
 
     def __init__(
         self,
@@ -3151,7 +3145,7 @@ class DeepseekV2Model(nn.Module):
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: DeepseekV2DecoderLayer(
+            lambda idx, prefix: self.decoder_layer_cls(
                 config=config,
                 layer_id=idx,
                 quant_config=quant_config,
@@ -3176,7 +3170,10 @@ class DeepseekV2Model(nn.Module):
                                 "w13_blockscale_swizzled",
                                 "w2_blockscale_swizzled",
                             ]
-                            if hasattr(module, "w13_blockscale_swizzled")
+                            if isinstance(
+                                getattr(module, "w13_blockscale_swizzled", None),
+                                torch.nn.Parameter,
+                            )
                             else []
                         ),
                     ]
@@ -3184,7 +3181,7 @@ class DeepseekV2Model(nn.Module):
                     else []
                 ),
             ),
-            stage_facts=lambda idx: DeepseekV2DecoderLayer.stage_facts(config, idx),
+            stage_facts=lambda idx: self.decoder_layer_cls.stage_facts(config, idx),
         )
 
         local_layer_ids = list(range(self.start_layer, self.end_layer))
@@ -3426,9 +3423,17 @@ class DeepseekV2Model(nn.Module):
             return proxy_tensors
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
+            capture_final = self.end_layer in self.layers_to_capture
             if not forward_batch.forward_mode.is_idle():
                 hidden_states = residual_batch.final_norm(
-                    hidden_states, forward_batch, self.norm
+                    hidden_states,
+                    forward_batch,
+                    self.norm,
+                    capture=aux_hidden_states.capture if capture_final else None,
+                )
+            elif capture_final:
+                aux_hidden_states.append(
+                    residual_batch.snapshot(hidden_states, forward_batch)
                 )
 
         if len(aux_hidden_states) == 0:
@@ -3439,6 +3444,7 @@ class DeepseekV2Model(nn.Module):
 class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
     # for quark model load
     packed_modules_mapping = {}
+    model_cls = DeepseekV2Model
 
     def __init__(
         self,
@@ -3471,7 +3477,7 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.use_dsa = is_deepseek_dsa(config)
-        self.model = DeepseekV2Model(
+        self.model = self.model_cls(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
 

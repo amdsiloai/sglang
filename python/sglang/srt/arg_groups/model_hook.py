@@ -19,6 +19,7 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.arg_groups.model_overrides.gemma4 import gemma4_attention_backends
 from sglang.srt.arg_groups.overrides import (
+    _DEEPSEEK_FAMILY_ARCHS,
     _deepseek_moe_quant_resolution,
     _deepseek_spec_moe_resolution,
     _dsa_kv_cache_dtype_default,
@@ -53,9 +54,13 @@ logger = logging.getLogger(__name__)
 
 
 def _validate_dsa_tbo_index_sharing(server_args: Any, hf_config: Any) -> None:
+    from sglang.srt.configs.model_config import get_dsa_config
+
     cfg = resolving_view(server_args)
     if not cfg.enable_two_batch_overlap:
         return
+
+    hf_config = get_dsa_config(hf_config)
 
     index_topk_freq = getattr(hf_config, "index_topk_freq", 1) or 1
     index_topk_pattern = getattr(hf_config, "index_topk_pattern", None)
@@ -142,6 +147,8 @@ def handle_model_specific_adjustments(server_args: Any):
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
         NONCAUSAL_FULL_ATTENTION,
+        _hf_arch,
+        get_dsa_config,
         get_mimo_v2_fused_qkv_expected_tp_size,
         is_deepseek_dsa,
         is_kimi_k3,
@@ -259,6 +266,13 @@ def handle_model_specific_adjustments(server_args: Any):
 
             env_defaults.apply_kimi_k31_rocm_env_defaults()
 
+    if model_arch == "UnlimitedOCRV2ForCausalLM":
+        from sglang.srt.arg_groups.model_overrides.unlimited_ocr_v2 import (
+            apply_unlimited_ocr_v2_mps_kv_pool_default,
+        )
+
+        apply_unlimited_ocr_v2_mps_kv_pool_default(server_args)
+
     if model_arch == "Glm5NextForConditionalGeneration":
         from sglang.srt.arg_groups.glm5_next_hook import (
             apply_glm5_next_spec_backend_defaults,
@@ -275,11 +289,24 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_deepseek_v4_defaults(server_args, model_arch)
 
+    dsa_config = get_dsa_config(hf_config)
+    if (
+        dsa_config is not hf_config
+        and is_deepseek_dsa(hf_config)
+        and model_arch not in _DEEPSEEK_FAMILY_ARCHS
+    ):
+        raise ValueError(
+            f"{model_arch} hosts the DeepSeek sparse-attention text model "
+            f"{_hf_arch(dsa_config)} but is not registered for the "
+            "DeepSeek-family argument overrides that configure its DSA backends."
+        )
+
     if model_arch in [
         "DeepseekV3ForCausalLM",
         "DeepseekV32ForCausalLM",
         "KimiK25ForConditionalGeneration",
         "MistralLarge3ForCausalLM",
+        "MistralLarge4ForCausalLM",
         "PixtralForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "Glm5NextForConditionalGeneration",
@@ -388,18 +415,20 @@ def handle_model_specific_adjustments(server_args: Any):
                     "--enable-dsa-cache-layer-split requires "
                     "--enable-prefill-cp and --cp-strategy interleave."
                 )
-            # Layer split relies on an all-CP-rank KV/indexer transfer path,
-            # which only mooncake implements. mori/nixl support is a temporary
-            # limitation and will be added later by the community.
+            # Layer split relies on an all-CP-rank KV/indexer transfer path:
+            # mooncake on GPU/NPU, nixl on GPU.
+            allowed_transfer_backends = (
+                ("mooncake",) if get_platform().is_npu else ("mooncake", "nixl")
+            )
             if (
                 cfg.enable_dsa_cache_layer_split
-                and cfg.disaggregation_transfer_backend != "mooncake"
+                and cfg.disaggregation_transfer_backend not in allowed_transfer_backends
             ):
                 raise ValueError(
                     "--enable-dsa-cache-layer-split currently only supports "
-                    "the mooncake transfer backend. Got "
+                    "the mooncake transfer backend, or nixl on GPU. Got "
                     f"--disaggregation-transfer-backend "
-                    f"{cfg.disaggregation_transfer_backend!r}. mori/nixl "
+                    f"{cfg.disaggregation_transfer_backend!r}. mori "
                     "support will be added later by the community."
                 )
             if cfg.enable_dsa_cache_layer_split and cfg.pp_size > 1:

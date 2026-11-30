@@ -20,7 +20,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_expert_block_metadata,
     compute_grouped_gemm_metadata,
 )
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import is_gfx942_supported, is_hip
 
 
 @triton.jit
@@ -371,8 +371,24 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
         if mfma_order:
             return GemmConfig(64, 128, 128, 1, 4, 1)
         return GemmConfig(64, 128, 64, 1, 8, 2)
+    # gfx942 (CDNA3) re-tiles this branch. The tile below is BN=128; activations
+    # are re-read N/BN times, and at prefill shapes (~171 rows per expert) their
+    # traffic is comparable to the expert weights', so BN=256 roughly halves it.
+    # Measured +19.0% on the real prefill shape and +6.3% end-to-end on 8x
+    # MI300X, numerically identical. BN=512 would need 131072 bytes of LDS
+    # against gfx942's 65536. Decode takes the rows_per_expert <= 32 branch
+    # above, which was swept separately and is already optimal here.
+    if is_gfx942_supported() and not mfma_order and not nvfp4:
+        return GemmConfig(64, 256, 256, 1, 8, 1)
     # swept on MI350X at 8192 tokens (~170 rows per expert)
     return GemmConfig(128, 128, 128, 1, 4, 1)
+
+
+def _fit_tile(tile, size, floor):
+    """The largest power-of-two fraction of tile (at least floor) that divides size."""
+    while tile > floor and size % tile:
+        tile //= 2
+    return tile
 
 
 def activation_dtype(weight_dtype):
@@ -445,6 +461,13 @@ def expert_gemm(
     if not rows:
         return out.unsqueeze(0)
     cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
+    if config is None:
+        # Tensor-parallel experts are narrower than the tiles were swept for
+        # (e.g. 288 columns per rank at moe_tp 8): shrink to tiles that divide.
+        # Floors: BK spans whole MXFP8/NVFP4 scale blocks (32), BN one MFMA tile (16).
+        cfg = cfg._replace(
+            bk=_fit_tile(cfg.bk, width, 32), bn=_fit_tile(cfg.bn, out_size, 16)
+        )
     assert width % cfg.bk == 0 and out_size % cfg.bn == 0
     # The largest split of at most cfg.split_k that divides the K tiles evenly.
     tiles = width // cfg.bk

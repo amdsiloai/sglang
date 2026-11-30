@@ -367,8 +367,7 @@ def mix_stats_from_state(
 ) -> HcTriplet:
     """``mix_stats``, unless the combine already stashed the triplet.
 
-    The A5 NPU combine (``mhc_pre_dpskv4`` with ``cann_recipes_infer_cann920``,
-    see ``_npu_combine_premix``) predicts
+    The NPU combine (``mhc_pre_dpskv4``, see ``_npu_combine_premix``) predicts
     this sublayer's ``(pre, post, comb)`` as a by-product and parks it on
     ``state.stats``.  This consumes the fused operator's coefficients exactly
     like the target model does (``precomputed=state.stats`` through
@@ -383,10 +382,6 @@ def mix_stats_from_state(
 
 
 def _mix_stats_impl(hc: HcSubLayer, x: torch.Tensor) -> HcTriplet:
-    if _is_npu and not is_npu_arch35() and hc.cfg.pre_from_prev:
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import mix_stats_torch
-
-        return mix_stats_torch(hc, x)
     from sglang.kernels.ops.layernorm.mhc import (
         hc_mix_stats,
         hc_mix_stats_sinkhorn,
@@ -555,18 +550,7 @@ def _npu_combine_premix(
     x: torch.Tensor,
     apply_pre: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    """A5 single-pass mHC pre-mix + coefficient prediction.
-
-    ``combine`` collapses the streams and ``mix_stats`` predicts the triplet in
-    two steps elsewhere; the AscendC kernel does both in one launch -- it folds
-    the residual with the *previous* sublayer's pre-mix and returns this
-    sublayer's own ``(pre, post, comb)``. Those coefficients are stashed on
-    ``state.stats``, which ``_compute_triplet`` prefers over re-predicting, so the
-    post that follows consumes them.
-
-    Recipes: models/deepseek_v4_1/models/modules/op_impls/mhc.py L57-L71
-    (``hc_pre_ascendc``) and modeling_deepseek.py L1621-L1624 / L1638-L1640.
-    """
+    """Fold the previous pre-mix and cache the current triplet in one NPU call."""
     cfg = hc.cfg
     if x.shape[0] == 0:
         # Idle / DP-padding rank: nothing to mix, and the coefficient writers
@@ -577,12 +561,6 @@ def _npu_combine_premix(
             x.new_empty((0, cfg.mult, cfg.mult), dtype=torch.float32),
         )
         return hc.norm(x[:, 0, :])
-    if not is_npu_arch35():
-        from sglang.srt.hardware_backend.npu.dsv4.dsv4_mhc import mix_stats_torch
-
-        state.stats = mix_stats_torch(hc, x)
-        mixed = x[:, 0, :] if apply_pre is None else combine_premix(x, apply_pre)
-        return hc.norm(mixed)
     if apply_pre is None:
         # The first sublayer has no previous pre-mix to fold; seed the identity
         # one-hot (stream 0 on its own).
@@ -601,7 +579,6 @@ def _npu_combine_premix(
         cfg.rms_eps,
         pre_mix=apply_pre,
         return_pre=True,
-        impl="cann_recipes_infer_cann920",
     )
     state.stats = (pre, post_mix, comb)
     return hc.norm(y)
@@ -820,39 +797,6 @@ def _can_use_mega_mhc(cfg: HcConfig) -> bool:
     return get_platform().is_sm100
 
 
-def _run_flydsl_mega_mhc(
-    hc: HcSubLayer,
-    residual: torch.Tensor,
-    pre: Optional[torch.Tensor],
-    **post: torch.Tensor,
-) -> Tuple[torch.Tensor, torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    """One aiter ``flydsl_mega_mhc`` launch for ``hc``; ``post`` holds the previous
-    post's operands, empty at a closed seam. Returns (residual, normalized, triplet)."""
-    from aiter.ops.flydsl import flydsl_mega_mhc
-
-    updated, post_mix, comb, normalized, next_pre = flydsl_mega_mhc(
-        residual,
-        hc.fn,
-        hc.scale,
-        hc.base,
-        hc.cfg.rms_eps,
-        hc.cfg.eps,
-        hc.cfg.eps,
-        2.0,
-        hc.cfg.sinkhorn_iters,
-        pre,
-        norm_weight=hc.norm.weight,
-        norm_eps=hc.norm.variance_epsilon,
-        out_dtype="bf16",
-        **post,
-    )
-    if post_mix.ndim == 3:
-        post_mix = post_mix.squeeze(-1)
-    if next_pre.ndim == 3:
-        next_pre = next_pre.squeeze(-1)
-    return updated, normalized, (next_pre, post_mix, comb)
-
-
 def _hip_flydsl_mega_mhc(
     y: torch.Tensor,
     residual: torch.Tensor,
@@ -862,45 +806,34 @@ def _hip_flydsl_mega_mhc(
     nxt: HcSubLayer,
 ) -> HcState:
     """ROCm Mega-mHC on gfx950. bf16 norm; the next GEMM still quantizes."""
-    updated, normalized, stats = _run_flydsl_mega_mhc(
-        hc=nxt,
-        residual=residual,
-        pre=pre,
+    from aiter.ops.flydsl import flydsl_mega_mhc
+
+    post_in = post_mix.unsqueeze(-1) if post_mix.ndim == 2 else post_mix
+    residual_out = torch.empty_like(residual)
+    updated, next_post, next_comb, normalized, next_pre = flydsl_mega_mhc(
+        residual,
+        nxt.fn,
+        nxt.scale,
+        nxt.base,
+        nxt.cfg.rms_eps,
+        nxt.cfg.eps,
+        nxt.cfg.eps,
+        2.0,
+        nxt.cfg.sinkhorn_iters,
+        pre,
         sublayer_out=y,
-        post_layer_mix=post_mix.unsqueeze(-1) if post_mix.ndim == 2 else post_mix,
+        post_layer_mix=post_in,
         comb_res_mix=comb,
-        residual_out=torch.empty_like(residual),
+        norm_weight=nxt.norm.weight,
+        norm_eps=nxt.norm.variance_epsilon,
+        residual_out=residual_out,
+        out_dtype="bf16",
     )
-    return HcState(updated, pre, HcNormed(normalized), stats)
-
-
-def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
-    """Whether gfx950 Mega-mHC can run this hyper-connection at a closed seam."""
-    return (
-        _is_hip
-        and _can_use_mega_mhc(hc.cfg)
-        and make_boundary(hc.norm, accepts_mxfp8=False).norm_fusable
-    )
-
-
-def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
-    """At a closed seam (the first layer, an Engram layer) of a prefill step, one no-post
-    Mega-mHC launch runs the combine, norm and triplet. Consumes ``state``, as `combine`
-    would."""
-    if (
-        not extend
-        or state.input is not None
-        or state.stats is not None
-        or state.residual.shape[0] == 0
-    ):
-        return state
-    # The first layer has no pre: identity pre takes stream 0, as `_combine` does.
-    _, normalized, stats = _run_flydsl_mega_mhc(
-        hc=hc, residual=state.residual, pre=state.pre
-    )
-    opened = HcState(state.residual, state.pre, HcNormed(normalized), stats)
-    state.release()
-    return opened
+    if next_post.ndim == 3:
+        next_post = next_post.squeeze(-1)
+    if next_pre.ndim == 3:
+        next_pre = next_pre.squeeze(-1)
+    return HcState(updated, pre, HcNormed(normalized), (next_pre, next_post, next_comb))
 
 
 def _can_use_decode_post_combine(cfg: HcConfig, rows: int) -> bool:

@@ -17,17 +17,16 @@ typedef unsigned u32x4 __attribute__((ext_vector_type(4)));
 struct __attribute__((packed)) Args {
     const uint16_t* x; const uint8_t* w1; const uint8_t* s1; const uint8_t* w2; const uint8_t* s2;
     const int32_t* ids; const float* wts; uint16_t* hbuf; int32_t* ctrl; uint16_t* out; float* acc;
-    int32_t tok, slots, E, pad;
+    int32_t tok, slots, E;
+    float swiglu_limit;  // > 0: silu(min(g, L)) * clamp(u, -L, L)
 };
 static_assert(sizeof(Args) == 104, "kernarg ABI drift: keep in sync with Args in __init__.py");
 static constexpr int DIM = 4096;
 static constexpr int MAX_NSLOT = 704;    // tok*slots <= 704 (tok <= 64 at 11 slots)
 
 __device__ __forceinline__ float e8m0_to_f32(uint32_t b) { return __uint_as_float(b << 23); }
-// byte offset of e8m0 scale (row, col) in the e8m0_shuffle layout of a [rows, C] scale; e8m0_shuffle pads C up to a
-// multiple of 8 (C = 4 at per-rank intermediate 128)
 __device__ __forceinline__ uint32_t sc_off(uint32_t row, uint32_t col, uint32_t C) {
-    return ((((row >> 5) * ((C + 7) >> 3) + (col >> 3)) * 4 + (col & 3)) * 16 + (row & 15)) * 4 + ((col >> 2) & 1) * 2 + ((row >> 4) & 1);
+    return ((((row >> 5) * (C >> 3) + (col >> 3)) * 4 + (col & 3)) * 16 + (row & 15)) * 4 + ((col >> 2) & 1) * 2 + ((row >> 4) & 1);
 }
 __device__ __forceinline__ bf16x8 cvt8(uint32_t d, float sc) {
     bf16x2 a = __builtin_amdgcn_cvt_scalef32_pk_bf16_fp4(d, sc, 0);
@@ -222,8 +221,12 @@ __device__ __forceinline__ void p1_body(const Args& a) {
             for (int i = 0; i < 4; ++i) {
                 const int mm = 4 * q + i;
                 if (mm < me) {
-                    const float gv = s_red[0][j][i][lane] + s_red[1][j][i][lane];
-                    const float uv = s_red[2][j][i][lane] + s_red[3][j][i][lane];
+                    float gv = s_red[0][j][i][lane] + s_red[1][j][i][lane];
+                    float uv = s_red[2][j][i][lane] + s_red[3][j][i][lane];
+                    if (a.swiglu_limit > 0.f) {
+                        gv = fminf(gv, a.swiglu_limit);
+                        uv = fminf(fmaxf(uv, -a.swiglu_limit), a.swiglu_limit);
+                    }
                     const float hv = gv / (1.f + __expf(-gv)) * uv;
                     a.hbuf[((size_t)s_tok[rank + mm] * slots + s_slot[rank + mm]) * INTER + (s * NTS + j) * 16 + r] = f2bf(hv);
                 }
@@ -409,9 +412,8 @@ extern "C" __global__ void __launch_bounds__(256) smallm_p2_i256_s10(Args a) { p
 extern "C" __global__ void __launch_bounds__(256) smallm_p2b_i256(Args a) { p2b_body<256>(a); }
 extern "C" __global__ void __launch_bounds__(256) smallm_p2_i512_s11(Args a) { p2_body<512, 11>(a); }
 extern "C" __global__ void __launch_bounds__(256) smallm_p2_i512_s10(Args a) { p2_body<512, 10>(a); }
-extern "C" __global__ void __launch_bounds__(256) smallm_p1_i128_c16(Args a) { p1_body<128, 4, 16>(a); }
-extern "C" __global__ void __launch_bounds__(256) smallm_p2_i128_s11(Args a) { p2_body<128, 11>(a); }
-extern "C" __global__ void __launch_bounds__(256) smallm_p2_i128_s10(Args a) { p2_body<128, 10>(a); }
+extern "C" __global__ void __launch_bounds__(256) smallm_p2_i512_s9(Args a) { p2_body<512, 9>(a); }
+extern "C" __global__ void __launch_bounds__(256) smallm_p2_i512_s8(Args a) { p2_body<512, 8>(a); }
 extern "C" __global__ void __launch_bounds__(256) smallm_f8_p1_i256_c16(Args a) { p1_body<256, 4, 16, true>(a); }
 extern "C" __global__ void __launch_bounds__(256) smallm_f8_p1_i128_c16(Args a) { p1_body<128, 4, 16, true>(a); }
 extern "C" __global__ void __launch_bounds__(256) smallm_f8_p2_i256_s11(Args a) { p2_body<256, 11, true>(a); }
