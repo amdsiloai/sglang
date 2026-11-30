@@ -2,9 +2,9 @@ name: Fork sync
 
 on:
   schedule:
-    # 23:17 UTC, Sunday through Thursday: the evening before each weekday. Off the top of
-    # the hour, where GitHub's scheduler is most loaded.
-    - cron: "17 23 * * 0-4"
+    # 23:17 UTC on Friday, once a week. The run finishes Friday-Saturday night and the weekend
+    # resolver run uses it. Off the top of the hour, where GitHub's scheduler is most loaded.
+    - cron: "17 23 * * 5"
   workflow_dispatch:
 
 permissions:
