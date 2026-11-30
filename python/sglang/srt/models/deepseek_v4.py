@@ -2603,8 +2603,13 @@ class MQALayer(MqaAttentionBase):
                 )
                 kv = None
             elif in_replay_tail_graph():
-                assert not fuse_q_rope
-                bcg_tail_kv_store(self, x_linear, positions, qkv_a)
+                bcg_tail_kv_store(
+                    self,
+                    x=x_linear,
+                    positions=positions,
+                    qkv_a=qkv_a,
+                    q_rope=q if fuse_q_rope else None,
+                )
                 kv = None
             else:
                 self._compute_kv_to_cache(
@@ -3221,6 +3226,10 @@ class MQALayer(MqaAttentionBase):
             )
             and not should_skip_mlp_all_reduce()
         )
+        if _is_gfx95_supported and not defer_all_reduce:
+            fused_o = _hip.fused_wo_b(self, o)
+            if fused_o is not None:
+                return fused_o
         o, _ = self.wo_b(
             o.flatten(1) if isinstance(o, torch.Tensor) else o,
             skip_all_reduce=defer_all_reduce,
@@ -4209,16 +4218,8 @@ class DeepseekV4Model(nn.Module):
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
             attn_backend = get_attn_backend()
-            # None inside a HIP prefill CUDA graph: the late layers run every row.
-            # On CUDA the tail is required, so a missing one is a bug.
-            tail_metadata = attn_backend.tail_forward_metadata
-            if tail_metadata is None:
-                assert not (
-                    _is_cuda and attn_backend.enable_decoder_swa_bounded_replay
-                ), "CUDA prefill is missing the SWA tail"
-            else:
-                tail = tail_metadata.late_layer_tail
-                self._check_late_layer_tail_readers(forward_batch, tail)
+            tail = attn_backend.tail_forward_metadata.late_layer_tail
+            self._check_late_layer_tail_readers(forward_batch, tail)
         tail_in_graph = (
             tail is not None
             and tail.scatter_indices is not None
@@ -5198,16 +5199,7 @@ class DeepseekV4ForCausalLM(
             and self.model.late_layer_start is not None
             and forward_batch.forward_mode.is_extend_without_speculative()
         ):
-            attn_backend = get_attn_backend()
-            # None inside a HIP prefill CUDA graph: the late layers run every row.
-            # On CUDA the tail is required, so a missing one is a bug.
-            tail_metadata = attn_backend.tail_forward_metadata
-            if tail_metadata is None:
-                assert not (
-                    _is_cuda and attn_backend.enable_decoder_swa_bounded_replay
-                ), "CUDA prefill is missing the SWA tail"
-                return None
-            return tail_metadata.late_layer_tail
+            return get_attn_backend().tail_forward_metadata.late_layer_tail
         return None
 
     def postprocess_cp_output(self, hidden_states, forward_batch):
@@ -5483,6 +5475,12 @@ class DeepseekV4ForCausalLM(
                 module.mega_shared_l1_weights, module.mega_shared_l2_weights = (
                     build_mega_moe_shared_weights(module.shared_experts)
                 )
+
+        if _is_gfx95_supported:
+            # only MQALayer routes wo_b through _hip.fused_wo_b
+            _hip.prepare_fused_wo_b(
+                [m.wo_b for m in self.modules() if isinstance(m, MQALayer)]
+            )
 
     @staticmethod
     def remap_weight_name_to_dpsk_hf_format(
