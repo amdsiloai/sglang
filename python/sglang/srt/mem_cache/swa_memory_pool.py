@@ -147,11 +147,13 @@ class SWAKVPool(BaseSWAKVPool):
             if isinstance(pool, MHATokenToKVPool):
                 pool.model_layer_ids = tuple(layer_ids)
         self.dsa_kv_cache_store_fp8 = False
+        self.dsa_kv_cache_store_mxfp4 = False
         self.kv_scale_ue8m0 = False
         self.kv_cache_dim = None
         self.index_head_dim = None
         if isinstance(self.full_kv_pool, MLATokenToKVPool):
             self.dsa_kv_cache_store_fp8 = self.full_kv_pool.dsa_kv_cache_store_fp8
+            self.dsa_kv_cache_store_mxfp4 = self.full_kv_pool.dsa_kv_cache_store_mxfp4
             self.kv_scale_ue8m0 = self.full_kv_pool.kv_scale_ue8m0
             self.kv_cache_dim = self.full_kv_pool.kv_cache_dim
         if isinstance(self.full_kv_pool, DSATokenToKVPool):
@@ -243,9 +245,6 @@ class SWAKVPool(BaseSWAKVPool):
 
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()
-
-    def get_swa_kv_scale_buf_infos(self):
-        return self.swa_kv_pool.get_kv_scale_buf_infos()
 
     def get_state_buf_infos(self):
         swa_kv_data_ptrs, swa_kv_data_lens, swa_kv_item_lens = (

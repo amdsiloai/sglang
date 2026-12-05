@@ -45,6 +45,10 @@ from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention_flags,
 )
+from sglang.srt.layers.quantization.fp4_utils import (
+    initialize_fp4_gemm_config,
+    reject_rocm_only_fp4_gemm_backend,
+)
 from sglang.srt.managers.io_struct import (
     ProfileReq,
     ProfileReqType,
@@ -65,6 +69,7 @@ from sglang.srt.multimodal.encoder_preprocessing import (
 from sglang.srt.multimodal.media_io import configure_worker_media_policy
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import EncoderMetricsCollector
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
     get_device,
@@ -76,7 +81,7 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils import current_device_stream
+from sglang.srt.utils.device import is_hip
 from sglang.srt.utils.network import (
     NetworkAddress,
     config_socket,
@@ -118,8 +123,8 @@ ENCODER_MAX_BATCH_SIZE_EXPLICIT = envs.SGLANG_ENCODER_MAX_BATCH_SIZE.is_set()
 ENCODER_REQ_TIMEOUT = envs.SGLANG_ENCODER_REQ_TIMEOUT.get()
 
 
-async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
-    """Keep task-owned resources live until cancellation reaches a safe point."""
+async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
+    """Keep resources live until the shielded operation reaches a safe point."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -137,13 +142,6 @@ async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
                 exc_info=task.exception(),
             )
         raise
-
-
-async def _await_transfer_completion(awaitable, operation: str):
-    """Do not let cancellation outlive a zero-copy transfer using its buffer."""
-    return await await_task_completion_on_cancel(
-        asyncio.ensure_future(awaitable), operation
-    )
 
 
 class EncoderMetaRegistry:
@@ -527,7 +525,7 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
         attr: _normalize_aux_value(mm_inputs.get(attr))
         for attr in video_meta_attrs_for(model_type)
     }
-    if model_type == "kimi_k3":
+    if model_type in ("kimi_k3", "kimi_k31"):
         aux["original_image_sizes"] = _normalize_aux_value(
             mm_inputs.get("original_image_sizes")
         )
@@ -579,6 +577,12 @@ class MMEncoder:
         )
 
         torch.get_device_module(self.device).set_device(self.gpu_id)
+        # The encoder loads its model without a scheduler, so resolve the ROCm
+        # FP4 GEMM backend for this device before the Quark linears are built.
+        if is_hip():
+            initialize_fp4_gemm_config(self.gpu_id)
+        else:
+            reject_rocm_only_fp4_gemm_backend()
 
         init_distributed_environment(
             backend=get_default_distributed_backend(self.device),
@@ -1578,7 +1582,7 @@ class MMEncoder:
                 offset += num_tokens
 
             if is_epd_accelerator(self.device):
-                current_device_stream(self.device).synchronize()
+                current_platform.synchronize()
             return mm_embedding
         finally:
             if hit_view_hashes:
@@ -1629,7 +1633,7 @@ class MMEncoder:
 
         self.mm_global_cache.wait_load_to_device(copy_handles)
         if is_epd_accelerator(mm_embedding.device):
-            current_device_stream(mm_embedding.device).synchronize()
+            current_platform.synchronize()
         return mm_embedding
 
     async def _compute_global_cache_embedding(
@@ -2038,8 +2042,10 @@ class MMEncoder:
             # Queue sends in order under the lock, then wait for buffer
             # ownership independently so libzmq can pipeline the connection.
             try:
-                await _await_transfer_completion(
-                    asyncio.to_thread(tracker.wait, self.send_timeout),
+                await await_task_completion_on_cancel(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, tracker.wait, self.send_timeout
+                    ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
             except Exception:
@@ -2076,7 +2082,7 @@ class MMEncoder:
             finally:
                 sock.close(linger=5000)
 
-        await _await_transfer_completion(
+        await await_task_completion_on_cancel(
             asyncio.get_running_loop().run_in_executor(self.executor, send_with_socket),
             f"ZMQ transfer for req_id={mm_data.req_id}",
         )
@@ -2097,8 +2103,11 @@ class MMEncoder:
         size: int,
     ) -> int:
         """Keep the send active until its blocking transfer stops using the MR."""
-        return await _await_transfer_completion(
-            asyncio.to_thread(
+        # Event-loop shutdown cancels all Tasks, including shielded Tasks.
+        # Await the executor Future directly to keep the MR live until completion.
+        return await await_task_completion_on_cancel(
+            asyncio.get_running_loop().run_in_executor(
+                None,
                 self.engine.transfer_sync,
                 session_id,
                 source_address,
@@ -2196,7 +2205,7 @@ class MMEncoder:
             # transfer_sync bypasses device streams, so device writes (forward and
             # the per-request clones) must land before /send reads the buffers.
             if keep_on_gpu and is_epd_accelerator(mm_embedding.device):
-                current_device_stream(mm_embedding.device).synchronize()
+                current_platform.synchronize()
             self._stage_embedding_batch(staged_embeddings)
             return results
         except BaseException:

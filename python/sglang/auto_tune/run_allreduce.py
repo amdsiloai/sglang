@@ -10,6 +10,34 @@ GPU. ``--sizes`` is the message sizes in bytes. Each is timed as a bf16 tensor.
 ``allreduce_configs_eager.json`` for ``SGLANG_TUNED_EAGER_CONFIG``.
 ``--graph 1`` times calls captured into a CUDA graph and writes
 ``allreduce_configs_graph.json`` for ``SGLANG_TUNED_GRAPH_CONFIG``.
+
+``--source server`` is a separate run that times the server's own
+``GroupCoordinator.all_reduce`` instead of the scanned communicators, and
+writes ``allreduce_server_<mode>.json``. It is a reference for comparison and
+cannot be loaded as a tuned table.
+
+How a run goes. Every rank runs all of it, on its own GPU, unless a step says
+rank 0:
+
+    torchrun --nproc_per_node=8
+      |
+      +-- rank r on GPU r (r = 0..7): the same program in every process
+            |
+            main()
+              1. parse and check the arguments
+              2. _init_distributed: set_device(LOCAL_RANK), then
+                 init_process_group("nccl")
+              3. check that --tp equals the number of processes
+              4. run_allreduce_tuning -> tune_allreduce (--source server opens
+                 only GroupCoordinator.all_reduce, the rest is the same)
+                   for each size, for each backend:
+                     barrier -> _agree -> pass 1 timing -> _combine_ranks
+                     -> pass 2 timing (eager only) -> _combine_ranks
+                     -> keep the smallest time
+                   the ranks meet at every barrier and _combine_ranks
+              5. rank 0 only: print the progress, write
+                 allreduce_configs_<mode>.json and print the summary
+              6. destroy_process_group
 """
 
 from __future__ import annotations
@@ -27,6 +55,7 @@ from sglang.auto_tune.allreduce_tuner import (
     _SYNC_EVERY,
     DEFAULT_NUM_WARMUP,
     QR_QUANT_REGIMES,
+    SOURCES,
     print_allreduce_summary,
     run_allreduce_tuning,
 )
@@ -96,10 +125,11 @@ examples:
     parser.add_argument(
         "--median",
         type=_bool01,
-        default=False,
+        default=True,
         help=(
-            "1: winner from the median of per-call (eager) or per-replay "
-            "(graph) times. 0 (default): mean of one timed loop."
+            "Each call (eager) or replay (graph) counts as the time of the "
+            "slowest rank. 1 (default): winner from the median of those "
+            "times. 0: their mean."
         ),
     )
     parser.add_argument(
@@ -234,6 +264,31 @@ examples:
         ),
     )
     parser.add_argument(
+        "--device-time",
+        type=_bool01,
+        default=True,
+        help=(
+            "Eager mode only. 1 (default): also time each backend with a spin "
+            "kernel keeping the launch queue ahead of the GPU, and report that "
+            "device time next to the dispatch time. It takes about as long "
+            "again as the eager timing. 0: skip it."
+        ),
+    )
+    parser.add_argument(
+        "--source",
+        choices=SOURCES,
+        default="tuner",
+        help=(
+            "tuner (default): time every communicator the scan finds. server: "
+            "time only the server's GroupCoordinator.all_reduce, which picks "
+            "its own kernel for each size, as a reference to compare the "
+            "tuner's table against. Use a separate torchrun session for each. "
+            "The server run writes allreduce_server_<eager|graph>.json, "
+            "which SGLANG_TUNED_*_CONFIG cannot load. --skip, --scandir, "
+            "--qr-quant and the other tuner options are ignored."
+        ),
+    )
+    parser.add_argument(
         "--timeout",
         dest="stack_period_s",
         type=float,
@@ -352,10 +407,12 @@ def main(argv: list[str] | None = None) -> None:
             num_warmups=args.num_warmups,
             use_median=args.median,
             sync_every=args.sync_every,
+            device_time=args.device_time,
+            source=args.source,
             aiter_dir=args.aiter_dir,
             sglang_dir=args.sglang_dir,
-            skip=tuple(name for group in args.skip for name in group),
-            scandirs=tuple(path for group in args.scandir for path in group),
+            skip=tuple(name for names in args.skip for name in names),
+            scandirs=tuple(path for paths in args.scandir for path in paths),
         )
         if rank == 0:
             print_allreduce_summary(results)

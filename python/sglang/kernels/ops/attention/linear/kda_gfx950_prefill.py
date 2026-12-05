@@ -3,9 +3,7 @@
 
 ``TritonKDAKernel.extend`` tries :func:`extend` first on ROCm. It returns None for
 anything the kernel does not cover, and the caller keeps the Triton ``chunk_kda``
-path. Used on gfx950 only. Batch-invariant mode keeps ``chunk_kda``: the kernel's
-launch layout follows the batch's longest sequence, so a long sequence's rows
-depend on its batchmates.
+path. Used on gfx950 only.
 
 The kernel is ``attention.kda_prefill_gfx950`` (``KernelBackend.KDA``), implemented
 in ``sglang.kernels.kda_kernels.kda_prefill_gfx950``.
@@ -20,7 +18,6 @@ import torch
 from sglang.kernels.arch import current_arch
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 
 @lru_cache(maxsize=1)
@@ -61,7 +58,6 @@ def extend(
     track_ssm_h_src = kwargs.get("track_ssm_h_src")
     if not (
         available()
-        and not is_batch_invariant_mode_enabled()
         # spec-decode extends stay on the reference path
         and not kwargs.get("is_spec_decode", False)
         and (track_state is None) == (track_chunk_idx is None)
@@ -76,7 +72,7 @@ def extend(
         and A_log is not None
         and dt_bias is not None
         and all(x.dtype == torch.bfloat16 for x in (q, k, v, g, beta))
-        and ssm_states.dtype == torch.float32
+        and ssm_states.dtype in (torch.float32, torch.bfloat16)
         and ssm_states.is_contiguous()
         and q.shape == k.shape == v.shape == g.shape
         and q.ndim == 4

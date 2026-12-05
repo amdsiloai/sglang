@@ -552,6 +552,14 @@ def _is_step3p5(ctx):
     )
 
 
+def _is_step5(ctx):
+    return (
+        _is_step3p5(ctx)
+        and ctx.has_text("preserve_thinking")
+        and ctx.has_pattern(r"\{%-?\s*generation\s*-?%\}")
+    )
+
+
 def _is_step3(ctx):
     return ctx.has_text("<steptml:invoke") or (
         ctx.has_text("<｜tool_calls_begin｜>") and ctx.has_text("<｜tool_sep｜>")
@@ -627,6 +635,7 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
     DetectionRule(name="minimax", value="minimax", predicate=_is_minimax),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
@@ -674,6 +683,7 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
     DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
@@ -916,10 +926,7 @@ def _declare_python_template_parsers(server_args, template, needs) -> None:
 
 
 def _checkpoint_python_chat_template(server_args, template):
-    """The Python chat template replacing the checkpoint's ``template``, if any.
-
-    Mirrors TemplateManager's selection when ``--chat-template`` is not set.
-    """
+    """Resolve templates whose automatic parsers need config-aware matching."""
     from sglang.srt.parser.python_chat_template import (
         may_replace_jinja_template,
         resolve_python_chat_template,
@@ -964,6 +971,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
     if "KimiK3" in arch or model_type == "kimi_k3":
         reasoning_parser, tool_call_parser = "kimi_k3", "kimi_k3"
+    elif "Ernie5_5" in arch or model_type == "ernie5_5_moe":
+        reasoning_parser, tool_call_parser = "ernie55", "ernie55"
     elif arch == "IQuestQ1ForCausalLM":
         reasoning_parser, tool_call_parser = "iquest_q1", "iquest_q1"
     elif arch in (
@@ -1083,6 +1092,7 @@ def resolve_auto_parsers(server_args) -> None:
             return
 
     from sglang.srt.hf_transformers import get_tokenizer
+    from sglang.srt.hf_transformers.mistral_utils import is_mistral_common_tokenizer
 
     try:
         explicit_jinja_template = _load_explicit_jinja_template(chat_template_arg)
@@ -1107,7 +1117,7 @@ def resolve_auto_parsers(server_args) -> None:
 
     # A mistral-common tokenizer renders chats without Jinja; its chat_template
     # is a placeholder that no template rule can match.
-    if chat_template_arg is None and "MistralCommon" in type(tokenizer).__name__:
+    if chat_template_arg is None and is_mistral_common_tokenizer(tokenizer):
         declare_resolution(
             server_args,
             "template-detection",

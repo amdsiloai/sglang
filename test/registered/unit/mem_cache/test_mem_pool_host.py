@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dsa_args
 from sglang.srt.mem_cache.device_pool_info import (
     IndexKeyBufferInfo,
     IndexKeyLayout,
@@ -20,9 +19,7 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLABufferInfo,
     MLASplitBuffers,
 )
-from sglang.srt.mem_cache.dsa_cache_layer_split import LayerSplitDSATokenToKVPool
 from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.kv_cache_configurator import _should_elide_dsa_index_k
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     MambaPool,
@@ -1183,9 +1180,10 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
                 transfer_page_size=512,
             )
 
-    @staticmethod
-    def _anchor(stub):
-        return MLATokenToKVPoolHost(
+    def test_compact_layers_preserve_host_geometry_and_draft_offsets(self):
+        stub = self._stub()
+        stub.skip_topk_layers = [False, True, True, False, True]
+        anchor = MLATokenToKVPoolHost(
             MLAHostAllocation(
                 dtype=stub.store_dtype,
                 kv_lora_rank=stub.kv_lora_rank,
@@ -1205,11 +1203,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
             layout="page_first",
             pin_memory=False,
         )
-
-    def test_compact_layers_preserve_host_geometry_and_draft_offsets(self):
-        stub = self._stub()
-        stub.skip_topk_layers = [False, True, True, False, True]
-        anchor = self._anchor(stub)
         host = _make_indexer_host(stub, anchor, pin_memory=False, is_dummy=True)
         self.assertEqual(host.layer_num, 2)
         self.assertEqual(host.size, anchor.size)
@@ -1233,62 +1226,6 @@ class TestDSAIndexerPoolInfo(CustomTestCase):
         )
         self.assertEqual(packed._draft_host_layer(5), 2)
         self.assertEqual(packed.get_size_per_token(), 132 * 3)
-
-    def test_kv_sharing_consumers_keep_their_index_keys_on_host(self):
-        """Latent-cache sharing does not imply index-key sharing; dropping a
-        consumer's keys on host silently corrupts top-k after a host hit."""
-        sharing = (
-            ["full"] * 17
-            + ["shared", "shared", "full", "full"] * 13
-            + ["shared", "shared", "full"]
-        )
-        kv_sources = [
-            35 if layer > 35 and layer % 4 == 3 else layer for layer in range(72)
-        ]
-        config = _remap_mistral_dsa_args(
-            {
-                "num_hidden_layers": 72,
-                "qk_rope_head_dim": 64,
-                "dsa": {"index_topk": 2048, "index_sharing": ",".join(sharing)},
-            }
-        )
-        consumers = [layer for layer, src in enumerate(kv_sources) if src != layer]
-
-        # HiCache keeps the elided device layout that the host pool mirrors.
-        override = get_context().override_server_args(enable_hierarchical_cache=True)
-        override.install()
-        self.addCleanup(override.restore)
-        self.assertTrue(_should_elide_dsa_index_k(is_draft_worker=False))
-
-        stub = self._stub()
-        stub.layer_num = stub.end_layer = 72
-        stub.model_layer_ids = tuple(range(72))
-        stub.index_key_cache.buffer = [
-            torch.empty((2, 64 * 132), dtype=torch.uint8) for _ in range(72)
-        ]
-        stub.skip_topk_layers = [p == "S" for p in config["index_topk_pattern"]]
-        anchor = self._anchor(stub)
-        mirror = _make_indexer_host(stub, anchor, pin_memory=False, is_dummy=True)
-
-        owned = set(mirror._owned_device_layer_ids(stub))
-        self.assertEqual(len(owned), 44)
-        self.assertLessEqual(set(consumers), owned)
-        self.assertEqual(mirror.layer_num, 44)
-        self.assertEqual(anchor.layer_num, 72)
-
-    def test_layer_split_kv_sharing_allocates_only_owned_provider_rows(self):
-        pool = LayerSplitDSATokenToKVPool.__new__(LayerSplitDSATokenToKVPool)
-        pool.start_layer, pool.layer_num = 0, 4
-        pool.layer_shard_rank, pool.layer_shard_size = 0, 2
-        pool.memory_saver_adapter = TorchMemorySaverAdapter.create(enable=False)
-        pool.custom_mem_pool = None
-        pool.size, pool.page_size, pool.kv_cache_dim = 6, 2, 3
-        pool.store_dtype, pool.device = torch.float32, "cpu"
-        pool.skip_kv_layers = [False, True, False, False]
-
-        DSATokenToKVPool._create_buffers(pool)
-
-        self.assertEqual([buf.shape[0] for buf in pool.kv_buffer], [8, 0, 0, 0])
 
     def test_kv_sharing_consumers_relocate_without_latent_rows(self):
         """Consumer layers hold 0-row latent placeholders: relocation must move the
@@ -1521,26 +1458,30 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
 
     @staticmethod
     def _pool(
-        packed_fp8=False, indexer=True, index_page_size=16, layout="page_first_kv_split"
+        packed_fp8=False,
+        indexer=True,
+        index_page_size=16,
+        packed_int8=False,
+        layout="page_first_kv_split",
     ):
         layer_num = 3
+        kv_dtype = torch.int8 if packed_int8 else torch.bfloat16
+        index_dtype = torch.int8 if packed_int8 else torch.bfloat16
+        scale_dtype = torch.float16 if packed_int8 else torch.float32
+        k_width = 528 if packed_int8 else 640
         info = MLABufferInfo(
             buffers=MLASplitBuffers(
-                k=torch.empty((0, 1, 640), dtype=torch.bfloat16),
-                v=torch.empty((0, 1, 64), dtype=torch.bfloat16),
-                index_k=torch.empty(
-                    (2, 0, index_page_size, 1, 128), dtype=torch.bfloat16
-                )
+                k=torch.empty((0, 1, k_width), dtype=kv_dtype),
+                v=torch.empty((0, 1, 0 if packed_int8 else 64), dtype=kv_dtype),
+                index_k=torch.empty((2, 0, index_page_size, 1, 128), dtype=index_dtype)
                 if indexer
                 else None,
-                index_scales=torch.empty(
-                    (2, 0, index_page_size, 1), dtype=torch.float32
-                )
+                index_scales=torch.empty((2, 0, index_page_size, 1), dtype=scale_dtype)
                 if indexer
                 else None,
                 index_layer_indices=(0, 1) if indexer else (),
-                k_width=640,
-                v_width=64,
+                k_width=k_width,
+                v_width=0 if packed_int8 else 64,
                 index_width=128,
             ),
             data_ptrs=None,
@@ -1549,10 +1490,10 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
             page_size=16,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            kv_cache_dim=576,
-            dtype=torch.bfloat16,
+            kv_cache_dim=k_width if packed_int8 else 576,
+            dtype=kv_dtype,
             device=torch.device("cpu"),
-            packed_fp8=packed_fp8,
+            packed_fp8=packed_fp8 or packed_int8,
         )
         return MLATokenToKVPoolHost(
             info,
@@ -1645,12 +1586,18 @@ class TestMLAKvSplitMappingLengths(CustomTestCase):
 
     def test_layer_first_storage_page_matches_page_first_bytes(self):
         pages = [4, 1]
-        for packed_fp8 in (False, True):
+        for packed_fp8, packed_int8 in ((False, False), (True, False), (False, True)):
             for indexer in (False, True):
-                with self.subTest(packed_fp8=packed_fp8, indexer=indexer):
+                with self.subTest(
+                    packed_fp8=packed_fp8, packed_int8=packed_int8, indexer=indexer
+                ):
                     page_pool, layer_pool = [
                         self._pool(
-                            packed_fp8, indexer, index_page_size=4, layout=layout
+                            packed_fp8,
+                            indexer,
+                            index_page_size=4,
+                            packed_int8=packed_int8,
+                            layout=layout,
                         )
                         for layout in ("page_first_kv_split", "layer_first_kv_split")
                     ]

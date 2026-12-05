@@ -105,6 +105,7 @@ class NonCudaDecoderMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.moe_a2a_backend = get_moe_a2a_backend()
         self._next_layer = None
         self.local_boundary = None
         self.next_boundary = None
@@ -121,6 +122,11 @@ class NonCudaDecoderMixin:
         super().refresh_mhc_norm_weight_cache()
         self.local_boundary = None
         self.next_boundary = None
+        self.__dict__.pop("_mega_closed_seam", None)
+
+    @cached_property
+    def _mega_closed_seam(self) -> bool:
+        return mhc.can_use_mega_closed_seam(self.attn_hc)
 
     @cached_property
     def _can_fuse_attn_mhc(self):
@@ -153,6 +159,10 @@ class NonCudaDecoderMixin:
 
         def run_attn_hc(state: mhc.HcState) -> mhc.HcState:
             assert self.attn_hc is not None
+            if self._mega_closed_seam:
+                state = mhc.mega_closed_seam(
+                    hc=self.attn_hc, state=state, extend=local_boundary.extend
+                )
             residual = state.residual
             quantized = [] if self.self_attn.accepts_mxfp8_swizzled_input() else None
             mhc.fork_stats_stream(stats_stream)
@@ -351,6 +361,7 @@ class NonCudaDecoderMixin:
             forward_batch,
             input_ids,
             input_ids_global,
+            boundary_reduction=self.boundary_reduction,
             cp_return_contiguous=self.config.model_type == "deepseek_v41",
         )
         with prepared.scope():
@@ -402,7 +413,7 @@ class NonCudaDecoderMixin:
         state.hidden_states_after_input_norm = hidden_states
         state.attn_x_quant = x_quant
         # mori's op_output slices final_hidden_states[:num_tokens].
-        if get_moe_a2a_backend().is_mori():
+        if self.moe_a2a_backend.is_mori():
             state.num_tokens = attn_residual.shape[0]
         state.update(
             dict(

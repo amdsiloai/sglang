@@ -7,6 +7,7 @@ from sglang.srt.arg_groups.model_override_base import (
     _register_for,
     is_attention_backend_not_set,
     reject_dp_size_under_context_parallel,
+    require_static_dspark_ragged_verify,
     resolving_view,
     use_mla_backend,
 )
@@ -27,19 +28,7 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
-    if (cfg.speculative_algorithm or "").upper() == "DSPARK":
-        from sglang.srt.speculative.ragged_verify import (
-            RaggedVerifyMode,
-            read_ragged_verify_mode,
-        )
-
-        ragged_mode = read_ragged_verify_mode()
-        if ragged_mode is not RaggedVerifyMode.STATIC:
-            raise ValueError(
-                "DSA DCP with DSPARK requires SGLANG_RAGGED_VERIFY_MODE=static: the "
-                "DSA verify expands a uniform window per request (got "
-                f"{ragged_mode.value!r})."
-            )
+    require_static_dspark_ragged_verify(cfg, "DSA DCP with DSPARK")
     # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
     overrides = {}
     if not platform.is_npu:
@@ -77,7 +66,8 @@ def _dsa_only_attention_overrides(cfg: Any) -> dict:
 
 def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
     unsupported = {
-        "speculative decoding": cfg.speculative_algorithm is not None,
+        "speculative decoding other than DFLY": cfg.speculative_algorithm
+        not in (None, "DFLY"),
         "DP attention": attn_dp_enabled_of(cfg),
         "--moe-a2a-backend": cfg.moe_a2a_backend != "none" or cfg.enable_waterfill,
         "--enable-hierarchical-cache": cfg.enable_hierarchical_cache,

@@ -10,8 +10,12 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.utils import is_cuda
+from sglang.srt.environ import envs
+from sglang.srt.utils import is_cuda, is_hip
+
+_stream_packed_decode_state = (
+    is_hip() and not envs.SGLANG_DISABLE_ROCM_GDN_DECODE_TUNING.get()
+)
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -211,6 +215,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+    STREAM_STATE: tl.constexpr = False,
 ):
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
@@ -232,7 +237,12 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_h0 = h0 + state_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
+    # Each state tile is read and written exactly once per step: keep it out of the caches.
+    if STREAM_STATE:
+        b_h = tl.load(p_h0, mask=mask_h, other=0, eviction_policy="evict_first")
+    else:
+        b_h = tl.load(p_h0, mask=mask_h, other=0)
+    b_h = b_h.to(tl.float32)
 
     p_mixed = mixed_qkv + i_n * stride_mixed_qkv_tok
     q_off = i_h * K + o_k
@@ -265,7 +275,10 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_ht = ht + state_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+    if STREAM_STATE:
+        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h, cache_modifier=".cs")
+    else:
+        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
 def fused_recurrent_gated_delta_rule_packed_decode(
@@ -411,6 +424,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        STREAM_STATE=_stream_packed_decode_state,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -637,6 +651,27 @@ def fused_recurrent_kda_packed_decode(
             f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
         )
 
+    if use_qk_l2norm_in_kernel:
+        from sglang.kernels.ops.attention.fla import kda_packed_decode_rowstream
+
+        if kda_packed_decode_rowstream.covered(
+            mixed_qkv, a, b, initial_state, out, ssm_state_indices
+        ):
+            kda_packed_decode_rowstream.kda_packed_decode_rowstream(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                H,
+                lower_bound,
+            )
+            return out, initial_state
+
     # Batched-decode CUDA fast path:
     # row-streaming state update reaches the in-place R+W bandwidth of the
     # part (~9.6 TB/s) where this triton kernel tops out at ~5 TB/s holding a
@@ -644,12 +679,7 @@ def fused_recurrent_kda_packed_decode(
     # (reduction order); small batches keep triton (launch-bound anyway).
     # Safe-gate layers stay on triton: at GLM-5.3-Flash's 8-32 heads per rank it
     # is faster than the row-streaming kernel at every batch on H200 and B200.
-    # It only engages from a batch size up, so batch-invariant mode keeps triton.
-    if (
-        use_qk_l2norm_in_kernel
-        and lower_bound is None
-        and not is_batch_invariant_mode_enabled()
-    ):
+    if use_qk_l2norm_in_kernel and lower_bound is None:
         from sglang.kernels.ops.attention import kda_packed_decode as kda_decode_cuda
 
         if kda_decode_cuda.covered(

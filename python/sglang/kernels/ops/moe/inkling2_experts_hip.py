@@ -20,6 +20,7 @@ from sglang.kernels.ops.moe.inkling_moe import (
     compute_expert_block_metadata,
     compute_grouped_gemm_metadata,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_gfx942_supported, is_hip
 
 
@@ -351,6 +352,9 @@ def default_config(rows, num_experts, nvfp4=False, mfma_order=False):
     MFMA-order weights run experts_gluon, whose width is fixed. mfma_order: weights in
     experts_gluon's MFMA order, which take other prefill tiles with the same K split
     (bitwise)."""
+    if is_batch_invariant_mode_enabled():
+        # one tile and K order for every batch
+        return GemmConfig(16, 64, 256, 1, 4, 1)
     # MTP verify at c1 is 64 rows (8 draft tokens x top-8); above 64 rows the
     # consumers' reads of the FP32 partials cost more than splitting K saves
     if rows <= 64:
@@ -462,8 +466,8 @@ def expert_gemm(
         return out.unsqueeze(0)
     cfg = config or default_config(rows, num_experts, nvfp4, mfma_order)
     if config is None:
-        # Tensor-parallel experts are narrower than the tiles were swept for
-        # (e.g. 288 columns per rank at moe_tp 8): shrink to tiles that divide.
+        # Tiles narrower than the sweeps' widths (Inkling-2-Mini's w2 is 1152 = 9 x 128;
+        # 288 columns per rank at moe_tp 8) shrink until they divide.
         # Floors: BK spans whole MXFP8/NVFP4 scale blocks (32), BN one MFMA tile (16).
         cfg = cfg._replace(
             bk=_fit_tile(cfg.bk, width, 32), bn=_fit_tile(cfg.bn, out_size, 16)

@@ -13,6 +13,7 @@ maybe_stub_sgl_kernel()  # must precede any import that pulls in sgl_kernel
 import asyncio
 import copy
 import gc
+import itertools
 import json
 import unittest
 import uuid
@@ -394,9 +395,38 @@ class TestPythonChatTemplateSegments(CustomTestCase):
         self.assertEqual(ids, self.tokenizer.encode(rendered))
         self.assertEqual(documents_ids, ids)
 
+    def test_final_assistant_turn_preserves_reasoning(self):
+        """A final assistant reply with reasoning used to render as a user turn."""
+        self.tokenizer.add_tokens(["<think>", "</think>", "reason", "answer"])
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[
+                *self.messages,
+                {
+                    "role": "assistant",
+                    "reasoning_content": "reason",
+                    "content": "answer",
+                },
+            ],
+        )
+        result = self.chat._apply_jinja_template(request, None, False)
+        suffix = self.tokenizer.encode(
+            "<|assistant|><think>reason</think>answer<|assistant|><think>"
+        )
+        self.assertEqual(result.prompt_ids[-len(suffix) :], suffix)
+
 
 class ServingChatTestCase(CustomTestCase):
     # ------------- common fixtures -------------
+    @classmethod
+    def setUpClass(cls):
+        # The per-test collection in _close_event_loops would otherwise walk
+        # every object the imports created; freezing the survivors of one
+        # collection makes it scan only what tests allocate.
+        gc.collect()
+        gc.freeze()
+        cls.addClassCleanup(gc.unfreeze)
+
     def setUp(self):
         # The serving layer reads its config from the bags, so the fixture has
         # to publish one rather than hang the values off a mock manager.
@@ -925,14 +955,12 @@ class ServingChatTestCase(CustomTestCase):
             return self.chat._convert_to_internal_request(request)
 
     def test_response_template_parser_context_records_grammar_start(self):
-        """JSON-schema output starts after the reasoning only when the grammar
-        backend waits for it, which a pattern-only reasoning closer cannot; a
-        JSON answer then starts at the answer opener."""
+        """JSON output starts where the reasoning grammar releases the constraint."""
         pattern_closed = {
             **_DELIMITED_RESPONSE_TEMPLATE,
             "fields": {
                 **_DELIMITED_RESPONSE_TEMPLATE["fields"],
-                "thinking": {"open": "<think>", "close_pattern": "</think>"},
+                "thinking": {"open": "<think>", "close_pattern": r"</think>\s+"},
             },
         }
         json_object = {"response_format": {"type": "json_object"}}
@@ -960,6 +988,28 @@ class ServingChatTestCase(CustomTestCase):
                 self._use_delimited_response_template(reasoning_parser, *template)
                 _, request = self._convert_rendered_as("<assistant>", **fields)
                 self.assertEqual(request._response_parser_grammar_start, grammar_start)
+
+    def test_json_schema_after_reasoning_close_pattern(self):
+        """A literal regex closer defers JSON with or without a tool lookahead."""
+        template = copy.deepcopy(_DELIMITED_RESPONSE_TEMPLATE)
+        vocab = {"</think>": 248069, "<tool_call>": 248058}
+        for pattern in ("</think>", "</think>|(?=<tool_call>)"):
+            with self.subTest(pattern=pattern):
+                template["fields"]["thinking"] = {
+                    "open": "<think>",
+                    "close_pattern": pattern,
+                }
+                self._use_delimited_response_template("response_template", template)
+                self.tm.tokenizer.get_added_vocab.return_value = vocab
+                self.tm.tokenizer.encode.side_effect = lambda text, **_: (
+                    [vocab[text]] if text in vocab else []
+                )
+                _, request = self._convert_rendered_as(
+                    "<assistant><think>", response_format={"type": "json_object"}
+                )
+                self.assertEqual(
+                    request._response_parser_grammar_start, GRAMMAR_AFTER_REASONING
+                )
 
     def test_call_ended_by_another_stop_token_is_complete(self):
         """A complete call ended by a stop token other than its closer must not be
@@ -2757,10 +2807,11 @@ class ServingChatTestCase(CustomTestCase):
                 order.append(part)
         self.assertEqual(order, ["Sure.", "<call>", " Done."])
 
-    def test_response_template_messages_thinking_replay(self):
+    def test_template_messages_thinking_replay(self):
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
         from sglang.srt.parser.beam import BeamReasoningDetector
+        from sglang.srt.parser.reasoning_parser import Glm45Detector
 
         request = AnthropicMessagesRequest(
             model="x",
@@ -2791,9 +2842,14 @@ class ServingChatTestCase(CustomTestCase):
             (reads, content_only, None, False),
             (reads, None, "chatml", False),
         ]
-        for template, default, conversation, native in cases:
+        for (template, default, conversation, native), detector in itertools.product(
+            cases, (BeamReasoningDetector, Glm45Detector)
+        ):
             with self.subTest(
-                template=template, default=default, conversation=conversation
+                template=template,
+                default=default,
+                conversation=conversation,
+                detector=detector.__name__,
             ):
                 self.tm.tokenizer.chat_template = template
                 self.template_manager.chat_template_name = conversation
@@ -2803,7 +2859,7 @@ class ServingChatTestCase(CustomTestCase):
                 ):
                     chat = OpenAIServingChat(self.tm, self.template_manager)
                 chat.chat_encoding_spec = None
-                chat._reasoning_detector = BeamReasoningDetector()
+                chat._reasoning_detector = detector()
                 converted = AnthropicServing(chat)._convert_to_chat_completion_request(
                     request
                 )
@@ -4298,17 +4354,16 @@ class ServingChatTestCase(CustomTestCase):
         self.assertFalse(self.chat._get_reasoning_from_request(disabled_by_default))
         self.assertTrue(self.chat._get_reasoning_from_request(enabled_explicitly))
 
-    def test_continued_open_reasoning_reaches_the_grammar(self):
-        """Bug regression: the grammar of a continued assistant message that ends
-        inside a [THINK] block was set up for a fresh turn; the request must tell
-        it the reasoning is already open, exactly when the output parser agrees."""
+    def _setup_mistral_reasoning(self):
         self.tm.server_args.reasoning_parser = "mistral"
         self.chat.reasoning_parser = "mistral"
         self.template_manager.reasoning_config = ReasoningToggleConfig(
             special_case="mistral"
         )
+
+    def test_continued_open_reasoning_reaches_the_grammar(self):
+        self._setup_mistral_reasoning()
         user = {"role": "user", "content": "Is [THINK] a token?"}
-        json_answer = {"response_format": {"type": "json_object"}}
         cases = (
             ("[THINK]I need to check", "high", True),
             ("[THINK]a[/THINK]b[THINK]c", "high", True),
@@ -4318,14 +4373,18 @@ class ServingChatTestCase(CustomTestCase):
         )
         for prefix, effort, expected in cases:
             with self.subTest(prefix=prefix, effort=effort):
-                fields = {"messages": [user], "reasoning_effort": effort}
+                fields = {
+                    "messages": [user],
+                    "reasoning_effort": effort,
+                    "response_format": {"type": "json_object"},
+                }
                 if prefix is not None:
                     fields["messages"] = [
                         user,
                         {"role": "assistant", "content": prefix},
                     ]
                     fields["continue_final_message"] = True
-                adapted, _ = self._convert_rendered_as("", **fields, **json_answer)
+                adapted, _ = self._convert_rendered_as("", **fields)
                 self.assertIs(
                     get_request_reasoning_open(
                         adapted.sampling_params.get("custom_params")
@@ -4334,15 +4393,7 @@ class ServingChatTestCase(CustomTestCase):
                 )
 
     def test_continued_content_parts_follow_the_rendered_prefix(self):
-        """Bug regression: continuing an assistant message given as content parts
-        crashed the Mistral output parser (HTTP 500, or a raised stream). Parts the
-        template flattens into the prompt prefix are read as that prefix; parts it
-        keeps structured are not a prefix."""
-        self.tm.server_args.reasoning_parser = "mistral"
-        self.chat.reasoning_parser = "mistral"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            special_case="mistral"
-        )
+        self._setup_mistral_reasoning()
         self.template_manager.chat_template_name = None
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
         cases = (
@@ -4382,10 +4433,12 @@ class ServingChatTestCase(CustomTestCase):
                     reasoning_open,
                 )
                 for stream in (False, True):
-                    served = self._served(
-                        self._stopped_on_token(output, 2), stream, **fields
+                    self.assertEqual(
+                        self._served(
+                            self._stopped_on_token(output, 2), stream, **fields
+                        ),
+                        (*expected, []),
                     )
-                    self.assertEqual(served, (*expected, []))
 
     # --- fallback path tests (config=None, uses reasoning_default) ---
 

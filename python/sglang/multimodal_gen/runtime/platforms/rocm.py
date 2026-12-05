@@ -155,6 +155,43 @@ class RocmPlatform(Platform):
                 )
             logger.info("Using aiter_quant attention backend on ROCm.")
             return "sglang.multimodal_gen.runtime.layers.attention.backends.aiter_quant.AITERQuantBackend"
+        elif selected_backend == AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3:
+            # VDN-H3. The CUDA resolver also checks NVIDIA compute capability and
+            # FlashAttention 3/4. Those do not exist on gfx950. The window softmax
+            # itself dispatches to AITER Triton varlen (see hybrid_window_attn_h3).
+            if dtype not in (torch.float16, torch.bfloat16):
+                raise ValueError(
+                    "hybrid_window_attn_h3 on ROCm needs torch.float16 or "
+                    f"torch.bfloat16, got {dtype}."
+                )
+            if head_size not in (64, 128):
+                raise ValueError(
+                    "hybrid_window_attn_h3 on ROCm supports head sizes 64 and 128, "
+                    f"got {head_size}."
+                )
+            logger.info(
+                "Using hybrid_window_attn_h3 on ROCm. Window softmax uses "
+                "AITER Triton varlen."
+            )
+            return (
+                "sglang.multimodal_gen.runtime.layers.attention.backends."
+                "hybrid_window_attn_h3.HybridWindowAttentionH3Backend"
+            )
+
+        elif selected_backend == AttentionBackendEnum.AITER_SOL:
+            # Arch family only; whether the selected recipe has a Sol-Attn
+            # manifest row on this device is checked when the impl is built.
+            if not is_gfx95_supported():
+                raise ValueError(
+                    "aiter_sol requires a gfx950-class arch, got "
+                    f"{cls.get_device_name()}."
+                )
+            # The operand dtype is not known here: this runs at backend
+            # selection, where dtype is the default compute dtype and not what
+            # the attention layer receives. The Sol-Attn impl checks the real
+            # Q/K/V on every call and rejects anything but BF16.
+            logger.info("Using aiter_sol attention backend on ROCm.")
+            return "sglang.multimodal_gen.runtime.layers.attention.backends.aiter_sol.AITERSolBackend"
 
         elif selected_backend in (
             AttentionBackendEnum.SLIDING_TILE_ATTN,
@@ -359,7 +396,13 @@ class RocmPlatform(Platform):
     def _replace_groupnorm(module: torch.nn.Module, aiter_gn_cls: type) -> int:
         count = 0
         for name, child in module.named_children():
-            if isinstance(child, torch.nn.GroupNorm) and child.affine:
+            # A GroupNorm with a wrapped forward (e.g. the spatial-parallel
+            # decoder's full-height gather) keeps its wrapper.
+            if (
+                isinstance(child, torch.nn.GroupNorm)
+                and child.affine
+                and "forward" not in vars(child)
+            ):
                 replacement = aiter_gn_cls(
                     num_groups=child.num_groups,
                     num_channels=child.num_channels,

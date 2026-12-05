@@ -10,8 +10,8 @@ from sglang.srt.disaggregation.prefill import (
     PrefillBootstrapQueue,
     max_bootstrap_input_len,
 )
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.req_types import FINISH_LENGTH
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
@@ -440,6 +440,39 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertIsNone(req.extend_end)
                 self.assertEqual(adder.memory_budget.total_offset, before)
 
+    def test_deterministic_continuation_ends_on_the_chunk_grid_or_waits(self):
+        """A continuing chunk cut short of a full grid unit, by free memory or by the
+        shortest-prefill cap, waits instead of ending off the grid, so where a prompt
+        is split does not follow the server's load."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        cases = [
+            # (free tokens, chunk cap, grid, expected extend_len; None waits)
+            (100_000, None, 1024, 1024),
+            (700, None, 1024, None),
+            (100_000, 256, 1024, 1024),
+            # Without the grid the chunk takes what memory allows, off the grid.
+            (700, None, None, 700),
+        ]
+        for available, cap, grid, expected in cases:
+            with self.subTest(available=available, cap=cap, grid=grid):
+                self.mock_token_allocator.available_size.return_value = available
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=1024,
+                    deterministic_chunk_grid=grid,
+                )
+                adder.chunked_req_limit = cap
+                req = self.create_shared_req("continuation")
+                req.full_untruncated_fill_ids = list(range(100_000))
+                if expected is None:
+                    self.assertIs(adder.add_chunked_req(req), req)
+                    self.assertEqual(adder.can_run_list, [])
+                else:
+                    adder.add_chunked_req(req)
+                    self.assertEqual(req.extend_len, expected)
+
     def test_sharded_continuation_waits_for_memory_but_not_for_a_short_chunk(self):
         """Under KV sharding the chunk ends on a page; when that leaves nothing,
         the continuation waits if memory bounds it, else runs the chunk as is."""
@@ -465,6 +498,40 @@ class TestPrefillAdder(CustomTestCase):
                 if expected is None:
                     self.assertEqual(adder.can_run_list, [])
                     self.assertIsNone(req.extend_end)
+                else:
+                    self.assertEqual(req.extend_len, expected)
+
+    def test_ignore_eos_chunk_ends_on_the_truncation_alignment(self):
+        """With the radix cache off, ignore-EOS requests take their own admission
+        path; its cut also lands on the truncation alignment (the deterministic DSA
+        grid here), so the chunk end does not follow the chunk budget a batchmate
+        left, or the request waits."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_tree_cache.disable = True
+        self.mock_token_allocator.available_size.return_value = 100_000
+        cases = [
+            # (chunk budget left, alignment, expected extend_len; None waits)
+            (3192, 1024, 3072),
+            (700, 1024, None),
+            (3192, None, 3192),
+        ]
+        for budget, grid, expected in cases:
+            with self.subTest(budget=budget, grid=grid):
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=64,
+                    rem_chunk_tokens=budget,
+                )
+                req = self.create_shared_req("long", max_new_tokens=16)
+                req.sampling_params.ignore_eos = True
+                req.full_untruncated_fill_ids = list(range(20_000))
+                req.origin_input_ids = req.full_untruncated_fill_ids
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=grid
+                )
+                if expected is None:
+                    self.assertEqual(adder.can_run_list, [])
                 else:
                     self.assertEqual(req.extend_len, expected)
 
@@ -643,7 +710,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=49)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
 
         self.assertTrue(success)
         self.assertIn(running_reqs[0], adder.preempt_list)
@@ -762,7 +829,7 @@ class TestPrefillAdder(CustomTestCase):
         )
 
         success_by_priority_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_priority_check)
 
@@ -770,7 +837,7 @@ class TestPrefillAdder(CustomTestCase):
             "new2", priority=1, max_new_tokens=110
         )
         success_by_capacity_check = adder.preempt_to_schedule(
-            new_req_fail_by_priority_check
+            new_req_fail_by_priority_check, MagicMock()
         )
         self.assertFalse(success_by_capacity_check)
 
@@ -797,7 +864,7 @@ class TestPrefillAdder(CustomTestCase):
         first_req = self.create_mock_req(
             "new_req_prio_1", priority=1, max_new_tokens=49
         )
-        first_success = adder.preempt_to_schedule(first_req)
+        first_success = adder.preempt_to_schedule(first_req, MagicMock())
         self.assertTrue(first_success)
         self.assertIn(running_reqs[0], adder.preempt_list)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -808,7 +875,7 @@ class TestPrefillAdder(CustomTestCase):
         second_req = self.create_mock_req(
             "second_new_req_prio_1", priority=1, max_new_tokens=76
         )
-        second_success = adder.preempt_to_schedule(second_req)
+        second_success = adder.preempt_to_schedule(second_req, MagicMock())
 
         self.assertFalse(second_success)
         self.assertEqual(adder.memory_budget.total_offset, 175)
@@ -840,7 +907,7 @@ class TestPrefillAdder(CustomTestCase):
 
         new_req = self.create_mock_req("new1", priority=1, max_new_tokens=75)
 
-        success = adder.preempt_to_schedule(new_req)
+        success = adder.preempt_to_schedule(new_req, MagicMock())
         self.assertTrue(success)
         self.assertIn(running_reqs[2], adder.preempt_list)
         self.assertEqual(
@@ -1113,9 +1180,7 @@ class TestPrefillAdder(CustomTestCase):
         for shard_size in (1, 2, 4):
             capacity = shard_size * tokens_per_rank
             queue = PrefillBootstrapQueue.__new__(PrefillBootstrapQueue)
-            queue.scheduler = SimpleNamespace(
-                request_retirer=SimpleNamespace(retire_unadmitted=MagicMock())
-            )
+            queue.request_retirer = SimpleNamespace(retire_unadmitted=MagicMock())
             queue.max_input_len = max_bootstrap_input_len(
                 capacity=capacity, page_size=page_size, shard_size=shard_size
             )
@@ -2102,7 +2167,9 @@ class TestPrefillAdder(CustomTestCase):
                 adder.chunked_req_waits = waits
                 new_req = self.create_mock_req("new", priority=1, max_new_tokens=49)
                 # Without a waiting chunk the same request preempts run1.
-                self.assertEqual(adder.preempt_to_schedule(new_req), not waits)
+                self.assertEqual(
+                    adder.preempt_to_schedule(new_req, MagicMock()), not waits
+                )
                 self.assertEqual(adder.preempt_list, [] if waits else [running[0]])
 
     def test_mamba_chunk_continuation_does_not_charge_restored_state_again(self):

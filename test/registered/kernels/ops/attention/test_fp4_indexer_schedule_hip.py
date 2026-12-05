@@ -1,7 +1,8 @@
 """The HIP FP4 prefill schedule compiles no Triton variant while serving: after warm_prefill_schedule, prefill calls
-of any row count, table width and row-metadata offset reuse the warmed variants."""
+of any row count up to 16,384, table width and row-metadata offset reuse the warmed variants."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
@@ -30,11 +31,16 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
         from aiter.ops.flydsl.kernels.mqa_logits.pa_mqa_logits_fp4_prefill import (
             CTA_INFO_WIDTH,
             _prefill_cta_info_kernel,
+            _prefill_row_plan_kernel,
         )
 
         from sglang.kernels.ops.attention.dsv4 import fp4_indexer_schedule_hip as sched
 
-        kernels = (sched._prefill_schedule_prep_kernel, _prefill_cta_info_kernel)
+        kernels = (
+            sched._prefill_schedule_prep_kernel,
+            _prefill_cta_info_kernel,
+            _prefill_row_plan_kernel,
+        )
 
         def variants():
             return [
@@ -58,6 +64,10 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
             (3002, 12, 4),
             (4095, 4, 1),
             (4096, 1441, 0),
+            (4097, 6, 0),
+            (6001, 40, 3),
+            (8193, 17, 1),
+            (16384, 4, 2),
         ):
             table = torch.zeros(
                 (start + rows, width), dtype=torch.int32, device=device
@@ -77,6 +87,29 @@ class TestPrefillScheduleCompilesBeforeServing(CustomTestCase):
             )
         torch.cuda.synchronize()
         self.assertEqual(variants(), warm)
+
+    def test_page8_only_refresh_skips_the_warm_up(self):
+        # A page8 pool scores on the row-group kernel, which takes no fused schedule.
+        from sglang.kernels.ops.attention.dsv4 import fp4_indexer_schedule_hip as sched
+        from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
+            refresh_low_ratio_prefill_workspaces,
+        )
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        warmed = set(sched._warm_prefill_devices)
+        self.addCleanup(sched._warm_prefill_devices.update, warmed)
+        sched._warm_prefill_devices.clear()
+        meta = SimpleNamespace(
+            page_table=torch.zeros((4, 8), dtype=torch.int32, device=device)
+        )
+        refresh_low_ratio_prefill_workspaces(
+            {1: meta},
+            None,
+            extend_lens=None,
+            max_context_len=2048,
+            page8_ratios=frozenset({1}),
+        )
+        self.assertNotIn(device, sched._warm_prefill_devices)
 
 
 if __name__ == "__main__":

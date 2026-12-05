@@ -77,6 +77,50 @@ def _cl3d(shape, dtype):
     )
 
 
+@pytest.mark.parametrize("batch,heads", [(1, 32), (1, 8), (2, 8)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_one_pass_rmsnorm_packed_heads(batch, heads, dtype):
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    packed = torch.randn(batch, 33, 48, 128, device=DEVICE, dtype=dtype)
+    start = 0 if heads == 32 else 32
+    x = packed[:, :, start : start + heads]
+    norm = RMSNorm(128, eps=1e-6).to(device=DEVICE, dtype=dtype)
+    with torch.no_grad():
+        norm.weight.normal_()
+        expected = norm(x.contiguous().reshape(-1, 128)).view_as(x)
+        actual = norm(x)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_one_pass_rmsnorm_with_batch_padding():
+    from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
+
+    packed = torch.randn(2, 35, 48, 128, device=DEVICE, dtype=torch.bfloat16)
+    x = packed[:, 1:34, 32:40]
+    norm = RMSNorm(128, eps=1e-6).to(device=DEVICE, dtype=x.dtype)
+    with torch.no_grad():
+        expected = norm(x.contiguous()).view_as(x)
+        actual = norm(x)
+    assert actual.is_contiguous()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_one_pass_rmsnorm_packed_fake_layout():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from sglang.kernels.ops.diffusion import triton_one_pass_rms_norm
+
+    with FakeTensorMode():
+        packed = torch.empty(2, 17, 48, 128, device=DEVICE, dtype=torch.bfloat16)
+        x = packed[:, :, 32:40]
+        weight = torch.ones(128, device=DEVICE, dtype=x.dtype)
+        result = triton_one_pass_rms_norm(x, weight)
+        assert result.shape == x.shape
+        assert result.is_contiguous()
+
+
 # ---------------------------------------------------------------------------
 # GroupNorm + SiLU
 # ---------------------------------------------------------------------------
@@ -125,6 +169,47 @@ def test_triton_group_norm_silu_large_tile_bf16():
         _gn_silu_reference(x, weight, bias, num_groups),
         atol=atol,
         rtol=rtol,
+    )
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("heights", [(8, 8, 8, 8), (16, 9, 7, 0)])
+def test_triton_group_norm_silu_sharded_matches_full_tensor(dtype, heights):
+    from sglang.kernels.ops.diffusion.norm.group_norm_silu_triton import (
+        triton_group_norm_silu_sharded,
+    )
+
+    num_groups = 32
+    x = torch.randn((1, 128, sum(heights), 64), device=DEVICE, dtype=dtype)
+    weight = torch.randn(128, device=DEVICE, dtype=dtype)
+    bias = torch.randn(128, device=DEVICE, dtype=dtype)
+    shards = list(x.split(heights, dim=2))
+
+    # Each shard sees the sum of the statistics of all shards.
+    def stats(shard):
+        groups = shard.float().unflatten(1, (num_groups, -1)).flatten(2)
+        return torch.cat(
+            (
+                groups.sum(-1).flatten(),
+                (groups * groups).sum(-1).flatten(),
+                torch.tensor([groups.shape[-1]], device=DEVICE, dtype=torch.float32),
+            )
+        )
+
+    total = sum(stats(shard) for shard in shards)
+    out = torch.cat(
+        [
+            triton_group_norm_silu_sharded(
+                shard, weight, bias, num_groups, EPS, lambda _: total.clone()
+            )
+            for shard in shards
+        ],
+        dim=2,
+    )
+    atol, rtol = _tol(dtype)
+    torch.testing.assert_close(
+        out, _gn_silu_reference(x, weight, bias, num_groups), atol=atol, rtol=rtol
     )
 
 
@@ -219,6 +304,56 @@ def test_rmsnorm_tanh_residual_matches_native_bf16(shape):
     # Triton's exp-based tanh can differ slightly from torch.tanh in bf16.
     torch.testing.assert_close(
         actual, (residual + gated).to(torch.bfloat16), atol=4e-2, rtol=2e-2
+    )
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_rmsnorm_fusions_accept_modulation_chunk_views(batch):
+    # A [batch, 1, dim] chunk of a [batch, layers * 4 * dim] modulation output;
+    # with batch 1 its leading stride is unrelated to its row length.
+    dim, layers = 256, 3
+    x = torch.randn(batch, 17, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn_like(x)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    modulation = torch.randn(
+        batch, layers * 4 * dim, device=DEVICE, dtype=torch.bfloat16
+    )
+    chunks = modulation.view(batch, layers, -1).transpose(0, 1).contiguous()[1]
+    scale, gate = chunks.unsqueeze(1).chunk(4, dim=2)[:2]
+
+    out = rmsnorm_scale(x, weight, scale, EPS)
+    assert out is not None
+    assert torch.equal(out, rmsnorm_scale(x, weight, scale.contiguous(), EPS))
+    out = rmsnorm_tanh_residual(x, gate, residual, weight, EPS)
+    assert out is not None
+    assert torch.equal(
+        out, rmsnorm_tanh_residual(x, gate.contiguous(), residual, weight, EPS)
+    )
+
+
+@pytest.mark.parametrize("shape", [(1, 1080, 3840), (2, 17, 256)])
+def test_rmsnorm_tanh_residual_scale_equals_separate_kernels(shape):
+    batch, _, dim = shape
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    gate = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+    residual = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale_weight = torch.randn(dim, device=DEVICE, dtype=torch.bfloat16)
+    scale = torch.randn(batch, 1, dim, device=DEVICE, dtype=torch.bfloat16)
+
+    fused = rmsnorm_tanh_residual(
+        x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=scale
+    )
+    assert fused is not None
+    expected = rmsnorm_tanh_residual(x, gate, residual, weight, EPS)
+    assert torch.equal(fused[0], expected)
+    assert torch.equal(fused[1], rmsnorm_scale(expected, scale_weight, scale, EPS))
+    # a scale that does not match the gate's batch rows falls back
+    assert (
+        rmsnorm_tanh_residual(
+            x, gate, residual, weight, EPS, scale_weight=scale_weight, scale=x
+        )
+        is None
     )
 
 

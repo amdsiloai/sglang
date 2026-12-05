@@ -1,5 +1,6 @@
+import math
 from array import array
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 
 import torch
 from torch import nn
@@ -29,6 +30,14 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
 from sglang.srt.models.inkling_common.inkling2_attn import (
+    QKVR_PROJECTION_NAMES,
+    QKVR_SHARD_GATE,
+    QKVR_SHARD_K,
+    QKVR_SHARD_PAD,
+    QKVR_SHARD_Q,
+    QKVR_SHARD_R,
+    QKVR_SHARD_SINK,
+    QKVR_SHARD_V,
     AttentionSources,
     Inkling2Attention,
 )
@@ -50,6 +59,7 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -70,6 +80,10 @@ class Inkling2DecoderLayer(nn.Module):
         self.layer_id = layer_id
         self.is_local = layer_id in config.local_layer_ids
         self.fused_norms = get_platform().is_hip
+        # ROCm: the routed decode epilogue sums in another order than prefill
+        self.routed_epilogue = not (
+            self.fused_norms and get_exec().deterministic.enable_deterministic_inference
+        )
         self.attn = Inkling2Attention(
             config, layer_id, self.is_local, prefix=add_prefix("attn", prefix)
         )
@@ -291,9 +305,12 @@ class Inkling2DecoderLayer(nn.Module):
             )
         attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
         attention = self.attn_sconv(attention, positions, forward_batch)
-        routed = forward_batch.forward_mode.is_decode() or (
-            forward_batch.forward_mode.is_target_verify()
-            and attention.shape[0] <= VERIFY_ROUTED_EPILOGUE_MAX_TOKENS
+        routed = self.routed_epilogue and (
+            forward_batch.forward_mode.is_decode()
+            or (
+                forward_batch.forward_mode.is_target_verify()
+                and attention.shape[0] <= VERIFY_ROUTED_EPILOGUE_MAX_TOKENS
+            )
         )
         tokens = attention.shape[0]
         # MTP verify and loop message mixing keep every row.
@@ -324,9 +341,13 @@ class Inkling2DecoderLayer(nn.Module):
             combine=not routed,
             total_tokens=tokens if rows is not None else None,
         )
-        if isinstance(mlp, torch.Tensor) and (
-            forward_batch.forward_mode.is_decode()
-            or forward_batch.forward_mode.is_target_verify()
+        if (
+            isinstance(mlp, torch.Tensor)
+            and self.routed_epilogue
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
         ):
             mlp = RoutedOutput(mlp, None, 0)
         if isinstance(mlp, RoutedOutput):
@@ -591,6 +612,60 @@ class Inkling2CausalLLM(nn.Module):
         return state
 
 
+def _encode_images_data_parallel(
+    *,
+    visual: nn.Module,
+    items: list[MultimodalDataItem],
+    grids: torch.Tensor,
+    hidden_size: int,
+    group,
+    device: torch.device,
+) -> torch.Tensor:
+    world_size, rank = group.world_size, group.rank_in_group
+    image_tokens = [int(h) * int(w) for _, h, w in grids.tolist()]
+    order, counts, load = get_dp_encoder_lb_assignment(
+        sizes=image_tokens, num_gpus=world_size
+    )
+    # Each rank's images, in the order it packs them into its gather shard.
+    shards = [order[sum(counts[:r]) : sum(counts[: r + 1])] for r in range(world_size)]
+    capacity = max(load)
+    local = torch.zeros((capacity, hidden_size), device=device, dtype=torch.bfloat16)
+    pixels = [
+        image
+        for item in items
+        for image in item.feature.split(
+            [
+                int(h) * int(w)
+                for _, h, w in item.model_specific_data["vision_grid_thw"].tolist()
+            ]
+        )
+    ]
+    row = 0
+    for i in shards[rank]:
+        # One image per forward keeps the per-image path's peak memory;
+        # a rank's whole share in one forward ran out of memory on MI300X.
+        out = visual(
+            pixels[i].to(device=device, dtype=torch.bfloat16), grids[i : i + 1]
+        )
+        if out.shape != (image_tokens[i], hidden_size):
+            raise ValueError("Vision encoder output does not match image token count")
+        local[row : row + out.shape[0]] = out
+        row += out.shape[0]
+    gathered = torch.empty(
+        (world_size * capacity, hidden_size), device=device, dtype=torch.bfloat16
+    )
+    group.all_gather_into_tensor(gathered, local)
+    start = [0] * len(image_tokens)
+    for r, shard in enumerate(shards):
+        offset = r * capacity
+        for i in shard:
+            start[i] = offset
+            offset += image_tokens[i]
+    return torch.cat(
+        [gathered[start[i] : start[i] + n] for i, n in enumerate(image_tokens)]
+    )
+
+
 class Inkling2ForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["model*.safetensors"]
@@ -637,6 +712,11 @@ class Inkling2ForConditionalGeneration(nn.Module):
             self.visual = Inkling2VisionEncoder(
                 config.vision_config, config.text_config.hidden_size
             )
+        self.dp_vision_encode = (
+            self.visual is not None
+            and get_mm().mm_enable_dp_encoder
+            and get_parallel().attn_tp_group.world_size > 1
+        )
         self.mm_pattern = MultiModalityDataPaddingPatternMultimodalTokens()
 
     @property
@@ -666,6 +746,15 @@ class Inkling2ForConditionalGeneration(nn.Module):
         num_patches = int(grids.prod(dim=1).sum())
         group = get_parallel().attn_tp_group
         param = next(self.visual.parameters())
+        if self.dp_vision_encode:
+            return _encode_images_data_parallel(
+                visual=self.visual,
+                items=items,
+                grids=grids,
+                hidden_size=self.text_config.hidden_size,
+                group=group,
+                device=param.device,
+            )
         if group.rank_in_group == 0:
             patches = torch.cat([item.feature for item in items]).to(
                 device=param.device, dtype=torch.bfloat16
@@ -755,25 +844,88 @@ class Inkling2ForConditionalGeneration(nn.Module):
             aux_hidden_states=auxiliary,
         )
 
+    def _load_legacy_packed_qkvr(
+        self,
+        *,
+        name: str,
+        checkpoint_name: str,
+        param: torch.nn.Parameter,
+        weight: torch.Tensor,
+        loader,
+    ) -> None:
+        qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+        if weight.ndim != param.ndim or weight.shape[1:] != param.shape[1:]:
+            raise ValueError(
+                f"{checkpoint_name}: expected ndim={param.ndim} with trailing shape "
+                f"{tuple(param.shape[1:])}, got {tuple(weight.shape)}"
+            )
+        sizes = qkvr.output_sizes
+        k_full = sizes[QKVR_SHARD_K]
+        v_full = sizes[QKVR_SHARD_V]
+        q_full = sizes[QKVR_SHARD_Q]
+        r_full = sizes[QKVR_SHARD_R]
+        gate_full = sizes[QKVR_SHARD_GATE]
+        sink_full = sizes[QKVR_SHARD_SINK]
+        pad_full = sizes[QKVR_SHARD_PAD] if len(sizes) > QKVR_SHARD_PAD else 0
+        sum_6 = k_full + v_full + q_full + r_full + gate_full + sink_full
+        if name.endswith(".bias") and weight.shape[0] == q_full:
+            param.data.zero_()
+            loader(param, weight, QKVR_SHARD_Q)
+            return
+        head_dim = q_full // sink_full
+        head_gcd = math.gcd(sink_full, k_full // head_dim)
+        valid_rows = {sum_6, sum_6 + pad_full} | {
+            sum_6 + tp * (-(sum_6 // tp) % 8)
+            for tp in range(1, head_gcd + 1)
+            if head_gcd % tp == 0
+        }
+        if weight.shape[0] not in valid_rows:
+            raise ValueError(
+                f"{checkpoint_name}: unexpected packed qkvr rows {weight.shape[0]}"
+            )
+        offset = 0
+        for shard_id, size in (
+            (QKVR_SHARD_Q, q_full),
+            (QKVR_SHARD_K, k_full),
+            (QKVR_SHARD_V, v_full),
+            (QKVR_SHARD_R, r_full),
+            (QKVR_SHARD_GATE, gate_full),
+            (QKVR_SHARD_SINK, sink_full),
+        ):
+            loader(param, weight.narrow(0, offset, size), shard_id)
+            offset += size
+        if pad_full:
+            loader(
+                param,
+                weight.new_zeros((pad_full, *weight.shape[1:])),
+                QKVR_SHARD_PAD,
+            )
+
+    def _should_skip_weight(self, name: str) -> bool:
+        return (
+            name.startswith(("audio.", "mtp."))
+            or (self.visual is None and name.startswith(("visual.", "vision.")))
+            or (self.llm is None and not name.startswith("visual."))
+        )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         params = dict(self.named_parameters())
+        if isinstance(weights, Collection):
+            for checkpoint_name, _ in weights:
+                name = checkpoint_name.removeprefix("model.")
+                if self._should_skip_weight(name):
+                    continue
+                if ".attn.kvqr." in name and name.endswith((".weight", ".bias")):
+                    raise ValueError(
+                        f"Unsupported packed runtime tensor in load_weights: "
+                        f"{checkpoint_name}. Use named attention projections, "
+                        "canonical packed qkvr checkpoints, or a sharded/remote loader."
+                    )
         loaded = set()
-        projections = (
-            "wq_du",
-            "wk_dv",
-            "wv_dv",
-            "wr_du",
-            "gate_attn",
-            "attn_sink_proj",
-        )
         packed_shards: dict[str, set[int]] = {}
         for checkpoint_name, weight in weights:
             name = checkpoint_name.removeprefix("model.")
-            if name.startswith(("audio.", "mtp.")):
-                continue
-            if self.visual is None and name.startswith(("visual.", "vision.")):
-                continue
-            if self.llm is None and not name.startswith("visual."):
+            if self._should_skip_weight(name):
                 continue
             if self.quant_config is not None:
                 expected_dtype = self.quant_config.tensor_dtypes[checkpoint_name]
@@ -786,11 +938,19 @@ class Inkling2ForConditionalGeneration(nn.Module):
             name = name.replace(".embed_tokens.embed_norm.", ".embed_norm.")
             name = name.replace(".embed.embed_norm.", ".embed_norm.")
             shard = None
-            for i, projection in enumerate(projections):
+            legacy_packed_qkvr = False
+            for i, projection in enumerate(QKVR_PROJECTION_NAMES):
                 if f".attn.{projection}." in name:
-                    name = name.replace(f".{projection}.", ".qkvr.")
+                    name = name.replace(f".{projection}.", ".kvqr.")
                     shard = i
                     break
+            if (
+                shard is None
+                and ".attn.qkvr." in name
+                and name.endswith((".weight", ".bias"))
+            ):
+                name = name.replace(".attn.qkvr.", ".attn.kvqr.")
+                legacy_packed_qkvr = True
             for leaf in ("w13_weight", "w2_weight"):
                 name = name.replace(f".mlp.{leaf}", f".mlp.experts.{leaf}")
             for suffix in ("scale", "amax", "outer_scale_denominator"):
@@ -810,16 +970,52 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
                 if shard in packed_shards.get(name, set()):
                     raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
+                qkvr = self.get_submodule(name.rsplit(".", 1)[0])
+                expected_shape = (
+                    (qkvr.output_sizes[shard], qkvr.input_size)
+                    if name.endswith(".weight")
+                    else (qkvr.output_sizes[shard],)
+                )
+                if tuple(weight.shape) != expected_shape:
+                    raise ValueError(
+                        f"{checkpoint_name}: expected shape {expected_shape}, "
+                        f"got {tuple(weight.shape)}"
+                    )
+                if name.endswith(".bias") and name not in packed_shards:
+                    param.data.zero_()
                 loader(param, weight, shard)
                 packed_shards.setdefault(name, set()).add(shard)
             else:
+                if name in packed_shards:
+                    raise ValueError(
+                        f"Checkpoint mixes packed and unpacked tensors: {checkpoint_name}"
+                    )
                 if name in loaded:
                     raise ValueError(f"Repeated checkpoint tensor: {checkpoint_name}")
-                loader(param, weight)
+                if legacy_packed_qkvr:
+                    self._load_legacy_packed_qkvr(
+                        name=name,
+                        checkpoint_name=checkpoint_name,
+                        param=param,
+                        weight=weight,
+                        loader=loader,
+                    )
+                elif ".attn.kvqr." in name and name.endswith((".weight", ".bias")):
+                    raise ValueError(
+                        f"Unsupported packed runtime tensor in load_weights: "
+                        f"{checkpoint_name}. Use named attention projections, "
+                        "canonical packed qkvr checkpoints, or a sharded/remote loader."
+                    )
+                else:
+                    loader(param, weight)
             loaded.add(name)
         missing = set(params) - loaded
         for name, shards in packed_shards.items():
-            expected = set(range(len(projections))) if name.endswith(".weight") else {0}
+            expected = (
+                set(range(len(QKVR_PROJECTION_NAMES)))
+                if name.endswith(".weight")
+                else {QKVR_SHARD_Q}
+            )
             if not expected.issubset(shards):
                 missing.add(f"{name} shards {sorted(expected - shards)}")
         if missing:
@@ -842,6 +1038,27 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 module.scale_queries()
             elif isinstance(module, Inkling2CausalLLM):
                 module.prepare_loop()
+
+    def _kvqr_attention_module(self, param_name: str) -> Inkling2Attention | None:
+        if ".attn.kvqr." not in param_name or not param_name.endswith(
+            (".weight", ".bias")
+        ):
+            return None
+        attn = self.get_submodule(param_name.rsplit(".", 2)[0])
+        return attn if isinstance(attn, Inkling2Attention) else None
+
+    def prepare_remote_instance_nccl_send_tensor(
+        self, name: str, tensor: torch.Tensor
+    ) -> torch.Tensor:
+        attn = self._kvqr_attention_module(name)
+        return attn.kvqr_to_canonical(tensor) if attn is not None else tensor
+
+    def post_remote_instance_nccl_recv_tensor(
+        self, name: str, tensor_data: torch.Tensor
+    ) -> None:
+        attn = self._kvqr_attention_module(name)
+        if attn is not None:
+            tensor_data.copy_(attn.canonical_to_kvqr(tensor_data))
 
 
 class Inkling2LoopForConditionalGeneration(Inkling2ForConditionalGeneration):

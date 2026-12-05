@@ -4,6 +4,7 @@ from typing import Any, List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -11,7 +12,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_partial import (
-    staged_partials,
+    row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
@@ -33,6 +34,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -91,25 +93,56 @@ class ZImageRMSNorm(nn.Module):
 
 
 def zimage_rmsnorm_tanh_mul_add(
-    x: torch.Tensor,
+    x: torch.Tensor | PartialSum,
     gate: torch.Tensor,
     residual: torch.Tensor,
     norm: ZImageRMSNorm,
     enable_fused: bool = True,
-) -> torch.Tensor:
+    scale: torch.Tensor | None = None,
+    scale_norm: ZImageRMSNorm | None = None,
+):
+    """``residual + tanh(gate) * norm(x)``; with ``scale``, also ``scale_norm``
+    of the result times it. ``x`` may be a row-parallel layer's ``PartialSum``,
+    which the kernel adds as it reads, applying ``scale`` in the same pass."""
+    peer = isinstance(x, PartialSum)
     if enable_fused:
         from sglang.kernels.ops.diffusion import rmsnorm_tanh_residual
 
+        weight = lambda m: m.weight.data.to(  # noqa: E731
+            device=residual.device, dtype=residual.dtype
+        ).contiguous()
+        # One kernel applies both norms with a single epsilon.
+        fuse_scale = (
+            scale is not None
+            and norm.variance_epsilon == scale_norm.variance_epsilon
+        )
         y = rmsnorm_tanh_residual(
             x,
             gate,
             residual,
-            norm.weight.data.to(device=x.device, dtype=x.dtype).contiguous(),
+            weight(norm),
             norm.variance_epsilon,
+            weight(scale_norm) if fuse_scale else None,
+            scale if fuse_scale else None,
         )
-        if y is not None:
+        if y is not None and (fuse_scale or scale is None):
             return y
-    return residual + torch.tanh(gate) * norm(x)
+        if y is None and fuse_scale:
+            # the scale operand may be what the kernel declined
+            y = rmsnorm_tanh_residual(
+                x, gate, residual, weight(norm), norm.variance_epsilon
+            )
+        if y is not None:
+            return y, zimage_rmsnorm_scale(y, scale, scale_norm)
+    if peer:
+        # the kernel declined these operands: reduce the partials instead
+        return zimage_rmsnorm_tanh_mul_add(
+            x.reduce(), gate, residual, norm, enable_fused, scale, scale_norm
+        )
+    y = residual + torch.tanh(gate) * norm(x)
+    if scale is None:
+        return y
+    return y, zimage_rmsnorm_scale(y, scale, scale_norm, enable_fused)
 
 
 def zimage_rmsnorm_scale(
@@ -130,51 +163,6 @@ def zimage_rmsnorm_scale(
         if y is not None:
             return y
     return norm(x) * scale
-
-
-def zimage_peer_partial_rmsnorm_tanh_mul_add(
-    layer: nn.Module,
-    hidden: torch.Tensor,
-    gate: torch.Tensor,
-    residual: torch.Tensor,
-    norm: ZImageRMSNorm,
-    scale: torch.Tensor | None = None,
-    scale_norm: ZImageRMSNorm | None = None,
-):
-    """``residual + tanh(gate) * norm(layer(hidden))`` with the row-parallel
-    ``layer``'s all-reduce folded into the norm kernel, which reads both ranks'
-    partial sums; with ``scale``, also ``scale_norm`` of the result times it.
-
-    None, before anything is exchanged, when the call cannot take this path.
-    """
-    if type(layer) is not RowParallelLinear or residual.dtype != torch.bfloat16:
-        return None
-    partials = staged_partials(layer, hidden, residual)
-    if partials is None:
-        return None
-    from sglang.kernels.ops.diffusion import rmsnorm_tanh_residual_sum2
-
-    mine, theirs = partials
-    weight = lambda m: m.weight.data.to(  # noqa: E731
-        device=residual.device, dtype=residual.dtype
-    ).contiguous()
-    out = rmsnorm_tanh_residual_sum2(
-        mine,
-        theirs,
-        gate,
-        residual,
-        weight(norm),
-        norm.variance_epsilon,
-        None if scale is None else weight(scale_norm),
-        scale,
-    )
-    if out is not None:
-        return out
-    # the kernel declined these operands: reduce the staged partials instead
-    x = zimage_rmsnorm_tanh_mul_add(
-        (mine + theirs).view_as(residual), gate, residual, norm
-    )
-    return x if scale is None else (x, zimage_rmsnorm_scale(x, scale, scale_norm))
 
 
 def zimage_native_qk_rmsnorm(
@@ -697,23 +685,36 @@ class ZImageTransformerBlock(nn.Module):
         skip_sequence_parallel_override: bool = False,
         *,
         rope_freqs_complex: Optional[torch.Tensor] = None,
+        modulation: Optional[torch.Tensor] = None,
+        attention_input: Optional[torch.Tensor] = None,
+        next_attention_norm: Optional[tuple[torch.Tensor, nn.Module]] = None,
     ):
+        """``modulation`` is this block's ``adaLN_modulation(adaln_input)``, with
+        1 already added to both scale chunks, when the model computed every
+        block's in one GEMM. ``attention_input`` is
+        ``attention_norm1(x) * scale_msa`` when the previous block computed it;
+        with ``next_attention_norm`` (the next block's ``scale_msa`` and
+        ``attention_norm1``), returns ``(x, next block's attention_input)``."""
         if self.modulation:
             assert adaln_input is not None
-            scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
-            scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
-                1
-            ).chunk(4, dim=2)
-            scale_msa = 1.0 + scale_msa
+            if modulation is not None:
+                scale_msa, gate_msa, scale_mlp, gate_mlp = modulation.unsqueeze(
+                    1
+                ).chunk(4, dim=2)
+            else:
+                scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
+                scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
+                    1
+                ).chunk(4, dim=2)
+                scale_msa = 1.0 + scale_msa
+                scale_mlp = 1.0 + scale_mlp
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
+            if attention_input is None:
+                attention_input = self._norm_scale(x, scale_msa, self.attention_norm1)
             attn_hidden = self.attention(
-                self._norm_scale(
-                    x,
-                    scale_msa,
-                    self.attention_norm1,
-                ),
+                attention_input,
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
                 rope_positions=rope_positions,
@@ -725,53 +726,40 @@ class ZImageTransformerBlock(nn.Module):
                 rope_freqs_complex=rope_freqs_complex,
                 project_out=not peer_partials,
             )
-            to_out = self.attention.to_out[0]
-            fused = peer_partials and zimage_peer_partial_rmsnorm_tanh_mul_add(
-                to_out,
-                attn_hidden,
+            # two-rank TP: the norm kernels add both ranks' partial sums of
+            # to_out and w2 as they read them, instead of an all-reduce
+            attn_out = (
+                row_parallel_deferred(self.attention.to_out[0], attn_hidden, x)
+                if peer_partials
+                else attn_hidden
+            )
+            x, ffn_in = zimage_rmsnorm_tanh_mul_add(
+                attn_out,
                 gate_msa,
                 x,
                 self.attention_norm2,
-                1.0 + scale_mlp,
+                peer_partials,
+                scale_mlp,
                 self.ffn_norm1,
             )
-            if fused:
-                x, ffn_in = fused
-            else:
-                attn_out = to_out(attn_hidden)[0] if peer_partials else attn_hidden
-                x = self._norm_tanh_mul_add(
-                    attn_out,
-                    gate_msa,
-                    x,
-                    self.attention_norm2,
-                )
-                ffn_in = self._norm_scale(
-                    x,
-                    1.0 + scale_mlp,
-                    self.ffn_norm1,
-                )
 
             # FFN block
-            fused = None
             if peer_partials:
-                ffn_hidden = self.feed_forward.hidden(ffn_in)
-                fused = zimage_peer_partial_rmsnorm_tanh_mul_add(
-                    self.feed_forward.w2, ffn_hidden, gate_mlp, x, self.ffn_norm2
-                )
-                ffn_out = (
-                    None if fused is not None else self.feed_forward.w2(ffn_hidden)[0]
+                ffn_out = row_parallel_deferred(
+                    self.feed_forward.w2, self.feed_forward.hidden(ffn_in), x
                 )
             else:
                 ffn_out = self.feed_forward(ffn_in)
-            if fused is not None:
-                x = fused
-            else:
-                x = self._norm_tanh_mul_add(
+            if next_attention_norm is not None:
+                return zimage_rmsnorm_tanh_mul_add(
                     ffn_out,
                     gate_mlp,
                     x,
                     self.ffn_norm2,
+                    self.enable_zimage_native_norm_fusion,
+                    *next_attention_norm,
                 )
+            x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
         else:
             # Attention block
             attn_input = self.attention_norm1(x)
@@ -894,6 +882,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     block_cls = ZImageTransformerBlock
     _no_split_modules = ["ZImageTransformerBlock"]
     _fsdp_shard_conditions = [is_zimage_layer]
+    _transposed_linear_weight_archs = ("gfx942",)
     param_names_mapping = ZImageDitConfig().arch_config.param_names_mapping
     reverse_param_names_mapping = (
         ZImageDitConfig().arch_config.reverse_param_names_mapping
@@ -1043,6 +1032,9 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         # stream -> (source cos/sin, kept alive, (cos_sin_cache, positions))
         self._rope_caches: dict[str, tuple] = {}
+        # (weight, bias) buffers holding every block's adaLN rows, see _stack_layer_modulations
+        self._stacked_modulation: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._modulation_stacking_tried = False
         # (image cos/sin, caption cos/sin) -> their [image, caption] concatenation
         self._unified_freqs_cis: tuple | None = None
         self._sharded_unified_freqs: tuple | None = None
@@ -1442,6 +1434,76 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self._rope_caches[stream] = ((cos, sin), rope_cache)
         return self._pin_for_active_capture(rope_cache)
 
+    def _stack_layer_modulations(self) -> None:
+        """Move every block's adaLN weight and bias into one buffer each, so one
+        GEMM per step computes all blocks' modulations; each block keeps a view.
+        Runs at the first forward, after loading and device placement."""
+        self._stacked_modulation = None
+        self._modulation_stacking_tried = True
+        linears = [
+            layer.adaLN_modulation[0] for layer in self.layers if layer.modulation
+        ]
+        if len(linears) != len(self.layers) or not all(
+            type(linear) is ReplicatedLinear
+            and type(linear.quant_method) is UnquantizedLinearMethod
+            and linear.bias is not None
+            and linear.weight.shape == linears[0].weight.shape
+            and linear.weight.device == linears[0].weight.device
+            for linear in linears
+        ):
+            logger.info(
+                "Z-Image keeps per-block adaLN modulation GEMMs (%s)",
+                sorted({type(linear.quant_method).__name__ for linear in linears}),
+            )
+            return
+        weight = torch.cat([linear.weight.data for linear in linears])
+        bias = torch.cat([linear.bias.data for linear in linears])
+        rows = linears[0].weight.shape[0]
+        for index, linear in enumerate(linears):
+            linear.weight.data = weight[index * rows : (index + 1) * rows]
+            linear.bias.data = bias[index * rows : (index + 1) * rows]
+        self._stacked_modulation = (weight, bias)
+        logger.info("Stacked %d Z-Image adaLN modulation GEMMs into one", len(linears))
+
+    def _layer_modulations(
+        self, adaln_input: Optional[torch.Tensor]
+    ) -> Optional[tuple[torch.Tensor, ...]]:
+        """Every block's adaLN modulation from one GEMM, or None."""
+        if (
+            adaln_input is None
+            or not request_allows_lossless()
+            or torch.compiler.is_compiling()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        first = self.layers[0].adaLN_modulation[0].weight
+        stacked = self._stacked_modulation
+        # offloading or reloading rebinds a block's weight away from the buffer
+        if stacked is None or first.data_ptr() != stacked[0].data_ptr():
+            if stacked is None and self._modulation_stacking_tried:
+                return None
+            if first.device != adaln_input.device:
+                return None
+            self._stack_layer_modulations()
+            stacked = self._stacked_modulation
+            if stacked is None:
+                return None
+        weight, bias = stacked
+        if weight.dtype != adaln_input.dtype:
+            return None
+        modulations = torch.nn.functional.linear(adaln_input, weight, bias)
+        # [b, layers * 4 * dim] -> [layers, b, 4 * dim]: each block's slice is
+        # contiguous, which the fused norm kernels index by batch row.
+        modulations = (
+            modulations.view(adaln_input.shape[0], len(self.layers), -1)
+            .transpose(0, 1)
+            .contiguous()
+        )
+        # The chunks are (scale_msa, gate_msa, scale_mlp, gate_mlp); the blocks
+        # use 1 + scale.
+        modulations.view(*modulations.shape[:2], 4, -1)[:, :, 0::2] += 1.0
+        return tuple(modulations)
+
     def _get_unified_freqs_cis(
         self,
         x_freqs_cis: Tuple[torch.Tensor, torch.Tensor],
@@ -1462,6 +1524,47 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         self._unified_freqs_cis = (sources, unified)
         return self._pin_for_active_capture(unified)
+
+    @staticmethod
+    def _build_unified_shard(
+        x: torch.Tensor,
+        cap_feats: torch.Tensor,
+        *,
+        ulysses_size: int,
+        rank: int,
+        group,
+    ) -> torch.Tensor:
+        """This rank's shard of ``cat([all ranks' x], cap_feats)`` split into
+        ``ulysses_size`` equal parts, the inverse of ``_take_image_shard``.
+
+        Shard r starts ``r * cap_per_rank`` rows into this rank's image rows and
+        continues into the first ``(r + 1) * cap_per_rank`` rows of rank r + 1,
+        or into the caption on the last rank. Only those leading rows move.
+        """
+        image_local_len = x.shape[1]
+        cap_per_rank = cap_feats.shape[1] // ulysses_size
+        if ulysses_size * cap_per_rank > image_local_len:
+            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
+            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
+            unified = torch.cat([*gathered, cap_feats], dim=1)
+            return unified.chunk(ulysses_size, dim=1)[rank].contiguous()
+
+        send_len = rank * cap_per_rank
+        recv_len = (rank + 1) * cap_per_rank if rank + 1 < ulysses_size else 0
+        input_splits = [0] * ulysses_size
+        output_splits = [0] * ulysses_size
+        if send_len:
+            input_splits[rank - 1] = send_len
+        if recv_len:
+            output_splits[rank + 1] = recv_len
+
+        send = x[:, :send_len].transpose(0, 1).contiguous()
+        recv = send.new_empty((recv_len, *send.shape[1:]))
+        torch.distributed.all_to_all_single(
+            recv, send, output_splits, input_splits, group=group
+        )
+        tail = recv.transpose(0, 1) if recv_len else cap_feats
+        return torch.cat([x[:, send_len:], tail], dim=1)
 
     @staticmethod
     def _take_image_shard(
@@ -1857,10 +1960,9 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         else:
             rank = get_ulysses_parallel_rank()
             group = get_sp_group().ulysses_group
-            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
-            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
-            unified = torch.cat([*gathered, cap_feats], dim=1)
-            unified = unified.chunk(ulysses_size, dim=1)[rank].contiguous()
+            unified = self._build_unified_shard(
+                x, cap_feats, ulysses_size=ulysses_size, rank=rank, group=group
+            )
             sources = (*x_freqs_cis, *cap_freqs_cis)
             layout = (ulysses_size, rank, x.shape, cap_seq_len, group)
             cached_freqs = self._sharded_unified_freqs
@@ -1892,7 +1994,18 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             ) = self._get_rope_cache("unified_sharded", unified_freqs_cis)
             num_replicated_suffix = 0
 
-        for layer in self.layers:
+        modulations = self._layer_modulations(adaln_input)
+        attention_input = None
+        for index, layer in enumerate(self.layers):
+            # With every block's modulation known up front, a block's closing
+            # gated residual also computes the next block's attention input.
+            next_attention_norm = None
+            if modulations is not None and index + 1 < len(self.layers):
+                next_scale = modulations[index + 1].unsqueeze(1).chunk(4, dim=2)[0]
+                next_attention_norm = (
+                    next_scale,
+                    self.layers[index + 1].attention_norm1,
+                )
             unified = layer(
                 unified,
                 unified_freqs_cis,
@@ -1903,7 +2016,12 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask_meta=unified_attn_mask_meta,
                 num_replicated_suffix=num_replicated_suffix,
                 rope_freqs_complex=unified_rope_freqs_complex,
+                modulation=None if modulations is None else modulations[index],
+                attention_input=attention_input,
+                next_attention_norm=next_attention_norm,
             )
+            if next_attention_norm is not None:
+                unified, attention_input = unified
 
         if shard_unified:
             unified = self._take_image_shard(

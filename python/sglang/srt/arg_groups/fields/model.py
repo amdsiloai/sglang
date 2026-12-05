@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import (
     Dict,
     List,
@@ -38,10 +39,35 @@ class Model(msgspec.Struct):
         doc="Whether weight loading overlaps startup.",
     )
 
-    # Runtime-only binding: loaders/runners scope the immutable model-owned value.
+    # Runtime-only binding: a runner's model scope selects its role's resolved
+    # layout; a caller that builds a model without a runner binds it itself.
+    # None outside a model scope.
     shared_experts = Derived(
-        fn="sglang.srt.configs.shared_experts.default_shared_experts_config",
-        doc="Shared-expert layout of the model being constructed or executed.",
+        doc="Shared-expert layout (SharedExpertsConfig) of the model being constructed or executed.",
+        default=None,
+    )
+
+    # Runtime-only: every model's resolved execution choices, by role. The
+    # scheduler installs it once, before building workers; only the runners'
+    # model scopes read it.
+    execution_configs = Derived(
+        doc="Resolved ModelExecutionConfig of each model in the process, by ModelRole.",
+        default=MappingProxyType({}),
+    )
+    # Runtime-only: the MoE choices (MoeBackends) of the model being built or
+    # executed, selected by a model scope. None outside one.
+    moe_backends = Derived(
+        doc="MoE runner and all-to-all choices (MoeBackends) of the current model.",
+        default=None,
+    )
+    # Runtime-only binding: a runner's model scope selects its model's entry.
+    linear_attn_backends = Derived(
+        doc=(
+            "Linear-attention kernels (LinearAttnBackends) of the model being "
+            "built or executed; None outside a model scope or for a model "
+            "without linear attention."
+        ),
+        default=None,
     )
 
     # -------------------------------------------------------------------------
@@ -246,7 +272,8 @@ class Model(msgspec.Struct):
                 "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
-                'by the FA4 backend. "nvfp4" selects '
+                'by the FA4 backend. "mxfp4_ds_mla" stores Kimi-K3.1 latent KV as '
+                'packed MXFP4 on ROCm with Triton DSA. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
                 "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "

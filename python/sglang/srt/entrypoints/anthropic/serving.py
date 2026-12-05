@@ -889,17 +889,18 @@ class AnthropicServing:
                     continue
 
                 # Custom tools always have a validated input_schema
-                # (enforced at Pydantic parse time).
+                # (enforced at Pydantic parse time). Pass no description when the
+                # client sent none, as the OpenAI path does.
+                function = {"name": tool.name}
+                if tool.description is not None:
+                    function["description"] = tool.description
+                function["parameters"] = tool.input_schema
+                function["strict"] = tool.strict
                 converted_tools.append(
                     Tool(
                         type="function",
                         defer_loading=tool.defer_loading,
-                        function={
-                            "name": tool.name,
-                            "description": tool.description or "",
-                            "parameters": tool.input_schema,
-                            "strict": tool.strict,
-                        },
+                        function=function,
                     )
                 )
 
@@ -980,6 +981,10 @@ class AnthropicServing:
                 if isinstance(system, str)
                 else [block.model_dump(exclude_none=True) for block in system]
             )
+        if anthropic_request.output_config is not None:
+            body["output_config"] = anthropic_request.output_config.model_dump(
+                exclude_none=True, by_alias=True
+            )
         choice = anthropic_request.tool_choice
         if choice is not None and choice.type == "none":
             body["tool_choice"] = {"type": "none"}
@@ -1019,16 +1024,11 @@ class AnthropicServing:
 
         try:
             # Convert to internal request
-            try:
-                adapted_request, processed_request = (
-                    self.openai_serving_chat._convert_to_internal_request(
-                        chat_request, raw_request
-                    )
+            adapted_request, processed_request = (
+                self.openai_serving_chat._convert_to_internal_request(
+                    chat_request, raw_request
                 )
-            except ValueError as e:
-                return self._error_response(
-                    status_code=400, error_type="invalid_request_error", message=str(e)
-                )
+            )
             adapted_request.received_time = received_time
 
             # Get response from OpenAI handler
@@ -1037,6 +1037,12 @@ class AnthropicServing:
             )
         except asyncio.CancelledError:
             raise
+        except ValueError as e:
+            return self._error_response(
+                status_code=400,
+                error_type="invalid_request_error",
+                message=str(e),
+            )
         except HTTPException as e:
             logger.warning(
                 "Non-streaming request rejected: %s %s", e.status_code, e.detail

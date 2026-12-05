@@ -10,7 +10,7 @@ import inspect
 import math
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -219,11 +219,47 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
 )
 
 
+def _model_quality_fusions(
+    transformer: nn.Module,
+) -> Sequence[tuple[str, QualityGatedFusion]]:
+    """Skip ordinary families only when none of the model's modules has a marker."""
+    markers = {fusion.marker_attr for _, fusion in _QUALITY_FUSION_HANDLERS}
+    classes = set()
+    for module in transformer.modules():
+        cls = type(module)
+        if cls not in classes:
+            # A custom lookup can synthesize a marker outside these namespaces.
+            if (
+                cls.__getattribute__ is not object.__getattribute__
+                or cls.__getattr__ is not nn.Module.__getattr__
+                or any(not markers.isdisjoint(vars(base)) for base in cls.__mro__)
+            ):
+                return _QUALITY_FUSION_HANDLERS
+            classes.add(cls)
+        if any(
+            not markers.isdisjoint(namespace)
+            for namespace in (
+                vars(module),
+                module._parameters,
+                module._buffers,
+                module._modules,
+            )
+        ):
+            return _QUALITY_FUSION_HANDLERS
+
+    # Specialized handlers may invalidate cached state even without a local site.
+    return [
+        (tier, fusion)
+        for tier, fusion in _QUALITY_FUSION_HANDLERS
+        if type(fusion) is not QualityGatedFusion
+    ]
+
+
 def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -> None:
     """Mount the fusions ``quality`` allows on each transformer, unmount the rest."""
     mounted_fusions: set[str] = set()
     for transformer in filter(None, transformers):
-        for tier, fusion in _QUALITY_FUSION_HANDLERS:
+        for tier, fusion in _model_quality_fusions(transformer):
             if quality_allows(quality, tier):
                 if fusion.mount(transformer):
                     mounted_fusions.add(fusion.name)
@@ -344,6 +380,7 @@ class DenoisingStage(PipelineStage):
         # Breakable CUDA graph runners, lazily created per (module, quality
         # level); see _maybe_get_bcg_runner for why the level is in the key.
         self._bcg_runners: dict[tuple[int, str], Any] = {}
+        self._sol_beta_states = {}
 
         hidden_size = self.server_args.pipeline_config.dit_config.hidden_size
         num_attention_heads = (
@@ -2207,6 +2244,24 @@ class DenoisingStage(PipelineStage):
             return kwargs
         return {k: v for k, v in kwargs.items() if k in param_names}
 
+    def _prepare_sol_beta(
+        self, batch: Req, step: int, device: torch.device, server_args: ServerArgs
+    ) -> torch.Tensor | None:
+        if self.attn_backend.get_enum() != AttentionBackendEnum.AITER_SOL:
+            return None
+        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_sol_schedule import (
+            prepare_sol_beta,
+        )
+
+        return prepare_sol_beta(
+            states=self._sol_beta_states,
+            step=step,
+            total_steps=batch.num_inference_steps,
+            is_warmup=batch.is_warmup,
+            device=device,
+            config=server_args.attention_backend_config or {},
+        )
+
     def _should_batch_cfg(
         self, current_model, cfg_policy, latent_model_input, server_args, batch
     ) -> bool:
@@ -2315,6 +2370,10 @@ class DenoisingStage(PipelineStage):
             batch, current_guidance_scale
         )
 
+        sol_beta = self._prepare_sol_beta(
+            batch, timestep_index, latent_model_input.device, server_args
+        )
+
         def predict_fn(branch):
             branch.configure_batch(batch)
             with set_forward_context(
@@ -2322,6 +2381,7 @@ class DenoisingStage(PipelineStage):
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
+                sol_beta=sol_beta,
             ):
                 raw = self._predict_noise(
                     current_model=current_model,
@@ -2375,6 +2435,7 @@ class DenoisingStage(PipelineStage):
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
+                sol_beta=sol_beta,
             ):
                 raw = self._predict_noise(
                     current_model=current_model,
