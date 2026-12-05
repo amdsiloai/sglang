@@ -69,6 +69,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -96,8 +97,12 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
+    is_in_breakable_cuda_graph,
+)
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
+_is_rocm = current_platform.is_rocm()
 
 _get_qkv_projections = get_qkv_projections
 
@@ -442,6 +447,12 @@ def _flux2_swiglu(x: torch.Tensor, out: Optional[torch.Tensor] = None) -> torch.
     """
     if out is None:
         return _flux2_swiglu_impl(x, None)
+    if torch.compiler.is_compiling():
+        # data_ptr() below breaks the graph and leaves an eager full-width copy;
+        # a traced copy_ lets Inductor write the SwiGLU result into the slice.
+        half = x.shape[-1] // 2
+        out.copy_(F.silu(x[..., :half]) * x[..., half:])
+        return out
     result = _flux2_swiglu_impl(x, out)
     if result.data_ptr() != out.data_ptr():
         out.copy_(result)
@@ -506,6 +517,49 @@ class Flux2SwiGLU(nn.Module):
         return _flux2_swiglu(x, out)
 
 
+def _plain_forward(module):
+    return not (
+        "forward" in vars(module)
+        or module._forward_hooks
+        or module._forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    )
+
+
+def _can_defer_projection(linear, hidden_states):
+    if (
+        type(linear) is not RowParallelLinear
+        or linear.tp_size != 2
+        or not linear.reduce_results
+        or not linear.input_is_parallel
+        or type(linear.quant_method) is not UnquantizedLinearMethod
+        or not current_platform.is_cuda()
+        or not isinstance(hidden_states, torch.Tensor)
+        or not hidden_states.is_cuda
+        or hidden_states.dtype != torch.bfloat16
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or is_in_breakable_cuda_graph()
+        or torch.cuda.is_current_stream_capturing()
+        or not _plain_forward(linear)
+        or torch.distributed.get_backend(linear.tp_group.device_group) != "nccl"
+    ):
+        return False
+    custom_ar = linear.tp_group.srt_custom_allreduce
+    return custom_ar is None or custom_ar.disabled
+
+
+def _project_and_reduce_async(linear, hidden_states):
+    # apply_quant_method preserves the rank-local bias rule. The second
+    # projection uses the same process group and keeps its collective order.
+    output, _ = linear.apply_quant_method(hidden_states)
+    work = torch.distributed.all_reduce(
+        output, group=linear.tp_group.device_group, async_op=True
+    )
+    return output, work
+
+
 class Flux2FeedForward(nn.Module):
     def __init__(
         self,
@@ -558,6 +612,10 @@ class Flux2FeedForward(nn.Module):
             self.linear_out._accepts_prequantized_fp4 = True
             FLUX2_NVFP4_SWIGLU_QUANT.mark(self)
 
+    def _activate(self, x):
+        x, _ = self.linear_in(x)
+        return self.act_fn(x)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if (
             FLUX2_NVFP4_SWIGLU_QUANT.is_enabled(self)
@@ -566,9 +624,7 @@ class Flux2FeedForward(nn.Module):
             and not torch.cuda.is_current_stream_capturing()
         ):
             return apply_nvfp4_gemm_swiglu_quant(self.linear_in, self.linear_out, x)
-        x, _ = self.linear_in(x)
-        x = self.act_fn(x)
-        x, _ = self.linear_out(x)
+        x, _ = self.linear_out(self._activate(x))
         return x
 
 
@@ -619,7 +675,14 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             and capability is not None
             and capability.major >= 10
         )
-        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv
+        # BFL-named GGUF files (the community FLUX.2 releases) store each
+        # stream's q/k/v as one packed tensor, which only a fused layer can hold.
+        gguf_packed_qkv = (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and f"{prefix}.to_qkv.weight" in quant_config.tensor_meta
+        )
+        self.use_fused_qkv = fp4_packed_qkv or fp8_merged_qkv or gguf_packed_qkv
         self.use_fused_added_qkv = self.use_fused_qkv
         self.use_fused_qkv_epilogue = fp8_merged_qkv
 
@@ -864,6 +927,15 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
+        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
+        # head merge, which writes only into a given buffer; without one, the
+        # merge stays on the default path. The joint output is split into
+        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
+        attn_output = None
+        if _is_rocm:
+            attn_output = query.new_empty(
+                (*query.shape[:2], self.local_heads, self.head_dim)
+            )
         hidden_states = self.attn(
             query,
             key,
@@ -871,18 +943,27 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
             num_replicated_prefix=num_replicated_prefix,
+            output=attn_output,
         )
 
         hidden_states = hidden_states.flatten(2, 3)
         hidden_states = hidden_states.to(query.dtype)
 
+        context_reduction = None
         if encoder_hidden_states is not None:
             encoder_hidden_states, hidden_states = split_seqs(
                 hidden_states, encoder_hidden_states.shape[1], sp_txt_pad
             )
-            encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states)
+            if _can_defer_projection(self.to_add_out, encoder_hidden_states):
+                encoder_hidden_states, context_reduction = _project_and_reduce_async(
+                    self.to_add_out, encoder_hidden_states
+                )
+            else:
+                encoder_hidden_states, _ = self.to_add_out(encoder_hidden_states)
 
         hidden_states, _ = self.to_out[0](hidden_states)
+        if context_reduction is not None:
+            context_reduction.wait()
         hidden_states = self.to_out[1](hidden_states)
 
         if encoder_hidden_states is not None:
@@ -1025,13 +1106,11 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             attn_mask = attention_mask
 
         # Parallel in (QKV + MLP in) projection
+        qkv_dim = 3 * self.local_inner_dim
         hidden_states, _ = self.to_qkv_mlp_proj(hidden_states)
         qkv, mlp_hidden_states = torch.split(
             hidden_states,
-            [
-                3 * self.local_inner_dim,
-                self.local_mlp_hidden_dim * self.mlp_mult_factor,
-            ],
+            [qkv_dim, self.local_mlp_hidden_dim * self.mlp_mult_factor],
             dim=-1,
         )
 
@@ -1056,27 +1135,44 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             cos_sin_cache,
             complex_freqs,
         )
-        hidden_states = self.attn(
-            query,
-            key,
-            value,
-            attn_mask=attn_mask,
-            attn_mask_meta=attn_mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
-        )
-        hidden_states = hidden_states.flatten(2, 3)
-        hidden_states = hidden_states.to(query.dtype)
-
         # BF16: build the output projection's [attn | mlp] input in place. SwiGLU
-        # writes its columns directly and only the narrower attention output is
-        # copied, instead of a full-width cat; the GEMM input is byte-identical.
-        if not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat):
-            attn_dim = hidden_states.shape[-1]
-            gemm_input = hidden_states.new_empty(
-                (*hidden_states.shape[:-1], attn_dim + mlp_hidden_states.shape[-1] // 2)
+        # writes its columns directly, and the attention kernel writes the
+        # remaining columns itself where it can; the GEMM input is byte-identical.
+        packed_input = not (self._enable_fp8_token_cat or self._enable_nvfp4_token_cat)
+        attn_dim = self.local_inner_dim
+        gemm_input = None
+        if packed_input:
+            gemm_input = query.new_empty(
+                (*query.shape[:-2], attn_dim + mlp_hidden_states.shape[-1] // 2)
             )
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
-            gemm_input[..., :attn_dim].copy_(hidden_states)
+
+        attn_out = None
+        if packed_input:
+            attn_out = gemm_input[..., :attn_dim].unflatten(
+                -1, (self.local_heads, self.head_dim)
+            )
+        if (
+            attn_out is None
+            or attn_mask is not None
+            or attn_mask_meta is not None
+            or not self.attn.forward_into(query, key, value, attn_out)
+        ):
+            hidden_states = self.attn(
+                query,
+                key,
+                value,
+                attn_mask=attn_mask,
+                attn_mask_meta=attn_mask_meta,
+                num_replicated_prefix=num_replicated_prefix,
+                output=attn_out,
+            )
+            hidden_states = hidden_states.flatten(2, 3)
+            hidden_states = hidden_states.to(query.dtype)
+            if packed_input and hidden_states.data_ptr() != gemm_input.data_ptr():
+                gemm_input[..., :attn_dim].copy_(hidden_states)
+
+        if packed_input:
             hidden_states, _ = self.to_out(gemm_input)
             return hidden_states
 
@@ -1392,8 +1488,17 @@ class Flux2TransformerBlock(nn.Module):
             gate=gate_msa,
         )
 
-        ff_output = self.ff(norm_hidden_states)
-        hidden_states = _defer_gated_residual(hidden_states, ff_output, gate_mlp)
+        image_reduction = None
+        if (
+            type(self.ff) is Flux2FeedForward
+            and _can_defer_projection(self.ff.linear_out, norm_hidden_states)
+            and _plain_forward(self.ff)
+        ):
+            ff_output, image_reduction = _project_and_reduce_async(
+                self.ff.linear_out, self.ff._activate(norm_hidden_states)
+            )
+        else:
+            ff_output = self.ff(norm_hidden_states)
 
         # Process attention outputs for the text stream (`encoder_hidden_states`).
         norm_encoder_hidden_states, encoder_hidden_states = _flux2_norm_maybe_fp8(
@@ -1412,6 +1517,9 @@ class Flux2TransformerBlock(nn.Module):
         )
 
         context_ff_output = self.ff_context(norm_encoder_hidden_states)
+        if image_reduction is not None:
+            image_reduction.wait()
+        hidden_states = _defer_gated_residual(hidden_states, ff_output, gate_mlp)
         encoder_hidden_states = _defer_gated_residual(
             encoder_hidden_states, context_ff_output, c_gate_mlp
         )
@@ -1502,6 +1610,7 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
     """
 
+    _transposed_linear_weight_archs = ("gfx942",)
     param_names_mapping = {
         # ModelOpt FP8 exports separate Diffusers projections. Merge Q/K/V and
         # their static scales into the runtime MergedColumnParallelLinear.
@@ -1553,9 +1662,20 @@ class Flux2Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         AttentionBackendEnum.AITER_QUANT,
     }
 
+    def _checkpoint_uses_bfl_layout(self) -> bool:
+        quant_config = getattr(self, "quant_config", None)
+        if isinstance(quant_config, ModelOptFp4Config):
+            return True
+        # Community GGUFs keep BFL names; the layout retains checkpoint aliases.
+        return (
+            quant_config is not None
+            and quant_config.get_name() == "gguf"
+            and "final_layer.adaLN_modulation.1.weight" in quant_config.tensor_meta
+        )
+
     def post_load_weights(self) -> None:
         super().post_load_weights()
-        if isinstance(getattr(self, "quant_config", None), ModelOptFp4Config):
+        if self._checkpoint_uses_bfl_layout():
             # BFL/ComfyUI checkpoints store AdaLN modulation params as
             # [scale, shift], while diffusers expects [shift, scale].
             for param_name in self.scale_shift_swap_params:
