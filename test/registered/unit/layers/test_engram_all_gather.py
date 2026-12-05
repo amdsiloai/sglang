@@ -1,5 +1,5 @@
-"""Engram all-gather lookup (SGLANG_OPT_HIP_ENGRAM_ALL_GATHER) against the zero-fill +
-int32 all-reduce lookup, TP ranks emulated in one process on one GPU: bitwise equal."""
+"""Engram `all_gather` lookup (--engram-config) against the zero-fill + int32
+all-reduce lookup, TP ranks emulated in one process on one GPU: bitwise equal."""
 
 import unittest
 from contextlib import ExitStack

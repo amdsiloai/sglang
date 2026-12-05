@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from sglang.srt.arg_groups.engram_config import EngramConfig, EngramLookup
 from sglang.srt.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -485,7 +486,11 @@ def test_engram_all_gather_matches_all_reduce(group, tokens):
     weight.view(torch.uint8)[:, ::7] = 0x80
     scale = torch.randint(100, 160, (bounds[-1], 8), dtype=torch.uint8)
     scale[::5, 0] = 0
-    with torch.device("cuda"), envs.SGLANG_OPT_HIP_ENGRAM_ALL_GATHER.override(True):
+    config = EngramConfig(lookup=EngramLookup.ALL_GATHER)
+    with (
+        torch.device("cuda"),
+        patch("sglang.srt.layers.engram.resolve_engram_config", return_value=config),
+    ):
         embed = EngramEmbedding(bounds[-1], 256, layer_id=1, column_bounds=bounds)
     assert embed._all_gather_columns
     embed.weight.weight_loader(embed.weight, weight)
