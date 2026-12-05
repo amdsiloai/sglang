@@ -10,7 +10,6 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import input_guard
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_cuda
 
 
@@ -637,6 +636,27 @@ def fused_recurrent_kda_packed_decode(
             f"Invalid head config inferred from mixed_qkv: H={H}, HV={HV}."
         )
 
+    if use_qk_l2norm_in_kernel:
+        from sglang.kernels.ops.attention.fla import kda_packed_decode_rowstream
+
+        if kda_packed_decode_rowstream.covered(
+            mixed_qkv, a, b, initial_state, out, ssm_state_indices
+        ):
+            kda_packed_decode_rowstream.kda_packed_decode_rowstream(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                H,
+                lower_bound,
+            )
+            return out, initial_state
+
     # Batched-decode CUDA fast path:
     # row-streaming state update reaches the in-place R+W bandwidth of the
     # part (~9.6 TB/s) where this triton kernel tops out at ~5 TB/s holding a
@@ -644,12 +664,7 @@ def fused_recurrent_kda_packed_decode(
     # (reduction order); small batches keep triton (launch-bound anyway).
     # Safe-gate layers stay on triton: at GLM-5.3-Flash's 8-32 heads per rank it
     # is faster than the row-streaming kernel at every batch on H200 and B200.
-    # It only engages from a batch size up, so batch-invariant mode keeps triton.
-    if (
-        use_qk_l2norm_in_kernel
-        and lower_bound is None
-        and not is_batch_invariant_mode_enabled()
-    ):
+    if use_qk_l2norm_in_kernel and lower_bound is None:
         from sglang.kernels.ops.attention import kda_packed_decode as kda_decode_cuda
 
         if kda_decode_cuda.covered(
