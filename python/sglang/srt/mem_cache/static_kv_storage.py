@@ -155,7 +155,18 @@ class StaticKVStorage:
         # A window pool's kept tail, by the window pool's name, bound once at
         # startup (`bind_window_retention`).
         self._window_retention: Optional[Dict[str, int]] = None
+        # The stream that frees of rows a launched forward may still read wait
+        # for, bound once at startup (`bind_free_fence`).
+        self._free_fence = None
         self._row_resets = RowResets(self._reset_request_rows)
+
+    def bind_free_fence(self, forward_stream) -> None:
+        """Make the frees of rows the forward launched last may still read wait
+        for the work queued on ``forward_stream``: rows a window no longer
+        reads, and a request's rows the prefix tree replaced by its own copy.
+        A scheduler that runs ahead of its forwards with no write-after-read
+        barrier frees them while that forward runs."""
+        self._free_fence = forward_stream
 
     def bind_shape(self, shape: StaticPoolShape) -> None:
         """Describe the static pools for their usage and prefix-tree slots.
@@ -189,6 +200,7 @@ class StaticKVStorage:
         table, was told at startup."""
         self._shape = other._shape
         self._window_retention = other._window_retention
+        self._free_fence = other._free_fence
         # The rows index the same allocator state: a pending reset survives the swap.
         self._row_resets = other._row_resets
         self.bind_transfer_draft(
@@ -448,7 +460,21 @@ class StaticKVStorage:
             retain_floor=retain_floor,
             eviction_interval=eviction_interval,
             window_sub_pool=window_sub_pool or _WINDOW,
+            free_segment=(
+                None if self._free_fence is None else self._fenced_window_free
+            ),
         )
+
+    def _fenced_window_free(self, ids: torch.Tensor, *, start_pos: int) -> None:
+        self._wait_for_forward(ids)
+        self._allocator.free_swa_segment(ids, start_pos=start_pos)
+
+    def _wait_for_forward(self, ids: torch.Tensor) -> None:
+        if self._free_fence is not None:
+            # The free's device work runs on the current stream, not on the forward's.
+            torch.get_device_module(ids.device).current_stream().wait_stream(
+                self._free_fence
+            )
 
     def record_forward(
         self,
@@ -561,6 +587,7 @@ class StaticKVStorage:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
     def free_token_rows(self, ids: torch.Tensor) -> None:
+        self._wait_for_forward(ids)
         self._allocator.free_segment(ids, start_pos=0)
 
     def free_owner_rows(self, ids: torch.Tensor) -> None:
@@ -1069,12 +1096,20 @@ def _static_state_entries(
                 c128_ptrs, c128_lens, c128_item_lens = (
                     token_to_kv_pool.get_request_state_buf_infos()
                 )
+                # Layer ids pair a split prefill's rings with the full decode
+                # peer's; request rings are unsharded, so ptrs stay non-empty
+                # for split ranks too.
                 if c128_ptrs:
                     add(
                         StateType.DSV4_REQUEST_STATE,
                         c128_ptrs,
                         c128_lens,
                         c128_item_lens,
+                        layer_ids=(
+                            token_to_kv_pool.get_request_state_layer_ids()
+                            if hasattr(token_to_kv_pool, "get_request_state_layer_ids")
+                            else None
+                        ),
                     )
         elif router.wrapped_view() is not None:
             dim = (
@@ -1226,15 +1261,18 @@ def _static_state_entries(
                     add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
+        # Register unconditionally: under layer split a rank may own no
+        # ratio-128 layers, and the bootstrap requires every rank of one
+        # pipeline stage to publish an identical state wire. The empty
+        # component pairs with the peer's span by layer ids.
         c128_ptrs, c128_lens, c128_item_lens = token_to_kv_pool.get_c128_kv_buf_infos()
-        if c128_ptrs:
-            add(
-                StateType.DSV4_C128,
-                c128_ptrs,
-                c128_lens,
-                c128_item_lens,
-                layer_ids=token_to_kv_pool.get_c128_layer_ids(),
-            )
+        add(
+            StateType.DSV4_C128,
+            c128_ptrs,
+            c128_lens,
+            c128_item_lens,
+            layer_ids=token_to_kv_pool.get_c128_layer_ids(),
+        )
 
     # DSV4 NextN shares the target allocator, so target and draft use the same
     # local SWA indices. Keep draft buffers in a separate positional component
