@@ -2628,6 +2628,8 @@ class DeepseekV4HipRadixBackend(
         self, forward_batch: ForwardBatch
     ) -> DSV4Metadata:
         self._opus_prefill_state = None
+        # The tail's rows are batch-sized, so the captured segments cannot hold them.
+        self.tail_forward_metadata = None
         if not self.low_ratios:
             self.forward_metadata = self._build_forward_metadata(
                 forward_batch,
@@ -2689,6 +2691,7 @@ class DeepseekV4HipRadixBackend(
         static_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
         self._opus_prefill_state = None
+        self.tail_forward_metadata = None
         if not self.low_ratios:
             replay_batch = (
                 static_forward_batch
