@@ -106,7 +106,7 @@ from sglang.srt.model_loader.utils import (
     get_model_architecture,
     set_default_torch_dtype,
 )
-from sglang.srt.utils.device import is_cuda_alike, is_hip
+from sglang.srt.utils.device import is_cuda_alike
 
 # Constants for memory management
 DEFAULT_GPU_MEMORY_FRACTION_FOR_CALIBRATION = (
@@ -316,9 +316,7 @@ def model_build_quant_config(
 ) -> Optional[QuantizationConfig]:
     """The quant config a model is constructed with when ``load_config`` loads
     it, as the loader that format selects decides it."""
-    # Loader selection may adjust the model config, and some loaders rewrite
-    # the load config they are given; use copies so the caller's own loader
-    # selection still sees what it asked for.
+    # Copy both: loaders may annotate the config or rewrite the load config.
     model_config = copy.copy(model_config)
     load_config = copy.copy(load_config)
     return get_model_loader(load_config, model_config).model_quant_config(model_config)
@@ -569,6 +567,8 @@ class DefaultModelLoader(BaseModelLoader):
         fall_back_to_pt: bool,
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str], bool]:
         """Prepare weights for the model.
 
@@ -624,8 +624,11 @@ class DefaultModelLoader(BaseModelLoader):
         else:
             hf_folder = model_name_or_path
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -1726,6 +1729,8 @@ class ShardedStateLoader(BaseModelLoader):
     ) -> nn.Module:
         from safetensors.torch import safe_open
 
+        from sglang.srt.layers.quantization.modelopt_quant import ModelOptFp8MoEMethod
+
         local_model_path = self._prepare_weights(
             model_config.model_path, model_config.revision
         )
@@ -1735,10 +1740,39 @@ class ShardedStateLoader(BaseModelLoader):
         with set_default_torch_dtype(model_config.dtype):
             with torch.device(device_config.device):
                 model = _initialize_model(model_config, self.load_config, quant_config)
-                for _, module in model.named_modules():
+                padded_weights = {}
+                for module_name, module in model.named_modules():
                     quant_method = getattr(module, "quant_method", None)
-                    if quant_method is not None:
-                        quant_method.process_weights_after_loading(module)
+                    if quant_method is None:
+                        continue
+                    modelopt_fp8_triton = (
+                        isinstance(quant_method, ModelOptFp8MoEMethod)
+                        and quant_method.get_moe_runner_backend(module).is_triton()
+                    )
+                    if modelopt_fp8_triton:
+                        original_shapes = {
+                            name: module.get_parameter(name).shape
+                            for name in ("w13_weight", "w2_weight")
+                        }
+                    quant_method.process_weights_after_loading(module)
+                    if modelopt_fp8_triton:
+                        # Old Triton shards have no intermediate padding. Only
+                        # record weights whose physical layout actually changed.
+                        num_parts = 2 if module.moe_runner_config.is_gated else 1
+                        for name, split_dim, parts in (
+                            ("w13_weight", 1, num_parts),
+                            ("w2_weight", 2, 1),
+                        ):
+                            if (
+                                module.get_parameter(name).shape
+                                != original_shapes[name]
+                            ):
+                                key = f"{module_name}.{name}" if module_name else name
+                                padded_weights[key] = (
+                                    original_shapes[name],
+                                    split_dim,
+                                    parts,
+                                )
             rank = _checkpoint_shard_rank()
             pattern = os.path.join(
                 local_model_path,
@@ -1756,6 +1790,20 @@ class ShardedStateLoader(BaseModelLoader):
                 with safe_open(path, framework="pt") as f:
                     for key in f.keys():  # noqa: SIM118
                         tensor = f.get_tensor(key)
+                        if (
+                            key in padded_weights
+                            and tensor.shape != state_dict[key].shape
+                        ):
+                            original_shape, split_dim, num_parts = padded_weights[key]
+                            self._copy_padded_shard(
+                                destination=state_dict[key],
+                                source=tensor,
+                                original_shape=original_shape,
+                                split_dim=split_dim,
+                                num_parts=num_parts,
+                            )
+                            state_dict.pop(key)
+                            continue
                         # If loading with LoRA enabled, additional padding may
                         # be added to certain parameters. We only load into a
                         # narrowed view of the parameter data.
@@ -1780,6 +1828,28 @@ class ShardedStateLoader(BaseModelLoader):
             post_load_weights(model)
 
         return model.eval()
+
+    @staticmethod
+    def _copy_padded_shard(
+        destination: torch.Tensor,
+        source: torch.Tensor,
+        *,
+        original_shape: torch.Size,
+        split_dim: int,
+        num_parts: int,
+    ) -> None:
+        """Restore projections independently into a post-load-padded buffer."""
+        if source.shape != original_shape:
+            raise ValueError(
+                f"Unexpected processed shard shape {tuple(source.shape)}; "
+                f"expected {tuple(original_shape)} or {tuple(destination.shape)}"
+            )
+        destination.zero_()
+        for src, dst in zip(
+            source.chunk(num_parts, dim=split_dim),
+            destination.chunk(num_parts, dim=split_dim),
+        ):
+            dst.narrow(split_dim, 0, src.shape[split_dim]).copy_(src)
 
     @staticmethod
     def save_model(
@@ -1936,6 +2006,10 @@ class PreshardedModelLoader(DefaultModelLoader):
             ),
             "structural_signature": self._compute_structural_signature(model_config),
         }
+        if model_config.quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
+            # The meta-model signature precedes post-load padding. Include the
+            # layout revision even when Triton is selected via a backend fallback.
+            shard_config["modelopt_fp8_moe_layout_version"] = 1
         a2a_backend = get_moe_a2a_backend()
         if get_moe_runner_backend().is_flashinfer_cutedsl() and (
             a2a_backend.is_none() or a2a_backend.is_flashinfer()
@@ -1949,44 +2023,7 @@ class PreshardedModelLoader(DefaultModelLoader):
             shard_config["flashinfer_cutedsl_swap_ab"] = use_cutedsl_moe_swap_ab(
                 target_device or torch.device(current_platform.device_type)
             )
-        if is_hip() and model_config.quantization in ("quark", "quark_mxfp4"):
-            from sglang.srt.layers.quantization.fp4_utils import (
-                get_fp4_gemm_runner_backend,
-            )
-            from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-                _dequant_linear_to_bf16,
-            )
-
-            # Quark MXFP4 linears are stored preshuffled for the AITER FP4 GEMM,
-            # row-major for the Triton GEMM, and expanded to bf16 on gfx1250. Key
-            # every layout explicitly (so caches from before this key existed are
-            # rebuilt) and gather them over the group, since ranks on different
-            # GPU architectures can differ but must share one cache directory.
-            if _dequant_linear_to_bf16(target_device):
-                local_layout = "bf16"
-            elif get_fp4_gemm_runner_backend().is_aiter():
-                local_layout = "aiter"
-            else:
-                local_layout = "triton"
-            shard_config["rocm_fp4_gemm_layout"] = self._rank_invariant_value(
-                local_layout
-            )
         return shard_config
-
-    @staticmethod
-    def _rank_invariant_value(local: str) -> str:
-        """One value for the whole world group: ``local`` if every rank agrees,
-        else the per-rank values in rank order."""
-        from sglang.srt.runtime_context import get_parallel
-
-        try:
-            group = get_parallel().world_group
-            if group.world_size <= 1:
-                return local
-            values = group.all_gather_object(local)
-        except (AssertionError, AttributeError, RuntimeError):
-            return local
-        return local if len(set(values)) == 1 else ",".join(values)
 
     @staticmethod
     def _normalize_init_expert_location(value: Optional[str]) -> Optional[str]:
@@ -4142,6 +4179,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         revision: Optional[str],
         allow_patterns_overrides: Optional[list[str]] = None,
         safetensors_index_file: Optional[str] = SAFE_WEIGHTS_INDEX_NAME,
+        *,
+        verify_checksum: bool = True,
     ) -> Tuple[str, List[str]]:
         """Resolve weight files, preserving object-storage URIs for streaming."""
         from sglang.srt.utils.runai_utils import (
@@ -4179,8 +4218,11 @@ class RunaiModelStreamerLoader(BaseModelLoader):
             )
         )
 
-        server_args = get_server_args()
-        if server_args and get_model().model_checksum is not None:
+        if (
+            verify_checksum
+            and get_server_args()
+            and get_model().model_checksum is not None
+        ):
             from sglang.srt.utils.model_file_verifier import verify
 
             checksums_source = get_model().model_checksum or model_name_or_path
@@ -4419,8 +4461,18 @@ def get_model_loader(
         )
 
     if model_optloader_allowed and modelopt_quantization:
-        logger.info("Using ModelOptModelLoader due to ModelOpt quantization config.")
-        return ModelOptModelLoader(load_config)
+        # Only serialized checkpoints can bypass ModelOpt for a shard loader.
+        # Raw checkpoints still need calibration/checkpoint restore/export, even
+        # when the caller specifies a shard load format.
+        is_processed_shard = (
+            load_config.load_format in (LoadFormat.SHARDED_STATE, LoadFormat.PRESHARDED)
+            and model_config._is_already_quantized()
+        )
+        if not is_processed_shard:
+            logger.info(
+                "Using ModelOptModelLoader due to ModelOpt quantization config."
+            )
+            return ModelOptModelLoader(load_config)
 
     if load_config.load_format == LoadFormat.SHARDED_STATE:
         return ShardedStateLoader(load_config)
@@ -4453,13 +4505,13 @@ def get_model_loader(
             "Same model path for both training and inference."
         )
 
-        # Set quantization to FP8 for native SGLang support
+        # ModelConfig already resolved this load format's quantization.
         if model_config and not model_config.quantization:
-            logger.info(
-                "QuantizedRL: Setting quantization to fp8 (native SGLang support). "
-                "Model will be loaded with FP8 infrastructure"
+            raise ValueError(
+                "load_format=flash_rl builds the model with FP8, but its model "
+                "config resolved no quantization method; build the ModelConfig "
+                "with load_format='flash_rl'."
             )
-            model_config.quantization = "fp8"
 
         return QuantizedRLModelLoader(load_config)
 
