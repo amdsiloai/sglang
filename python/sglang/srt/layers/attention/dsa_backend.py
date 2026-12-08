@@ -169,21 +169,6 @@ if TYPE_CHECKING:
     from sglang.srt.speculative.spec_info import SpecInput
 
 
-def _validate_mxfp4_k_scales(model: torch.nn.Module) -> None:
-    from sglang.srt.layers.radix_attention import RadixAttention
-
-    for module in model.modules():
-        if isinstance(module, RadixAttention) and module.k_scale_float not in (
-            None,
-            1.0,
-        ):
-            raise ValueError(
-                f"mxfp4_ds_mla does not support non-identity per-tensor k_scale "
-                f"(layer {module.layer_id}: {module.k_scale_float}); "
-                "its 400-byte KV rows use inline block-32 E8M0 scales."
-            )
-
-
 def prepare_kv_for_attention(
     attn_mla,
     forward_batch: ForwardBatch,
@@ -623,6 +608,28 @@ def _validate_triton_sparse_mla_backend(
             )
 
 
+def _supports_mha_one_shot(
+    *,
+    hf_config,
+    attn_dcp_size: int,
+    shards_index_k: bool,
+    kv_shard_pool,
+    deterministic: bool,
+) -> bool:
+    # The dense one-shot prefill is chosen per batch (by its longest KV and its
+    # size), so under deterministic inference a request's attention kernel would
+    # follow its batchmates; every prefill stays on the sparse path instead.
+    if deterministic:
+        return False
+    # Dense MHA expands prefix KV outside the DSA metadata path. Keep
+    # sharded prefill on the sparse kernels with explicit scratch addresses.
+    return (
+        dsa_supports_dense_attention(hf_config)
+        and (attn_dcp_size == 1 or shards_index_k)
+        and kv_shard_pool is None
+    )
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -843,7 +850,6 @@ class DeepseekSparseAttnBackend(
     # kv_indptr/qo_indptr are preallocated at (req pool + 1); an extend batch
     # can never carry more seqs than the pool.
     extend_dummy_seqs_capped_by_req_pool: bool = True
-    dsa_kv_cache_store_mxfp4: bool = False
     # Only the gfx950 FP4 prefill logits read the host copy of the indexer ks
     dsa_fp4_index_k: bool = False
     _prims_ts_prefill_shard_q: bool = False
@@ -910,11 +916,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_kv_cache_store_fp8 = (
             model_runner.token_to_kv_pool.dsa_kv_cache_store_fp8
         )
-        self.dsa_kv_cache_store_mxfp4 = (
-            model_runner.token_to_kv_pool.dsa_kv_cache_store_mxfp4
-        )
-        if self.dsa_kv_cache_store_mxfp4:
-            _validate_mxfp4_k_scales(model_runner.model)
         self.kv_scale_ue8m0 = model_runner.token_to_kv_pool.kv_scale_ue8m0
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
@@ -972,15 +973,26 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        # Dense MHA expands prefix KV outside the DSA metadata path. Keep
-        # sharded prefill on the sparse kernels with explicit scratch addresses.
-        self.supports_mha_one_shot: bool = (
-            dsa_supports_dense_attention(hf_config)
-            and (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
-            and self._kv_shard_pool is None
+        self.supports_mha_one_shot: bool = _supports_mha_one_shot(
+            hf_config=hf_config,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            kv_shard_pool=self._kv_shard_pool,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
+        self.use_aiter_fp8_sparse_mla_prefill = (
+            _IS_GFX95
+            and self.dsa_prefill_impl == "triton"
+            and self.dsa_index_kpool <= 1
+            and envs.SGLANG_ENABLE_DSA_AITER_FP8_PREFILL.get()
+        )
+        if self.use_aiter_fp8_sparse_mla_prefill:
+            # Fail at startup, not at the first prefill, on an AITER without the kernel.
+            from aiter.ops.triton.attention.sparse_mla import (  # noqa: F401
+                sparse_mla_fwd,
+            )
         if (
             not _is_hip
             and self.token_to_kv_pool.dtype == torch.float8_e4m3fn
@@ -1218,6 +1230,7 @@ class DeepseekSparseAttnBackend(
             device_sm_major=self.device_sm_major,
             head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
             num_heads=self.num_q_heads,
+            has_shared_kv_consumers=self.has_shared_kv_consumers,
         )
         self.kv_cache_dtype = model_runner.kv_cache_dtype
         self.sparse_prefill_small_heads = _small_heads_prefill_enabled(
@@ -3232,6 +3245,33 @@ class DeepseekSparseAttnBackend(
                 return dsa_backend_hip.forward_triton_dcp_partial(
                     self, q_nope, q_rope, kv_cache, page_table_1, layer
                 )
+            # AITER's fp8 kernel beats Triton on long raw-fp8 prefill (measured at 8 and
+            # 16 heads); prefill only, since decode-phase batches get graph-captured.
+            max_topk_length = (
+                min(metadata.max_seq_len_k, page_table_1.shape[-1])
+                if self.dsa_index_kpool <= 1
+                else None
+            )
+            if self.use_aiter_fp8_sparse_mla_prefill and phase == "prefill":
+                from sglang.kernels.ops.attention.dsa.aiter_sparse_mla_prefill import (
+                    aiter_sparse_mla_prefill,
+                    supports_aiter_sparse_mla_prefill,
+                )
+
+                if supports_aiter_sparse_mla_prefill(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv=kv_cache,
+                    indices=page_table_1,
+                    max_topk_length=max_topk_length,
+                ):
+                    return aiter_sparse_mla_prefill(
+                        q_nope=q_nope,
+                        q_rope=q_rope,
+                        kv=kv_cache,
+                        indices=page_table_1,
+                        sm_scale=layer.scaling,
+                    )
             from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
                 triton_sparse_mla_fwd,
             )
@@ -3244,12 +3284,7 @@ class DeepseekSparseAttnBackend(
                 sm_scale=layer.scaling,
                 d_v=layer.v_head_dim,
                 topk_length=None,
-                max_topk_length=(
-                    min(metadata.max_seq_len_k, page_table_1.shape[-1])
-                    if self.dsa_index_kpool <= 1
-                    else None
-                ),
-                kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
+                max_topk_length=max_topk_length,
             ).squeeze(0)
         elif dsa_impl in (
             "flashmla_sparse",
@@ -3740,10 +3775,18 @@ class DeepseekSparseAttnBackend(
 
     @staticmethod
     def _flashmla_sparse_head_padding(
-        device_sm_major: int, head_dim: int, num_heads: int
+        device_sm_major: int,
+        head_dim: int,
+        num_heads: int,
+        has_shared_kv_consumers: bool = False,
     ) -> int:
-        # TODO: Validate head64 at d_qk=512 before widening this guard.
-        if device_sm_major == 10 and head_dim == 576 and num_heads <= 64:
+        # head64 on SM100 is validated only for shared-KV models at d_qk=576.
+        if (
+            has_shared_kv_consumers
+            and device_sm_major == 10
+            and head_dim == 576
+            and num_heads <= 64
+        ):
             return 64
         return 128 if device_sm_major >= 10 else 64
 
@@ -4604,7 +4647,6 @@ class DeepseekSparseAttnBackend(
             sm_scale=sm_scale,
             d_v=v_head_dim,
             workspace=workspace,
-            kv_format="mxfp4" if self.dsa_kv_cache_store_mxfp4 else "auto",
         ).squeeze(0)
 
     def _forward_triton_dcp(
@@ -5713,17 +5755,7 @@ class DeepseekSparseAttnBackend(
                 )
                 and batch_max_kv_len
                 <= envs.SGLANG_DSA_PREFILL_DENSE_ATTN_KV_LEN_THRESHOLD.get()  # Short enough for MHA
-                and (
-                    self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
-                    or self.dsa_kv_cache_store_mxfp4
-                )
-                and (
-                    not self.dsa_kv_cache_store_mxfp4
-                    or (
-                        forward_batch.extend_prefix_lens_cpu is not None
-                        and not any(forward_batch.extend_prefix_lens_cpu)
-                    )
-                )
+                and self.token_to_kv_pool.dtype in [torch.bfloat16, torch.float8_e4m3fn]
                 and sum_seq_lens
                 <= forward_batch.get_max_chunk_capacity()  # Fits in chunk
                 and (not is_dsa_enable_prefill_cp())  # CP not enabled

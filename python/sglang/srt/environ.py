@@ -901,10 +901,17 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    # PP PD prefill (Mooncake): each stage sends a request's last KV chunk when its
+    # forward ends; only the last stage, which samples the first token, sends the aux.
+    # Set to 0 to disable; layouts outside the verified set keep the regular path.
+    SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND = EnvBool(True)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_BOOTSTRAP_ENTRY_CLEANUP_INTERVAL = EnvInt(120)
+    # Highest PD control-plane header version to advertise and speak; 0 falls
+    # back to every backend's legacy frames. Unset: all the backend supports.
+    SGLANG_DISAGGREGATION_MAX_HEADER_VER = EnvInt(None)
     # Deferred decode-side KV release: on abort, hold an in-flight request's KV
     # pages/slot until the prefill acks the transfer drained, or the timeout
     # below fires. Only applies to backends that ack the drain
@@ -1068,6 +1075,9 @@ class Envs:
     MOONCAKE_TENANT_ID = EnvStr("default")
     MOONCAKE_ENABLE_EGM_STORE_POOL = EnvBool(False)
     MOONCAKE_EGM_NUMA_NODES = EnvStr(None)
+    # HBM each rank lends to the pool when the Mooncake config omits
+    # hbm_segment_size: bytes, "<n>gb", or "auto".
+    MOONCAKE_HBM_SEGMENT_SIZE = EnvStr(None)
 
     # ===================================================================
     # Ascend MemCache (HiCache L3); see https://gitcode.com/Ascend/memcache
@@ -1198,6 +1208,11 @@ class Envs:
     # The same routed MXFP8 gather for SUM_LEN (prefill / extend) steps on the variable-length
     # gatherv path (SGLANG_DP_USE_GATHERV); replaces SGLANG_ENABLE_DP_GATHER_FP8 for routed MoE layers.
     SGLANG_HIP_DP_ROUTED_MXFP8_GATHER_PREFILL = EnvBool(False)
+    # gfx950 DeepSeek-V4.1 fused mHC boundary: run each sublayer seam (hc_post, the delayed
+    # pre-collapse, the mixing stats + sinkhorn, the RMSNorm and its fp8 operand) as one
+    # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
+    SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
+    SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1303,8 +1318,8 @@ class Envs:
     # FlyDSL kernel behind the "aiter" fused KDA decode: "sglang" or "aiter" pins one;
     # "auto" prefers the vendored copy, and AITER's for a state dtype only it takes.
     SGLANG_USE_HIP_K3_FLYDSL_SOURCE = EnvStr("auto")
-    # Deprecated: use --fp4-gemm-backend aiter|triton. Honored with a
-    # DeprecationWarning only while --fp4-gemm-backend is auto (see fp4_utils).
+    # Quark MXFP4 dense linear on gfx95: use AITER's preshuffled ASM/CK FP4 GEMM
+    # (shared a4w4 tuned CSVs) instead of the Triton gemm_afp4wfp4 path.
     SGLANG_ROCM_USE_AITER_FP4_ASM_GEMM = EnvBool(False)
     # Fold the KDA [f_a|b] tail into the wide [q,k,v,g] projection so the whole
     # in-proj is one GEMM. Decode is bandwidth bound there, so the 144 extra
@@ -1403,7 +1418,11 @@ class Envs:
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
     SGLANG_NPU_MOE_SITU_MXFP8_FUSED = EnvBool(True)
+    SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT = EnvBool(False)
     SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD = EnvBool(False)
+    # Resident KV tokens per request (0 defaults to max query width * model TopK).
+    SGLANG_NPU_SPARSE_KV_CACHE_SIZE = EnvInt(0)
+    SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA = EnvBool(False)
     # Use FIAS V2 for DSpark MLA target verify and MHA draft paths. Graph
     # replay requires torch_npu's V2 handler to update actual_seq_kvlen.
     SGLANG_NPU_USE_FIAS_V2_BSND = EnvBool(False)
@@ -1459,12 +1478,22 @@ class Envs:
     # GLM NextN (MTP): cast the draft layer's bf16 fused MoE to per-channel FP8
     # on load. Unrelated to the NVFP4 block-FP8 NextN path above.
     SGLANG_GLM_NEXTN_MOE_PTPC = EnvBool(False)
+    # Experimental; accuracy is not validated across workloads. GLM-5.3-Flash on Hopper:
+    # quantize the checkpoint's BF16 KDA projections to FP8 on load (per-channel weights,
+    # per-token activations). Any of o_proj and the fused input projection qkv_proj,
+    # f_a_proj, g_a_proj (together; b_proj rides along).
+    SGLANG_OPT_GLM53_KDA_PTPC_MODULES = EnvTuple(tuple())
     SGLANG_QUANT_ALLOW_DOWNCASTING = EnvBool(False)
     # HIP: convert only MXFP8 dense linears to block-fp8; fused MoE stays MX 1x32,
     # since the block-scale MoE kernel lacks SwiGLU-OAI
     SGLANG_FORCE_MXFP8_BLOCK_CONVERT_DENSE = EnvBool(False)
     SGLANG_FP8_IGNORED_LAYERS = EnvStr("")
     SGLANG_FP4_IGNORED_LAYERS = EnvStr("")
+    # On by default; set SGLANG_ENABLE_FP8_SMALL_M_W8A16=0 as a kill switch.
+    # SM10x W8A16 GEMM for the block-FP8 decode projections at M <= 16
+    # (kernels/ops/gemm/fused_a_gemm.py). An explicit --fp8-gemm-backend also
+    # keeps every layer on that backend.
+    SGLANG_ENABLE_FP8_SMALL_M_W8A16 = EnvBool(True)
     SGLANG_NVFP4_ONLINE_DENSE_LINEAR = EnvBool(False)
 
     # ===================================================================
@@ -1887,8 +1916,10 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107 (the BF16 GEMM today); False
-    # returns to the previous DeepGEMM/Triton kernels.
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
+    # activation quantizer and the dense MXFP8 GEMM. False returns to the
+    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
+    # pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
     # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
@@ -2007,6 +2038,9 @@ class Envs:
     SGLANG_OPT_FUSED_KDA_VERIFY = EnvBool(False)
     # A/B: keep the DFLASH draft greedy head eager (not folded in-graph).
     SGLANG_DFLASH_EAGER_DRAFT_SAMPLER = EnvBool(False)
+    # Kill switch for the DFlash2 fused selection (speculative/dflash_fused_select.py),
+    # on by default wherever it is supported.
+    SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
     # startup to off where it does not fit.
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(False)
@@ -2336,6 +2370,8 @@ class Envs:
     # Scheduler-side staging of shared host-table rows on GPUs without ATS
     # (engram_staging.py); pays off for large prefill batches.
     SGLANG_OPT_DSV41_ENGRAM_HOST_STAGING = EnvBool(False)
+    # Debug: compare every staged engram layer with the table lookup (one sync a layer).
+    SGLANG_DEBUG_ENGRAM_STAGING = EnvBool(False)
 
     # Kernels and indexer
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
@@ -2376,11 +2412,6 @@ class Envs:
     # gfx950 DeepSeek-V4.1 prefill: attend with aiter's OPUS sparse kernel over a bf16
     # dequant of the chunk's SWA and compressed history, instead of the decode kernel.
     SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL = EnvBool(False)
-    # With the above: gather the chunk's rows as fp8 (unit scale, RoPE cast to fp8 for
-    # P*V) plus their bf16 RoPE for QK^T, instead of the bf16 dequant, and attend with
-    # aiter's fp8 OPUS kernel. Applies to the V4 cache layout and at most 32 local
-    # heads; other layers keep bf16.
-    SGLANG_OPT_HIP_OPUS_FP8_PREFILL = EnvBool(False)
     # DSpark draft block on the HIP radix backend: build the attention metadata inside the
     # draft CUDA graph from the raw inputs instead of eagerly before every replay.
     SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA = EnvBool(_default_hip)
@@ -2397,6 +2428,10 @@ class Envs:
     # Debug: also score each OPUS prefill chunk with the FlyDSL kernel and log the max difference
     # (of the row max) and NaN count inside the rows' windows; the top-k still takes OPUS's logits.
     SGLANG_DEBUG_FP4_INDEXER_OPUS = EnvBool(False)
+    # V4.1 interleaved aiter_sparse attention, from MIN_TOKENS rows: the query RoPE moves from
+    # the K store launch into the attention's q MXFP8 quant (q read once); bit-equal.
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT = EnvBool(False)
+    SGLANG_HIP_DSV41_Q_ROPE_QUANT_MIN_TOKENS = EnvInt(4096)
     # V4.1 ratio-1 index-K pool in aiter's row-group page-8 layout (8 consecutive 8-slot pages per
     # 64-slot page), so a candidate consumer layer scores only its published blocks.
     SGLANG_HIP_DSV41_INDEX_K_PAGE8 = EnvBool(False)
@@ -2406,6 +2441,18 @@ class Envs:
     # Encoder SWA replay on HIP: decode and target-verify read and write the
     # per-request SWA ring in place; only prefill/extend stage it in the workspace.
     SGLANG_HIP_REQUEST_WINDOW_DIRECT = EnvBool(True)
+    # gfx950 shared-expert SwiGLU + MXFP8 quant (the native / aiter down_proj operand) on the
+    # FlyDSL flat-chunk kernel instead of Triton, from MIN_M rows; bit-equal output.
+    SGLANG_HIP_SILU_MXFP8_FLYDSL = EnvBool(False)
+    SGLANG_HIP_SILU_MXFP8_FLYDSL_MIN_M = EnvInt(0)
+    # V4.1 prefill indexer paged top-512, from MIN_ROWS rows of at least MIN_WIDTH scores: aiter's
+    # stable one-block radix top-k + a page map instead of top-k v2 (same index set a row, another
+    # order). Narrower planes stay on v2, which is faster there.
+    SGLANG_HIP_DSV41_RADIX_TOPK = EnvBool(False)
+    SGLANG_HIP_DSV41_RADIX_TOPK_MIN_ROWS = EnvInt(2048)
+    SGLANG_HIP_DSV41_RADIX_TOPK_MIN_WIDTH = EnvInt(40960)
+    # Debug: run both top-k paths on every radix call and log rows whose index sets differ.
+    SGLANG_DEBUG_DSV41_RADIX_TOPK = EnvBool(False)
 
     # cache, GEMM, and distributed
     SGLANG_OPT_FP8_WO_A_GEMM = EnvBool(True)
@@ -2602,6 +2649,10 @@ class Envs:
     # Set 1 for the legacy split writer. Omits Hadamard; pre-quant logits match.
     # Separate from the CUDA flag: that one also packs wk+weights_proj.
     SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER = EnvBool(False)
+    # gfx950, --dsa-prefill-backend triton, raw fp8 KV, 8 or 16 heads: run prefill
+    # sparse MLA on AITER's fp8 kernel over compacted top-k indices. A bf16 q is then
+    # quantized per tile instead of cast unscaled, which changes numerics.
+    SGLANG_ENABLE_DSA_AITER_FP8_PREFILL = EnvBool(False)
     # Opt-in perf path for --dsa-prefill-backend flashmla_sparse_q8: fuse the
     # absorbed q bmm with the nope/rope concat + fp8 cast so q is written
     # directly in fp8 ("born fp8") and the standalone concat-cast kernel
@@ -2863,9 +2914,6 @@ class Envs:
     SGLANG_DEBUG_SYMM_MEM = EnvBool(False)
 
     # Qwen3.5 and GDN
-    # ROCm GDN decode: the packed recurrent kernel streams its fp32 state past the caches,
-    # and the fused QKVZ/BA Conv1D update runs one feature per lane. Bit-identical to stock.
-    SGLANG_DISABLE_ROCM_GDN_DECODE_TUNING = EnvBool(False)
     SGLANG_ENABLE_GDN_DECODE_FUSED_PROJ_CONV = EnvBool(True)
     SGLANG_GDN_REPLAYSSM_VERIFY_NUM_STAGES = EnvInt(2)
 
@@ -2907,6 +2955,8 @@ class Envs:
     # Serve a multimodal model with SGLang's Python processor on the Rust MM
     # workers even when the model has a built-in Rust pipeline.
     SGLANG_FORCE_PYTHON_MM_PROCESSOR = EnvBool(False)
+    # Use the native Rust pipeline for supported single-rank audio models.
+    SGLANG_ENABLE_EXPERIMENTAL_RUST_AUDIO = EnvBool(False)
     # Build a missing Rust extension from source (auto), require a bundled or
     # cached extension (never), or rebuild the local cache entry (force).
     SGLANG_RUST_BUILD_MODE = EnvStr("auto")

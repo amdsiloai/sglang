@@ -31,7 +31,7 @@ import os
 import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, fields
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
@@ -45,7 +45,6 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
-from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
 from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache, store_cache
 from sglang.kernels.ops.kvcache.mla_buffer import (
     get_mla_kv_buffer_triton,
@@ -61,7 +60,6 @@ from sglang.kernels.ops.quantization.dsa_quant_k_cache import (
 )
 from sglang.kernels.ops.quantization.fp8_kernel import (
     fp8_dtype,
-    is_fp8_fnuz,
     saturate_to_fp8_range,
 )
 from sglang.srt.configs.mamba_utils import BaseLinearStateParams
@@ -100,9 +98,11 @@ from sglang.srt.utils import (
     is_xpu,
     next_power_of_2,
 )
+from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.async_probe import (
     maybe_detect_oob,
 )
+from sglang.srt.utils.device import get_device_sm
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
@@ -126,15 +126,28 @@ _is_cuda = is_cuda()
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_xpu = is_xpu()
+
+
+# The fused FP8 prefix-valid commit kernel (set_kv_buffer_prefix_valid_tiled_fp8)
+# compiles fp8e4nv in Triton, which only lowers on SM89+ (Ada/Hopper). sm_86
+# (Ampere, e.g. RTX 3090) cannot build it and must fall back to the eager
+# quantization path below instead of crashing. ROCm's fp8 types are unaffected,
+# so gate by HIP first and apply the SM89+ threshold only on CUDA. Evaluated
+# lazily (at first dispatch, not at import) so we never initialize CUDA at
+# import time and poison fork() startup (see get_device_sm's comment).
+@lru_cache(maxsize=1)
+def _fp8_fused_prefix_valid_supported() -> bool:
+    return _is_hip or get_device_sm() >= 89
+
+
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
-_is_fp8_fnuz = is_fp8_fnuz()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
 # the SHUFFLE 5D pool layout has no consumer kernels, so the env var is
 # silently ignored and the legacy NHD layout is used.
-_use_aiter = bool(envs.SGLANG_USE_AITER.get()) and _is_hip
+_use_aiter = use_aiter()
 
 if _is_xpu:
     from sgl_kernel import store_cache_xpu
@@ -268,7 +281,14 @@ def _set_kv_buffer_impl(
             size_limit=size_limit,
         )
 
-    if _is_xpu and v_row_dim == row_dim:
+    # store_cache_xpu needs contiguous caches; strided views (unified-memory pool)
+    # take the indexed-copy path below.
+    if (
+        _is_xpu
+        and v_row_dim == row_dim
+        and k_cache.is_contiguous()
+        and v_cache.is_contiguous()
+    ):
         return store_cache_xpu(
             k.view(-1, row_dim),
             v.view(-1, row_dim),
@@ -436,6 +456,12 @@ def _set_kv_buffer_prefix_valid_impl_fp8(
         num_warps=num_warps,
         num_stages=2,
     )
+
+
+@lru_cache(maxsize=1)
+def _fp8_no_scale_fused() -> bool:
+    # The fused writer's Triton FP8 store needs SM89+ on CUDA.
+    return _is_hip or torch.cuda.get_device_capability() >= (8, 9)
 
 
 def _resolve_fused_scale(
@@ -2387,11 +2413,11 @@ def _set_mha_kv_buffer_prefix_valid(
 
     page_size = pool.page_size if pool.use_hnd else 1  # HND: address rows by page.
 
-    # No scale on ROCm: the eager fallback below is a plain saturating cast, which the fused kernel does
-    # bit-exactly at scale 1.0 (one launch instead of five per layer).
+    # No scale: the eager fallback below is a plain saturating cast, which the fused kernel does
+    # bit-exactly at scale 1.0 (one launch instead of five per layer), where it can store FP8.
     fused_k_scale = (
         1.0
-        if _is_hip and k_scale is None
+        if k_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             k_scale,
             getattr(layer, "k_scale", None),
@@ -2400,7 +2426,7 @@ def _set_mha_kv_buffer_prefix_valid(
     )
     fused_v_scale = (
         1.0
-        if _is_hip and v_scale is None
+        if v_scale is None and _fp8_no_scale_fused()
         else _resolve_fused_scale(
             v_scale,
             getattr(layer, "v_scale", None),
@@ -2413,6 +2439,7 @@ def _set_mha_kv_buffer_prefix_valid(
         and pool.dtype == fp8_dtype
         and fused_k_scale is not None
         and fused_v_scale is not None
+        and _fp8_fused_prefix_valid_supported()
     ):
         _set_kv_buffer_prefix_valid_impl_fp8(
             cache_k,
@@ -4634,10 +4661,6 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "dsa_kv_cache_store_fp8", False)
 
     @property
-    def dsa_kv_cache_store_mxfp4(self) -> bool:
-        return getattr(self.full_kv_pool, "dsa_kv_cache_store_mxfp4", False)
-
-    @property
     def kv_scale_ue8m0(self) -> bool:
         return getattr(self.full_kv_pool, "kv_scale_ue8m0", False)
 
@@ -5101,7 +5124,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False
-    dsa_kv_cache_store_mxfp4 = False
 
     def __init__(
         self,
@@ -5134,13 +5156,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         self.qk_rope_head_dim = qk_rope_head_dim
         self.use_dsa = use_dsa
         self.dcp_replicated = dcp_replicated
-        # Out-of-tree pools can register unrelated layouts with uint8 storage.
-        native_uint8 = dtype == torch.uint8 and not current_platform.is_out_of_tree()
-        self.dsa_kv_cache_store_mxfp4 = (
-            native_uint8 and use_dsa and override_kv_cache_dim == 400
-        )
-        if native_uint8 and not self.dsa_kv_cache_store_mxfp4:
-            raise ValueError("mxfp4_ds_mla requires DSA, uint8, and a 400-byte row")
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
             and dtype == torch.float8_e4m3fn
@@ -5150,7 +5165,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         # override kv cache dim is correct and use it directly.
         self.kv_cache_dim = (
             override_kv_cache_dim
-            if self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_mxfp4
+            if self.dsa_kv_cache_store_fp8
             else (kv_lora_rank + qk_rope_head_dim)
         )
 
@@ -5183,10 +5198,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
                 buffer_info=info,
             ),
         )
-
-    def _reject_native_mxfp4(self, operation):
-        if self.dsa_kv_cache_store_mxfp4:
-            raise NotImplementedError(f"mxfp4_ds_mla does not support {operation}")
 
     def _mla_buffer_info(self):
         from sglang.srt.mem_cache.device_pool_info import MLABufferInfo
@@ -5266,7 +5277,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         return self.kv_buffer[layer_id - self.start_layer]
 
     def get_value_buffer(self, layer_id: int):
-        self._reject_native_mxfp4("raw value views")
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
 
@@ -5341,7 +5351,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
-        self._reject_native_mxfp4("combined-row writes")
         assert not self.dsa_kv_cache_store_fp8
         # No DCP-aware variant is possible: the two backends reaching this door
         # disagree on the loc space (flashinfer-MLA widened, Triton collapsed).
@@ -5373,9 +5382,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         cache_k_nope: torch.Tensor,
         cache_k_rope: torch.Tensor,
     ) -> None:
-        if self.dsa_kv_cache_store_mxfp4:
-            set_mla_kv_buffer_mxfp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
-            return
         assert not (
             self.write_loc_is_dcp_resolved
             and (self.use_dsa or self.dsa_kv_cache_store_fp8)
@@ -5488,7 +5494,6 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dst_dtype: Optional[torch.dtype] = None,
         layer_id_override: Optional[int] = None,
     ):
-        self._reject_native_mxfp4("raw MLA gathers")
         # get k nope and k rope from the kv buffer, and optionally cast them to dst_dtype.
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id

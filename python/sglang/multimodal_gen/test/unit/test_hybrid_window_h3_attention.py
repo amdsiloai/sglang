@@ -20,8 +20,8 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.hybrid_window_attn_
 )
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_vdn import VDNH3Layout
 
-# ROCm admits the same backend and runs the window through AITER Triton varlen,
-# falling back to SDPA. HIP reports torch.cuda.is_available().
+# ROCm admits the same backend and runs the window through AITER fmha v3 varlen.
+# HIP reports torch.cuda.is_available().
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(),
     reason="hybrid_window_attn_h3 kernels need a GPU",
@@ -289,9 +289,6 @@ def test_empty_cu_seqlens_host_falls_back_to_device_bounds(monkeypatch) -> None:
     must fall back to cu_seqlens instead of raising IndexError on bounds[1]."""
     from unittest.mock import Mock
 
-    # ROCm's dense_varlen calls _fa_varlen directly; BCG and the dense fallback are CUDA-only.
-    monkeypatch.setattr(torch.version, "hip", None)
-
     layout = _layout()
     q = torch.zeros(layout.seq_len, HEADS, HEAD_DIM)
     cu = torch.tensor([0, layout.used, layout.seq_len], dtype=torch.int32)
@@ -381,7 +378,6 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
         minimax_h3_vdn_attention as vdn_attn,
     )
 
-    monkeypatch.setattr(torch.version, "hip", None)
     layout = _layout()
     full_meta = HybridWindowAttentionH3MetadataBuilder().build(
         layout=layout, hybrid=_hybrid(radius=NUM_FRAMES), device=torch.device("cpu")
@@ -496,6 +492,23 @@ def test_hybrid_attention_core_restores_bcg_live_bounds(monkeypatch) -> None:
 
     assert dense_mock.call_args.kwargs["cu_seqlens_host"] == aligned_bounds
     assert dense_mock.call_args.kwargs["cu_seqlens"].tolist() == list(aligned_bounds)
+
+
+def test_rocm_resolver_requires_aiter_varlen(monkeypatch) -> None:
+    """An AITER build without flash_attn_varlen_func is rejected when the
+    backend is selected, not at the first window forward."""
+    import types
+
+    from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+    from sglang.multimodal_gen.runtime.platforms.rocm import RocmPlatform
+
+    monkeypatch.setitem(sys.modules, "aiter", types.ModuleType("aiter"))
+    with pytest.raises(ImportError, match="flash_attn_varlen_func"):
+        RocmPlatform.get_attn_backend_cls_str(
+            AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3,
+            head_size=HEAD_DIM,
+            dtype=torch.bfloat16,
+        )
 
 
 if __name__ == "__main__":

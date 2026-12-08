@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import functools
 import logging
-import os
 import threading
 from typing import TYPE_CHECKING, Any
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerBackend, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_weight_sizes
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -28,14 +25,13 @@ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
 )
-from sglang.srt.utils.aiter_tuned_tables import _aiter_has_flydsl
+from sglang.srt.utils.aiter import use_aiter
 
 NVFP4_BLOCK_SIZE = 16
 
@@ -53,12 +49,12 @@ _is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 # This scheme runs only on the AITER runner, so on the arches AITER has an MXFP4
 # MoE layout for, that layout is bound whatever SGLANG_USE_AITER says.
-_use_aiter = _is_hip and (
-    envs.SGLANG_USE_AITER.get() or _is_gfx95 or is_gfx1250_supported()
+_use_aiter_moe_layout = use_aiter() or (
+    _is_hip and (_is_gfx95 or is_gfx1250_supported())
 )
-_is_shuffle_moe_mxfp4 = _use_aiter and _is_gfx95
-_aiter_k3_opt = _use_aiter and get_bool_env_var("SGLANG_AITER_K3_OPT")
-if _use_aiter:
+_is_shuffle_moe_mxfp4 = _use_aiter_moe_layout and _is_gfx95
+_aiter_k3_opt = _use_aiter_moe_layout and get_bool_env_var("SGLANG_AITER_K3_OPT")
+if _use_aiter_moe_layout:
     from aiter.ops.shuffle import (
         moe_shuffle_scale,
         moe_shuffle_weight,
@@ -129,91 +125,6 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
 _TRITON_W4A16_NUM_WARPS = 8
-
-# AITER's FlyDSL W4A4 MoE tiles an intermediate width that is not a multiple of
-# 256 columns by 128 (pick_flydsl_stage2_tile_k), so it needs 128 columns (64
-# packed bytes) of alignment where AITER's generic one is 256; vLLM pads its
-# AITER W4A4 MoE the same way (vllm-project/vllm#55104).
-FLYDSL_MXFP4_PADDING_SIZE = 64
-
-
-@functools.cache
-def _aiter_refuses_unaligned_cktile_mxfp4() -> bool:
-    """Whether aiter refuses its CK-Tile MXFP4 stage 2 at an intermediate width
-    that is not a multiple of 256 (ROCm/aiter#5232); before, that kernel read
-    the wrong scale groups there. No capability flag exists, hence the probe;
-    an aiter whose source cannot be read keeps the generic alignment."""
-    import inspect
-
-    try:
-        import aiter.fused_moe
-
-        source = inspect.getsource(aiter.fused_moe)
-    except (ImportError, OSError, TypeError):
-        return False
-    return "requires inter_dim to be a multiple of 256" in source
-
-
-def _pads_for_flydsl_mxfp4(layer: torch.nn.Module) -> bool:
-    """Whether AITER runs this layer's MoE on its FlyDSL W4A4 kernels.
-
-    Covers plain Silu (no SwiGLU clamp), which AITER sends to FlyDSL when
-    AITER_FLYDSL_FORCE is "1", its default and its parse. The AMD monokernels
-    read these weights at the generic alignment.
-    """
-    cfg = layer.moe_runner_config
-    return (
-        _is_gfx95
-        and cfg.activation == "silu"
-        and not cfg.swiglu_limit
-        and cfg.gemm1_clamp_limit is None
-        and os.environ.get("AITER_FLYDSL_FORCE", "1") == "1"
-        and not get_exec().kernel.enable_amd_monokernel
-        and _aiter_has_flydsl()
-        and _aiter_refuses_unaligned_cktile_mxfp4()
-    )
-
-
-def _smallm_takes_only_the_generic_width(
-    layer: torch.nn.Module, hidden_size: int, intermediate_size: int
-) -> bool:
-    """Whether SGLang's gfx950 small-M MXFP4 MoE kernel serves this layer's
-    small batches at AITER's generic alignment but not at the FlyDSL one.
-
-    The FlyDSL alignment would move those batches to AITER, which runs them up
-    to 2x slower (Qwen3.5-397B-A17B at TP8, 128 columns, <= 8 rows). Asks the
-    kernel's own support check about a one-row call at each width.
-    """
-    cfg = layer.moe_runner_config
-    # Under EP the dispatcher hands AITER an expert mask, which the kernel
-    # refuses; a FusedMoE built without top_k leaves the routing width unknown.
-    if layer.moe_ep_size > 1 or cfg.top_k is None:
-        return False
-    from sglang.kernels.ops.moe.smallm_moe_gfx950 import smallm_moe_supported
-
-    meta = functools.partial(torch.empty, device="meta")
-
-    def takes(aiter_padding_size):
-        w13_up_dim, w2_down_dim, _ = get_moe_weight_sizes(
-            intermediate_size,
-            is_concat=True,
-            is_packed=True,
-            is_aiter_moe=True,
-            aiter_padding_size=aiter_padding_size,
-        )
-        return smallm_moe_supported(
-            hidden_states=meta(1, hidden_size, dtype=cfg.params_dtype),
-            w13=meta(1, w13_up_dim, hidden_size // 2, dtype=torch.uint8),
-            w2=meta(1, hidden_size, w2_down_dim, dtype=torch.uint8),
-            topk_ids=meta(1, cfg.top_k, dtype=torch.int32),
-            expert_mask=None,
-            doweight_stage1=False,
-            activation_is_silu=cfg.activation == "silu",
-            has_bias=False,
-            a1_scale=None,
-        )
-
-    return takes(None) and not takes(FLYDSL_MXFP4_PADDING_SIZE)
 
 
 def _clamped_swiglu_oai(
@@ -384,22 +295,14 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # 512 (256 packed), adding 33% zero work and preventing the native-shape
         # MXMoE tuning table from binding. The K3 FlyDSL path supports 128-wide
         # alignment in the unpacked dimension, so retain the checkpoint shape.
-        pad_for_aiter = _use_aiter and not (_aiter_k3_opt or _use_triton_w4a16)
+        pad_for_aiter = _use_aiter_moe_layout and not (
+            _aiter_k3_opt or _use_triton_w4a16
+        )
         w13_up_dim, w2_down_dim, weight_padded = get_moe_weight_sizes(
             intermediate_size_per_partition,
             is_aiter_moe=pad_for_aiter,
             is_concat=True,
             is_packed=True,
-            aiter_padding_size=(
-                FLYDSL_MXFP4_PADDING_SIZE
-                if pad_for_aiter
-                and self.is_checkpoint_mxfp4_serialized
-                and _pads_for_flydsl_mxfp4(layer)
-                and not _smallm_takes_only_the_generic_width(
-                    layer, hidden_size, intermediate_size_per_partition
-                )
-                else None
-            ),
         )
         layer.hidden_pad = 0
         layer.intermediate_pad = w13_up_dim // 2 - intermediate_size_per_partition
@@ -680,7 +583,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # count up to a multiple of 8 which could cause weight K-blocks to be
         # miscalculated, leading to scale misalignment and garbage output
         inter_pad = 0
-        if _use_aiter:
+        if _use_aiter_moe_layout:
             if prefix == "w2":  # [E, hidden, inter // 2]
                 real_inter = packed_weight.shape[-1] * 2
             else:  # w13
@@ -1106,7 +1009,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             self._process_weights_triton_w4a16(layer)
             return
-        if not _use_aiter and getattr(layer, "_gluon_moe_backend", None) is None:
+        if (
+            not _use_aiter_moe_layout
+            and getattr(layer, "_gluon_moe_backend", None) is None
+        ):
             raise RuntimeError(
                 "Quark MXFP4 MoE weight post-processing requires aiter on this "
                 "device (set SGLANG_USE_AITER=1 and install aiter). Consumer RDNA "
@@ -1385,8 +1291,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
+        from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
+        from sglang.kernels.ops.moe.w4a16_expert_routing import (
+            can_use_w4a16_expert_routing,
+            w4a16_expert_routing,
+        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1404,15 +1315,24 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+        valid = topk_ids.reshape(-1) >= 0
+        if can_use_w4a16_expert_routing(topk_ids):
+            combine, gather, gammas, counts = w4a16_expert_routing(
+                topk_ids, topk_weights, self.num_experts
+            )
+        else:
+            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
+            flat_ids = flat_ids.to(torch.int64)
+            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+            gather = torch.div(combine, top_k, rounding_mode="trunc")
+            counts = torch.zeros(
+                self.num_experts + 1, dtype=torch.int32, device=x.device
+            )
+            counts.scatter_add_(
+                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
+            )
+            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
         gate_up = matmul(
             x,
@@ -1446,7 +1366,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             precision_config=self.w2_precision_config,
         )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
+        # rows) without reducing over top_k, so reduce here, in one kernel that
+        # skips the other ranks' slots and writes x.dtype.
         out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
+        out = reduce(
+            out,
+            dim=1,
+            mask=valid.view(num_tokens, top_k, 1).expand(out.shape),
+            y_dtype=x.dtype,
+        )[0]
+        return StandardCombineInput(hidden_states=out)

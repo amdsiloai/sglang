@@ -160,6 +160,17 @@ def handle_modelscope_paths(server_args: Any):
         )
 
 
+def load_format_forced_by_path(model_path: Any) -> Optional[str]:
+    """The load format forced by ``model_path``, if any."""
+    if model_path is None:
+        return None
+    if is_runai_obj_uri(model_path):
+        return "runai_streamer"
+    if is_remote_url(model_path):
+        return "remote"
+    return None
+
+
 def handle_load_format(server_args: Any):
     # The quantization side of the gguf coupling moved to the pipeline
     # (arg_groups/overrides.py: _gguf_quantization); load_format itself is
@@ -186,17 +197,12 @@ def handle_load_format(server_args: Any):
             "Detected Mistral native format checkpoint, setting load_format='mistral'"
         )
 
-    if is_runai_obj_uri(cfg.model_path):
+    forced = load_format_forced_by_path(cfg.model_path)
+    if forced is not None:
         declare_resolution(
             server_args,
             "_handle_load_format",
-            load_format="runai_streamer",
-        )
-    elif is_remote_url(cfg.model_path):
-        declare_resolution(
-            server_args,
-            "_handle_load_format",
-            load_format="remote",
+            load_format=forced,
         )
 
     # The draft inherits the target's load format unless it has its own; an
@@ -301,6 +307,30 @@ def handle_load_format(server_args: Any):
             "decoding (--speculative-algorithm): the weight cache daemon does "
             "not export the draft model's weights. Disable one of them "
             "(--weight-cache-mode off) for this configuration."
+        )
+
+    # Elastic EP moves a rank's expert shard when it recovers or joins (an
+    # expert-rank offset the daemon of its GPU does not hold) and rearms EPLB
+    # rebalancing, which would rewrite the weights the daemon shares.
+    if cfg.weight_cache_mode != "off" and cfg.elastic_ep_backend is not None:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with elastic EP "
+            "(--elastic-ep-backend): a recovering or joining rank serves another "
+            "expert shard than the weight cache daemon of its GPU holds, and "
+            "elastic EP rebalancing would rewrite the weights the daemon shares. "
+            "Disable one of them (--weight-cache-mode off) for this configuration."
+        )
+
+    # EPLB rebalancing moves experts between ranks in place, in the weights the
+    # daemon shares with every engine attached to it.
+    if cfg.weight_cache_mode != "off" and cfg.enable_eplb:
+        raise ValueError(
+            "--weight-cache-mode is not supported together with --enable-eplb: "
+            "EPLB rebalancing moves experts in place, which would rewrite the "
+            "expert weights the weight cache daemon shares. A static expert "
+            "layout (--init-expert-location, --ep-num-redundant-experts) needs no "
+            "--enable-eplb. Disable one of them (--weight-cache-mode off) for "
+            "this configuration."
         )
 
 

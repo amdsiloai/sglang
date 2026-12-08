@@ -562,6 +562,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         )
     )
 del _fn
+# gfx950 only: supports_aiter_sparse_mla_prefill checks the arch.
+register_kernel(
+    KernelSpec(
+        op="attention.aiter_sparse_mla_prefill",
+        backend=KernelBackend.AITER,
+        target="sglang.kernels.ops.attention.dsa.aiter_sparse_mla_prefill:aiter_sparse_mla_prefill",
+        capabilities=frozenset({CapabilityRequirement.HIP}),
+    )
+)
 register_kernel(
     KernelSpec(
         op="attention.gluon_sparse_prefill",
@@ -672,17 +681,29 @@ register_kernel(
         capabilities=frozenset({CapabilityRequirement.HIP}),
     )
 )
-register_kernel(
-    KernelSpec(
-        op="attention.fp8_attention",
-        backend=KernelBackend.CUTE_DSL,
-        target="sglang.kernels.ops.attention.fp8_fa_sm120:fp8_attention",
-        # MmaMXF8Op assembles only for SM120 / SM121.
-        capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
-        ),
+for _fn in ("fp8_attention", "fp8_attention_quantized"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_fn}",
+            backend=KernelBackend.CUTE_DSL,
+            target=f"sglang.kernels.ops.attention.fp8_fa_sm120:{_fn}",
+            # MmaMXF8Op assembles only for SM120 / SM121.
+            capabilities=frozenset(
+                {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 1))}
+            ),
+        )
     )
-)
+# The fp8_attention prep split for a Ulysses exchange in the kernel's format.
+for _fn in ("head_maximums", "head_scales", "quantize_heads_destination_major"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.fp8_attention_{_fn}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.fp8_fa_sm120:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
 register_kernel(
     KernelSpec(
         op="attention.topk_page_table_transform_",
@@ -864,3 +885,15 @@ register_kernel(
         ),
     )
 )
+
+
+for _name in ("video_rotary", "temporal_rotary", "apply_rotary"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.attention.vidu_s3_rope:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name

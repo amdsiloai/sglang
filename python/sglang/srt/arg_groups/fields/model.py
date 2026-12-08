@@ -272,8 +272,7 @@ class Model(msgspec.Struct):
                 "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
-                'by the FA4 backend. "mxfp4_ds_mla" stores Kimi-K3.1 latent KV as '
-                'packed MXFP4 on ROCm with Triton DSA. "nvfp4" selects '
+                'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
                 "recipe. Both require CUDA 12.8+ and PyTorch 2.8.0+. "
@@ -486,7 +485,7 @@ class Model(msgspec.Struct):
         Arg(
             help="How the weight cache daemon shares weights with engines: "
             "'torch_ipc' (CUDA IPC handles; the engine dies with the daemon) or "
-            "'vmm_fd' (CUDA VMM allocations passed as file descriptors; the "
+            "'vmm_fd' (CUDA or HIP VMM allocations passed as file descriptors; the "
             "engine maps them at addresses it reserves and keeps them if the "
             "daemon exits). The daemon's setting picks the transport, and "
             "'auto' means torch_ipc there for now. On an engine, 'auto' accepts "

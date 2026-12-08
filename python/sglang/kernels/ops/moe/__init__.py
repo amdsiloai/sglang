@@ -293,6 +293,14 @@ register_kernel(
 )
 register_kernel(
     KernelSpec(
+        op="moe.w4a16_expert_routing",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.moe.w4a16_expert_routing:w4a16_expert_routing",
+        capabilities=_HIP,
+    )
+)
+register_kernel(
+    KernelSpec(
         op="moe.gemma4_fused_routing",
         backend=KernelBackend.TRITON,
         target="sglang.kernels.ops.moe.gemma4_routing:gemma4_fused_routing",
@@ -467,3 +475,15 @@ for _fn in (
         )
     )
 del _fn
+
+
+for _name in ("dispatch", "grouped_w4a8_linear"):
+    register_kernel(
+        KernelSpec(
+            op=f"moe.vidu_s3_{_name}",
+            backend=KernelBackend.TRITON,
+            target=f"sglang.kernels.ops.moe.vidu_s3_moe:{_name}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _name

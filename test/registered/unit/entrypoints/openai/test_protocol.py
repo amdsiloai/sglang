@@ -34,6 +34,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     DeltaMessage,
     Function,
     FunctionResponse,
+    TokenizeRequest,
     Tool,
     ToolCall,
     UsageInfo,
@@ -42,7 +43,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestCompletionRequest(CustomTestCase):
@@ -246,6 +247,25 @@ class TestChatCompletionRequest(CustomTestCase):
         self.assertFalse(request.chat_template_kwargs.get("thinking"))
         self.assertFalse(request.chat_template_kwargs.get("enable_thinking"))
 
+    def test_reasoning_effort_off_is_the_none_tier(self):
+        """Qwen4 documents reasoning_effort="off"; it is accepted wherever an
+        effort is, and disables thinking like "none"."""
+        messages = [{"role": "user", "content": "Hello"}]
+        for body in (
+            {"reasoning_effort": "off"},
+            {"reasoning": {"effort": "off"}},
+            {"thinking": {"effort": "off"}},
+        ):
+            with self.subTest(**body):
+                request = ChatCompletionRequest(
+                    model="test-model", messages=messages, **body
+                )
+                self.assertEqual(request.reasoning_effort, "none")
+                self.assertIs(request.chat_template_kwargs["thinking"], False)
+                self.assertIs(request.chat_template_kwargs["enable_thinking"], False)
+        tokenize = TokenizeRequest(messages=messages, reasoning_effort="off")
+        self.assertEqual(tokenize.reasoning_effort, "none")
+
     def test_chat_completion_reasoning_effort_none_overrides_enabled(self):
         messages = [{"role": "user", "content": "Hello"}]
         request = ChatCompletionRequest(
@@ -342,6 +362,19 @@ class TestChatCompletionRequest(CustomTestCase):
                         }
                     ],
                 )
+
+    def test_assistant_reasoning_alias_folds_into_reasoning_content(self):
+        for role, fields, expected in [
+            ("assistant", {"reasoning": "r"}, "r"),
+            ("assistant", {"reasoning": "r", "reasoning_content": "c"}, "c"),
+            ("system", {"reasoning": "r"}, None),
+        ]:
+            with self.subTest(role=role, fields=fields):
+                request = ChatCompletionRequest(
+                    model="test-model",
+                    messages=[{"role": role, "content": "a", **fields}],
+                )
+                self.assertEqual(request.messages[0].reasoning_content, expected)
 
     def test_chat_completion_json_format(self):
         """Test chat completion json format"""

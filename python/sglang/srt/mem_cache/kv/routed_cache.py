@@ -82,8 +82,8 @@ class RoutedKVCache(KVCache):
                 f"owner stores {self.store_dtype} for {self.dtype}"
             )
         self.layer_transfer_counter = None
-        self.enable_custom_mem_pool = False
-        self.custom_mem_pool = None
+        self.custom_mem_pool = arena.custom_mem_pool
+        self.enable_custom_mem_pool = self.custom_mem_pool is not None
         self.mem_usage = 0.0  # the arena logs the real size
 
     def _build_layer_router(self) -> KVLayerRouter:
@@ -250,10 +250,6 @@ class RoutedKVCache(KVCache):
     @property
     def dsa_kv_cache_store_fp8(self) -> bool:
         return bool(getattr(self._owner_view, "dsa_kv_cache_store_fp8", False))
-
-    @property
-    def dsa_kv_cache_store_mxfp4(self) -> bool:
-        return bool(getattr(self._owner_view, "dsa_kv_cache_store_mxfp4", False))
 
     @property
     def kv_scale_ue8m0(self) -> bool:

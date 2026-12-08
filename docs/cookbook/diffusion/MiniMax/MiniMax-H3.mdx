@@ -269,6 +269,8 @@ SGLang's JIT-compiled ConvRot ops instead (built once per machine on first use).
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \
@@ -280,8 +282,11 @@ sglang generate \
   --save-output
 ```
 
-The same flags work on `sglang serve`. Drop `--quantization` for the BF16
-baseline; everything else stays identical. GPU peak stays about 18 GB
+`--task`, `--target` and `--conditions` take the same values as the fields of
+the [video request](#4-generate-video-and-audio); this target is the 1344×768,
+107-frame workload in the benchmarks. The other flags work on `sglang serve`,
+where each request carries its own task and target. Drop `--quantization` for
+the BF16 baseline; everything else stays identical. GPU peak stays about 18 GB
 either way because streaming offload is set by the offload buffers and VAE
 decode, not the weight dtype.
 
@@ -1256,7 +1261,7 @@ linear branch and the gates and produce the wrong model. On Blackwell
 H3's per-channel fp8 path, and SM80 runs the bf16 DiT (62 GB; budget for
 `--layerwise-offload-components`). Ampere and Ada are enabled but not
 benchmarked. On AMD Instinct MI355X (gfx950) the same command serves VDN-H3
-with the window on AITER Triton varlen, and `--quantization fp8` is base H3's
+with the window on AITER fmha v3 varlen, and `--quantization fp8` is base H3's
 per-channel fp8 path; other ROCm GPUs take the same path but are not
 validated. Ulysses sequence parallelism is supported; `--model-variant`,
 `quality: "high"`, `--ring-degree` greater than 1, `torch.compile`, and
@@ -1585,6 +1590,8 @@ externally pre-quantized INT8 checkpoint here.
 sglang generate \
   --model-path MiniMaxAI/MiniMax-H3 \
   --model-variant fl2va \
+  --task t2va \
+  --target '{"short_edge": 768, "aspect_ratio": "16:9", "duration_seconds": 4}' \
   --quantization convrot_int8 \
   --attention-backend fa \
   --performance-mode memory \

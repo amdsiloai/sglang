@@ -22,7 +22,7 @@ def _write_mxfp4_rows(
     SS: tl.constexpr,
     CAP: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     slot = tl.load(Slots + row * SS).to(tl.int64)
     in_bounds = (slot >= 0) & (slot < CAP)
     tl.device_assert(in_bounds, "native MXFP4 write location is out of bounds")

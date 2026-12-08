@@ -58,7 +58,12 @@ QUANTIZATION_METHODS: list[str] = list(get_args(QuantizationMethods))
 
 # Methods whose no-argument config loads BF16/FP16 weights and quantizes them
 # after loading; these are the ones that take --quantization-ignored-layers.
-ONLINE_QUANTIZATIONS = frozenset({"fp8", "mxfp4", "convrot_int8", "nvfp4"})
+ONLINE_QUANTIZATIONS = frozenset(
+    {"fp8", "mxfp4", "mxfp6", "a6w4", "convrot_int8", "nvfp4"}
+)
+
+# Formats supported for per-layer overrides.
+MIXED_PRECISION_FORMATS = frozenset({"fp8", "mxfp4", "convrot_int8"})
 
 _BUILTIN_CONFIG_NAMES = {
     "a6w4": "A6W4Config",
@@ -89,6 +94,7 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
 
 
 __all__ = [
+    "MIXED_PRECISION_FORMATS",
     "ONLINE_QUANTIZATIONS",
     "QUANTIZATION_METHODS",
     "QuantizationConfig",
