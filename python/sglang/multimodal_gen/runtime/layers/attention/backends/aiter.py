@@ -22,22 +22,18 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.aiter import (
-    USE_AITER_GFX942,
     USE_AITER_GFX95,
-    USE_AITER_GFX1201,
     USE_AITER_GFX1250,
 )
 
 logger = logging.getLogger(__name__)
 
-_aiter_flash_attn_gfx1201 = None
-_aiter_fp8_quant_gfx1201 = None
-if USE_AITER_GFX1201:
-    try:
-        from aiter.ops.flydsl import flydsl_flash_attn_func as _aiter_flash_attn_gfx1201
-        from aiter.ops.flydsl import flydsl_fp8_quant as _aiter_fp8_quant_gfx1201
-    except ImportError:
-        pass
+if USE_AITER_GFX1250:
+    # The BSHD entry point aiter.flash_attn_func itself dispatches to on gfx1250,
+    # called directly for its out= parameter, which flash_attn_func does not
+    # forward. Imported behind the arch gate so no other GPU pays for a FlyDSL
+    # module it never calls, or fails here on an aiter that predates it.
+    from aiter.ops.flydsl.fmha_kernels import flydsl_flash_attn_batch_fwd
 
 _use_fp8_attn = os.environ.get("SGLANG_DIFFUSION_AITER_FP8_ATTN", "0") == "1"
 _fp8_dtype = torch.float8_e4m3fn
@@ -285,8 +281,13 @@ def _num_cus(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _tail_split_rows(rows: int, heads: int, device: torch.device) -> int | None:
+def _tail_split_rows(
+    rows: int, heads: int, head_dim: int, device: torch.device
+) -> int | None:
     """Query rows of the full waves when the last wave is mostly idle, else None."""
+    # _lse_merge_kernel spans the head dim with one tl.arange
+    if head_dim & (head_dim - 1):
+        return None
     cus = _num_cus(device.index)
     waves, rem = divmod(heads * -(-rows // _TILE_ROWS), cus)
     if not 0 < waves <= _TAIL_MAX_WAVES or rem == 0 or rem > _TAIL_MAX_TILES:
@@ -499,33 +500,6 @@ class AITerImpl(AttentionImpl):
         support the current shapes, in which case the caller falls back to the
         (compilable) BF16 path.
         """
-        if USE_AITER_GFX1201:
-            if (
-                _aiter_fp8_quant_gfx1201 is None
-                or not self._can_use_flydsl_gfx1201(query, key, value)
-                or query.dtype != torch.bfloat16
-                # With BLOCK_N=32, D992 exceeds gfx1201's 64 KiB LDS.
-                or query.shape[-1] > 960
-            ):
-                return None
-            head_dim = query.shape[-1]
-            q_fp8, k_fp8, v_fp8, q_scale, k_scale, v_scale = _aiter_fp8_quant_gfx1201(
-                query,
-                key,
-                value,
-                # AITER's FWHT rotation requires a power-of-two head dimension.
-                rotation=head_dim & (head_dim - 1) == 0,
-            )
-            return _aiter_flash_attn_gfx1201(
-                q_fp8,
-                k_fp8,
-                v_fp8,
-                causal=self.causal,
-                softmax_scale=self.softmax_scale,
-                q_descale=q_scale,
-                k_descale=k_scale,
-                v_descale=v_scale,
-            )
         if query.dtype != _fp8_dtype:
             q_fp8, q_scale = _per_tensor_quant_fp8(query)
             k_fp8, k_scale = _per_tensor_quant_fp8(key)
@@ -578,7 +552,6 @@ class AITerImpl(AttentionImpl):
         Performs attention using one of:
           - _fmha_fp8_prefill_attention (FP8, SGLANG_DIFFUSION_AITER_FP8_ATTN=1 when eligible)
           - flash_attn_func (BF16, default or FP8 fallback for unsupported shapes)
-          - flydsl_flash_attn_func (gfx1201 BF16/FP16 or opt-in FP8)
 
         Args:
             query: Query tensor of shape [batch_size, seq_len, num_heads, head_dim]
@@ -598,30 +571,9 @@ class AITerImpl(AttentionImpl):
             if output is not None:
                 return output
 
-        if USE_AITER_GFX1201 or USE_AITER_GFX1250 or not _AITER_ENABLE_CK:
+        if USE_AITER_GFX1250 or not _AITER_ENABLE_CK:
             return self._forward_bf16_eager(query, key, value)
         return self._forward_bf16(query, key, value)
-
-    def _can_use_flydsl_gfx1201(
-        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
-    ) -> bool:
-        # Shared FMHA constraints; operand dtype and LDS limits differ between
-        # the BF16/FP16 consumer and the FP8 quantizer/consumer path below.
-        return (
-            USE_AITER_GFX1201
-            and _aiter_flash_attn_gfx1201 is not None
-            and query.dtype == key.dtype == value.dtype
-            and query.shape[-1] >= 64
-            and query.shape[-1] % 32 == 0
-            and query.shape[2:] == key.shape[2:] == value.shape[2:]
-            and (not self.causal or query.shape[1] == key.shape[1])
-            and self.dropout_p == 0.0
-            and 0.0 < self.softmax_scale < float("inf")
-            and not (
-                torch.is_grad_enabled()
-                and any(x.requires_grad for x in (query, key, value))
-            )
-        )
 
     def _forward_bf16(
         self,
@@ -630,21 +582,6 @@ class AITerImpl(AttentionImpl):
         value: torch.Tensor,
         return_lse: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        if (
-            # The FlyDSL kernel does not return the softmax LSE.
-            not return_lse
-            and self._can_use_flydsl_gfx1201(query, key, value)
-            and query.dtype in (torch.bfloat16, torch.float16)
-            # With BLOCK_N=32, D512 exceeds gfx1201's 64 KiB LDS.
-            and query.shape[-1] <= 480
-        ):
-            return _aiter_flash_attn_gfx1201(
-                query,
-                key,
-                value,
-                causal=self.causal,
-                softmax_scale=self.softmax_scale,
-            )
         output = aiter.flash_attn_func(
             query,
             key,
@@ -653,7 +590,6 @@ class AITerImpl(AttentionImpl):
             causal=self.causal,
             return_attn_probs=False,
             return_lse=return_lse,
-            softmax_scale=self.softmax_scale,
             how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
         )
         return tuple(output[:2]) if return_lse else output
@@ -668,6 +604,40 @@ class AITerImpl(AttentionImpl):
         return self._forward_bf16(query, key, value)
 
     @torch.compiler.disable
+    def forward_into(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        out: torch.Tensor | None,
+        attn_metadata: AttentionMetadata = None,
+    ) -> bool:
+        # The FlyDSL BSHD kernel writes its epilogue through any token stride.
+        # Same arguments as _forward_bf16, which reaches it through
+        # aiter.flash_attn_func, so the result is unchanged.
+        if not USE_AITER_GFX1250 or _use_fp8_attn:
+            return False
+        if query.dtype not in (torch.bfloat16, torch.float16):
+            return False
+        if out is None:
+            return True
+        if out.dtype != query.dtype:
+            return False
+        return (
+            flydsl_flash_attn_batch_fwd(
+                query,
+                key,
+                value,
+                causal=self.causal,
+                dropout_p=self.dropout_p,
+                return_lse=False,
+                return_attn_probs=False,
+                out=out,
+            )
+            is not None
+        )
+
+    @torch.compiler.disable
     def forward_varlen(
         self,
         query: torch.Tensor,
@@ -679,9 +649,9 @@ class AITerImpl(AttentionImpl):
         cu_seqlens_host: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         used = None
-        # gfx942 and gfx950 only: the batch kernels and the key split were
-        # measured there; other architectures keep the varlen kernel
-        if (USE_AITER_GFX942 or USE_AITER_GFX95) and cu_seqlens_host is not None:
+        # gfx950 only: the batch kernels and the key split were measured there;
+        # other architectures keep the varlen kernel
+        if USE_AITER_GFX95 and cu_seqlens_host is not None:
             if tuple(cu_seqlens_host) == (0, query.shape[0]):
                 used = query.shape[0]
             elif self.packed_trailing_padding:
@@ -706,7 +676,9 @@ class AITerImpl(AttentionImpl):
                     causal=self.causal,
                     how_v3_bf16_cvt=AITER_BF16_CVT_MODE,
                 )[0]
-            elif full_rows := _tail_split_rows(used, query.shape[1], query.device):
+            elif full_rows := _tail_split_rows(
+                used, query.shape[1], value.shape[-1], query.device
+            ):
                 output = query.new_empty(query.shape[0], query.shape[1], value.shape[2])
                 _tail_split_attention(
                     q, k, v, self.softmax_scale, output[:used], full_rows

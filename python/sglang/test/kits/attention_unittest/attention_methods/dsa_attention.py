@@ -22,7 +22,6 @@ from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mha imp
     forward_dsa_indexer_for_mha,
 )
 from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.utils import is_hip
 
 from .dense_attention import (
     DEFAULT_DEVICE,
@@ -293,8 +292,10 @@ class DSAMockModelRunner(ModelRunner):
         pool_batch_size = runner_batch_size or case.batch_size
         self.device = device
         self.dtype = dtype
-        # `kv_cache_dtype` is the dtype the *storage* uses. The model still
-        # projects K/V in BF16; `set_mla_kv_buffer` quantizes on the way in.
+        # `kv_cache_dtype` is the dtype the *storage* uses. For FP8 KV
+        # cache the pool stores packed FP8 nope + scales + BF16 rope at
+        # 656 bytes/token while the model still projects K/V in BF16;
+        # `set_mla_kv_buffer` does the quantize on the way in.
         self.kv_cache_dtype = torch.float8_e4m3fn if fp8_kv_cache else dtype
         self.kv_cache_dtype_str = "auto"
         # This runner's own resolved backends (production stamps these in
@@ -370,17 +371,20 @@ class DSAMockModelRunner(ModelRunner):
             enable_memory_saver=False,
         )
         max_token_loc = case.page_size + pool_batch_size * max_context_len
+        # FP8 KV cache: packed nope_fp8 (dim_nope) + scales (num_tiles*4) +
+        # rope_bf16_bytes (dim_rope*2) = 528 + 128 = 656 bytes/token for
+        # the production DSA shape (dim_nope=512, dim_rope=64). The pool
+        # flips `dsa_kv_cache_store_fp8=True` iff
+        # `dtype=torch.float8_e4m3fn AND override_kv_cache_dim is not None`
+        # (`DSATokenToKVPool.__init__`), so both must be passed in tandem.
         if fp8_kv_cache:
             pool_dtype = torch.float8_e4m3fn
             dim_nope = model_config.kv_lora_rank
             dim_rope = model_config.qk_rope_head_dim
-            if is_hip():
-                # AITER and TileLang consume the raw FP8 MLA row.
-                pool_kv_cache_dim = dim_nope + dim_rope
-            else:
-                # FlashMLA stores FP8 NoPE plus per-block scales and BF16 RoPE.
-                num_tiles = dim_nope // DSATokenToKVPool.quant_block_size
-                pool_kv_cache_dim = dim_nope + num_tiles * 4 + dim_rope * 2
+            num_tiles = dim_nope // DSATokenToKVPool.quant_block_size
+            # uint8 byte layout: [nope_fp8 (dim_nope B)] + [scales (num_tiles*4 B)] +
+            # [rope_bf16 (dim_rope*2 B)]
+            pool_kv_cache_dim = dim_nope + num_tiles * 4 + dim_rope * 2
         else:
             pool_dtype = dtype
             pool_kv_cache_dim = (
@@ -619,6 +623,7 @@ def build_dsa_attention_fixture(
     dsa_prefill_backend: str = "flashmla_auto",
     dsa_decode_backend: str = "flashmla_kv",
     loc_layout: str = "shuffled_pages",
+    require_mha: bool = False,
 ) -> DSAAttentionFixture:
     max_context_len = max(max_context_len, max(case.seq_lens))
     if max_context_len % case.page_size:
@@ -652,6 +657,8 @@ def build_dsa_attention_fixture(
     try:
         backend = ATTENTION_BACKENDS[case.backend](runner)
     except (AssertionError, ImportError, ModuleNotFoundError) as exc:
+        if require_mha:
+            raise
         testcase.skipTest(f"{case.backend} backend is not available: {exc}")
 
     actual_module = ProjectedDSADenseFallbackAttention(
@@ -928,7 +935,12 @@ def build_dsa_sparse_attention_fixture(
     )
 
 
-def run_dsa_fixture_eager(fixture: DSAAttentionFixture, testcase) -> torch.Tensor:
+def run_dsa_fixture_eager(
+    fixture: DSAAttentionFixture,
+    testcase,
+    *,
+    require_mha: bool = False,
+) -> torch.Tensor:
     case = fixture.case
     input_parts = _split_by_lens(fixture.input_hidden, case.input_lens)
     kv_hidden = torch.cat(
@@ -943,6 +955,8 @@ def run_dsa_fixture_eager(fixture: DSAAttentionFixture, testcase) -> torch.Tenso
     with torch.no_grad(), forward_context(ForwardContext(attn_backend=fixture.backend)):
         fixture.backend.init_forward_metadata(fixture.forward_batch)
         if not fixture.backend.use_mha:
+            if require_mha:
+                testcase.fail("DSA MHA_ONE_SHOT dense fallback was not selected.")
             testcase.skipTest("DSA MHA_ONE_SHOT dense fallback is not selected here.")
         attn_output = fixture.actual_module.attn(
             q,
@@ -1041,6 +1055,7 @@ def run_dsa_attention_case(
     dtype: torch.dtype = torch.bfloat16,
     device: str = DEFAULT_DEVICE,
     loc_layout: str = "shuffled_pages",
+    require_mha: bool = False,
 ) -> None:
     fixture = build_dsa_attention_fixture(
         testcase,
@@ -1051,8 +1066,13 @@ def run_dsa_attention_case(
         dtype=dtype,
         device=device,
         loc_layout=loc_layout,
+        require_mha=require_mha,
     )
-    actual = run_dsa_fixture_eager(fixture, testcase)
+    actual = run_dsa_fixture_eager(
+        fixture,
+        testcase,
+        require_mha=require_mha,
+    )
     expected = expected_dsa_fixture_output(fixture)
     torch.testing.assert_close(actual, expected, atol=DENSE_ATOL, rtol=DENSE_RTOL)
 
@@ -1782,7 +1802,6 @@ def run_dsa_forward(
     )
     q, _, _ = module.project_qkv(input_hidden)
     _, k, v = module.project_qkv(kv_hidden)
-    backend = fixture.backend
     attn_output = module.attn(q, k, v, batch, save_kv_cache=False)
     attn_output = attn_output.reshape(-1, case.num_heads * module.head_dim)
     return module.o_proj(attn_output)

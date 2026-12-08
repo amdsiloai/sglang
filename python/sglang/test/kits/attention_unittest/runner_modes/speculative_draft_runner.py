@@ -7,7 +7,6 @@ from unittest.mock import patch
 import torch
 from torch import nn
 
-from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -154,7 +153,6 @@ class _DummyTpGroup:
 class _TinyDraftModel(nn.Module):
     def __init__(self):
         super().__init__()
-        self.shared_experts_config = SharedExpertsConfig()
 
     def forward(self, *args, **kwargs):
         raise RuntimeError("EAGLEDraftCudaGraphRunner should call worker.draft_forward")
@@ -435,7 +433,7 @@ def _run_eagle_draft_eager(
     else:
         worker.draft_attn_backend.init_forward_metadata(batch)
     batch.mark_forward_metadata_ready()  # mirror production: pre-plan marks
-    return worker.draft_forward(batch)
+    return worker.draft_forward(batch, greedy=False)
 
 
 def _run_frozen_kv_mtp_eager(
@@ -1831,8 +1829,6 @@ def run_dsa_eagle_draft_cuda_graph_runner_case(
     vocab_size: int = 64,
     dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
-    dsa_decode_backend: str = "flashmla_kv",
-    fp8_kv_cache: bool = False,
 ):
     """DSA EAGLE draft CUDA-graph runner coverage. Chain-only (topk=1)
     for now; the DSA indexer-replacement synthesis here uses trailing
@@ -1871,8 +1867,6 @@ def run_dsa_eagle_draft_cuda_graph_runner_case(
             max_context_len=max_context_len,
             dtype=dtype,
             device=device,
-            dsa_decode_backend=dsa_decode_backend,
-            fp8_kv_cache=fp8_kv_cache,
         ),
         settings=settings,
     )
