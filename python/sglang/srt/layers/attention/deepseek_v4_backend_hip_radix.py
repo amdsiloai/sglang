@@ -905,21 +905,39 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
+    prefill_graph_enter_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_enter_late_layer_tail
+    )
+    prefill_graph_exit_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_exit_late_layer_tail
+    )
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
+
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
-    can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self.disables_prefill_cuda_graph:
+            return False
+        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
+
+    @property
+    def disables_prefill_cuda_graph(self) -> bool:
+        return (
+            self.enable_hip_prefill_graph_tail
+            and self.enable_decoder_swa_bounded_replay
+            and get_parallel().attn_dp_size > 1
+        )
+
     vote_prefill_cuda_graph = DeepseekV4AttnBackend.vote_prefill_cuda_graph
-    # the late-layer tail block of the prefill graph: one request-cap capacity, sliced
-    # per captured shape, over persistent buffers the captured segments read by address
+    _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
     _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail
     _prefill_graph_tail_capacity = DeepseekV4AttnBackend._prefill_graph_tail_capacity
     _prefill_graph_tail_block_rows = (
         DeepseekV4AttnBackend._prefill_graph_tail_block_rows
     )
     _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
-    _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
+    _prefill_graph_tail_metadata = DeepseekV4AttnBackend._prefill_graph_tail_metadata
     _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
     _low_ratio_compress = DeepseekV4AttnBackend._low_ratio_compress
     _low_ratio_compress_decode = DeepseekV4AttnBackend._low_ratio_compress_decode
@@ -1011,6 +1029,9 @@ class DeepseekV4HipRadixBackend(
         # The source layer whose KV write_tail_source_kv wrote for every row; cleared in
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
+        self.enable_hip_prefill_graph_tail = (
+            envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
+        )
         # Prefill CUDA graph tail: capacity, persistent row buffers, one metadata
         # per block size, and the clamped non-padded count the MoE reads in-graph.
         self._bcg_tail_capacity: Optional[int] = None

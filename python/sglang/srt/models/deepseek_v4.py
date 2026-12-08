@@ -2659,8 +2659,13 @@ class MQALayer(MqaAttentionBase):
             elif in_replay_tail_graph() and not _is_hip:
                 # HIP's store target in the tail layers is the backend's pinned tail
                 # buffer (prepare_decoder_tail_store), so its fused store stays captured.
-                assert not fuse_q_rope
-                bcg_tail_kv_store(self, x_linear, positions, qkv_a)
+                bcg_tail_kv_store(
+                    self,
+                    x=x_linear,
+                    positions=positions,
+                    qkv_a=qkv_a,
+                    q_rope=q if fuse_q_rope else None,
+                )
                 kv = None
             else:
                 self._compute_kv_to_cache(
