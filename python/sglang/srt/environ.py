@@ -2384,6 +2384,9 @@ class Envs:
     # The tail graphs take up to 1.7 GiB per GPU at the first live break (MI355X
     # TP4, max rows 2048), outside --mem-fraction-static: 0.83 leaves room, 0.87 did not.
     SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL = EnvBool(True)
+    # Warm up token-parallel prefill at server start (the first large batch pays
+    # one-time kernel and config builds otherwise); 0 skips it.
+    SGLANG_DSV4_TOKEN_PARALLEL_WARMUP = EnvBool(True)
     # Paged KV layout of the DeepSeek-V4 family pools: "v4" (584 B/token, every
     # GPU), "v41" (the SM100 FlashMLA V4.1 formats: 528 B fp8 SWA cache, fp8 or
     # fp4 compressed caches), "v41_new" (the same bytes interleaved per token, for
