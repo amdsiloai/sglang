@@ -276,6 +276,12 @@ def is_local_extend(forward_batch: Optional[ForwardBatch]) -> bool:
     return mode.is_extend() and not mode.is_target_verify()
 
 
+def mega_mhc_on_decode() -> bool:
+    """Whether the decode and verify steps take prefill's Mega-mHC boundaries: opt-in on
+    HIP, where _can_use_mega_mhc still gates each seam."""
+    return _is_hip and envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.get()
+
+
 def is_deferred_finalize(routed) -> bool:
     """Whether a `MoEOutput` really carries an unfinalized handle for the post."""
     from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
@@ -865,9 +871,9 @@ def can_use_mega_closed_seam(hc: HcSubLayer) -> bool:
 
 
 def mega_closed_seam(hc: HcSubLayer, state: HcState, extend: bool) -> HcState:
-    """At a closed seam (the first layer, an Engram layer) of a prefill step, one no-post
-    Mega-mHC launch runs the combine, norm and triplet. Consumes ``state``, as `combine`
-    would."""
+    """At a closed seam (the first layer, an Engram layer) of a prefill step (and of a
+    decode step, under `mega_mhc_on_decode`), one no-post Mega-mHC launch runs the
+    combine, norm and triplet. Consumes ``state``, as `combine` would."""
     if (
         not extend
         or not isinstance(state.streams, torch.Tensor)
