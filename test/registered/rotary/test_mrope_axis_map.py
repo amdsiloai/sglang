@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.layers.rotary_embedding import mrope
 from sglang.srt.layers.rotary_embedding.mrope import (
     Ernie4_5_VLRotaryEmbedding,
     MRotaryEmbedding,
@@ -104,6 +105,20 @@ class TestMRopeAxisMap(CustomTestCase):
         torch.testing.assert_close(got_query, want_query, atol=0, rtol=0)
         torch.testing.assert_close(got_key, want_key, atol=0, rtol=0)
         self.assertFalse(torch.equal(got_query, query))
+
+    def test_cuda_dispatch_runs_text_positions_on_the_kernel(self):
+        # Text positions (--language-model-only) are the same on every axis, so
+        # the Triton kernel serves them as it serves the 3-axis ones.
+        rope = build_mrope([11, 11, 10], 64, interleaved=True)
+        rope.head_size = 256
+        positions = torch.tensor([3, 7])
+        query, key = torch.randn(2, 3072), torch.randn(2, 512)
+        with patch.object(mrope, "triton_mrope_fused") as fused:
+            rope.forward_cuda(positions, query, key)
+        fused.assert_called_once()
+        torch.testing.assert_close(
+            fused.call_args.args[3], positions.expand(3, -1), atol=0, rtol=0
+        )
 
 
 if __name__ == "__main__":
