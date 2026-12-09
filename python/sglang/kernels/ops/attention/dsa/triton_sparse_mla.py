@@ -1995,7 +1995,8 @@ def triton_sparse_mla_fwd(
             )
     # The decode plan was measured on the FP8-dot, output-only path.
     decode_fp8_64h = (
-        not return_lse
+        not kv_mxfp4
+        and not return_lse
         and not bf16_dot
         and _is_gfx950_decode_fp8_64h(kv.dtype, H, d_v, q_rope.shape[-1], kv.shape[-1])
     )
