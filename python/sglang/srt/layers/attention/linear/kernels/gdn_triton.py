@@ -89,6 +89,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
     # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
     supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
+    supports_fused_raw_qk_prefill: bool = True
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
@@ -332,7 +333,9 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
             head_first=False,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            # The fused Qwen3.8 prologue hands over q and k already normalized.
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel
+            and not kwargs.get("qk_normalized", False),
             **recurrent_state_indices_args,
             **inplace_update_args,
             **track_args,
