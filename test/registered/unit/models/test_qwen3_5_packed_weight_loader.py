@@ -199,5 +199,21 @@ class TestGraphCapturePrepareForwarding(unittest.TestCase):
         model.model.prepare_before_cuda_graph_capture.assert_called_once_with(runner)
 
 
+class TestGraphCapturePrepareForwarding(unittest.TestCase):
+    def test_dense_vl_entry_forwards_to_backbone(self):
+        """The model runner calls prepare_before_cuda_graph_capture on the
+        entry class only. Without a forwarder on the dense VL entry class
+        (dense Qwen3.5-family checkpoints) the GDN in_proj packing in the text
+        backbone silently never ran."""
+        model = object.__new__(Qwen3_5ForConditionalGeneration)
+        object.__setattr__(model, "model", MagicMock())
+        runner = object()
+
+        prepare = getattr(model, "prepare_before_cuda_graph_capture", None)
+        self.assertIsNotNone(prepare)
+        prepare(runner)
+        model.model.prepare_before_cuda_graph_capture.assert_called_once_with(runner)
+
+
 if __name__ == "__main__":
     unittest.main()
