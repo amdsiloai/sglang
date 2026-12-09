@@ -191,6 +191,5 @@ class TestMegaMhcSeams(CustomTestCase):
                     nxt=ffn,
                 )
 
-
 if __name__ == "__main__":
     unittest.main()
