@@ -5,16 +5,25 @@ from types import SimpleNamespace
 
 import torch
 from test_declared_parts import _build
+from torch.overrides import TorchFunctionMode
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
+from sglang.srt.mem_cache.ple_state_pool import (
+    NGRAM_PART,
+    SHORT_CONV_PART,
+    NGramPool,
+    ShortConvPool,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPLELayer,
     _commit_ple_batch,
+    _PLEBatch,
     _prepare_ple_batch,
 )
 from sglang.srt.runtime_context import reset_context
