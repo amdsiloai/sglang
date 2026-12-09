@@ -19,6 +19,7 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    apply_fp8_channel_linear_batch_invariant,
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
     check_deterministic_block_fp8_backend,
@@ -30,13 +31,15 @@ from sglang.srt.layers.quantization.fp8_utils import (
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.utils import is_cpu, is_xpu
+from sglang.srt.runtime_context import get_exec
+from sglang.srt.utils import is_cpu, is_hip, is_xpu
 from sglang.srt.utils.aiter import use_aiter
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
 
 _is_xpu = is_xpu()
 _is_cpu = is_cpu()
+_is_hip = is_hip()
 _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -48,6 +51,9 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         self.strategy = self.weight_quant.strategy
         self.is_static_input_scheme = is_static_input_scheme
         self.weight_block_size = self.weight_quant.block_structure
+        # Set in process_weights_after_loading: channel-wise weights on ROCm in
+        # deterministic mode use a batch-invariant Triton GEMM.
+        self.batch_invariant_channel = False
         if self.weight_block_size is not None:
             check_deterministic_block_fp8_backend()
             self.w8a8_block_fp8_linear = dispatch_w8a8_block_fp8_linear()
@@ -183,7 +189,10 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             else:
                 weight_scale = layer.weight_scale.data
 
-            if _use_aiter:
+            self.batch_invariant_channel = (
+                _is_hip and get_exec().deterministic.enable_deterministic_inference
+            )
+            if _use_aiter and not self.batch_invariant_channel:
                 # keep the weight as (N, K)
                 layer.weight = Parameter(
                     shuffle_weight(weight, (16, 16)), requires_grad=False
@@ -284,6 +293,10 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
 
         if self.weight_block_size is None and output is not None:
             return output.copy_(self._apply_weights(layer, x, bias))
+        if self.batch_invariant_channel:
+            return apply_fp8_channel_linear_batch_invariant(
+                x, layer.weight, layer.weight_scale, bias
+            )
         if isinstance(x, tuple) and self.weight_block_size is not None:
             # Pre-quantized per-token-group activation (fp8 [M, K], fp32 scales
             # [M, K / block_k]) from the fused all-reduce epilogue
