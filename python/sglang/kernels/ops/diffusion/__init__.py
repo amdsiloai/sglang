@@ -340,6 +340,24 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         frozenset({CapabilityRequirement.CUDA, CapabilityRequirement.HIP}),
     ),
     (
+        "diffusion.layernorm_modulate",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:layernorm_modulate",
+        _HIP,
+    ),
+    (
+        "diffusion.gated_residual_layernorm_modulate",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:gated_residual_layernorm_modulate",
+        _HIP,
+    ),
+    (
+        "diffusion.residual_gate_add",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:gated_residual_add",
+        _HIP,
+    ),
+    (
         "diffusion.residual_gate_add",
         KernelBackend.KDA,
         "sglang.kernels.kda_kernels.residual_gate_add_jit:residual_gate_add",
@@ -523,7 +541,7 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.complex_rope",
         KernelBackend.TRITON,
         "rope.complex_rope_triton:fused_complex_rope",
-        _CUDA,
+        _CUDA_OR_HIP,
     ),
     (
         "diffusion.hunyuan_qkv_rope_pack",
@@ -541,7 +559,7 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         "diffusion.silu_mul",
         KernelBackend.TRITON,
         "activation.silu_mul_bitexact:fused_silu_mul_bitexact",
-        _CUDA,
+        _CUDA_OR_HIP,
     ),
     (
         "diffusion.silu_temporal_pad",
@@ -982,6 +1000,10 @@ _EXPORTS: dict[str, str] = {
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
+    "can_use_gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
+    "gated_residual_add": "norm.gated_residual_layernorm_modulate_triton",
+    "gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
+    "layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
     "can_use_qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_cuda": "rope.qknorm_complex_rope_jit",
     "qknorm_complex_rope_pack_": "rope.qknorm_complex_rope_jit",
