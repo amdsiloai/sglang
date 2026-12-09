@@ -1371,6 +1371,10 @@ class Envs:
     # prefill (aiter.ops.qsa, ROCm/aiter#7556); prefill graph runs and calls the op
     # refuses stay on Triton.
     SGLANG_ROCM_QSA_FLYDSL_PREFILL = EnvBool(False)
+    # ROCm Kimi-K3: static per-tensor FP8 for BF16 dense linears
+    # (models/kimi_k3_amd/dense_fp8.py): auto (qkvg on gfx95 without
+    # --enable-amd-monokernel or --kda-dwdp-size, else off) | off | qkvg | front | wide.
+    SGLANG_K3_TARGET_DENSE_FP8 = EnvStr("auto")
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
