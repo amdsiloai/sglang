@@ -206,6 +206,46 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
         self.assertEqual(kwargs["accept_lens"].tolist(), [4, 1, 7])
 
 
+class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
+    def test_lazy_fold_refuses_checkpoint_readers(self):
+        """SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD lets a bf16 checkpoint lag its
+        ring between folds; the configurations that read it without the ring,
+        grow the window past the fold margin or fold every commit are refused,
+        and only under the opt-in."""
+        from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+        from sglang.srt.server_args import ServerArgs
+
+        served = dict(
+            model_path="dummy",
+            enable_linear_replayssm_spec=True,
+            mamba_ssm_dtype="bfloat16",
+            linear_attn_decode_backend="triton",
+            speculative_algorithm="EAGLE",
+            mamba_radix_cache_strategy="extra_buffer",
+        )
+        refused = {
+            "mixed chunk": dict(enable_mixed_chunk=True),
+            "streaming session": dict(enable_streaming_session=True),
+            "adaptive": dict(speculative_adaptive=True),
+            "PD decode": dict(disaggregation_mode="decode"),
+            "no_buffer": dict(mamba_radix_cache_strategy="no_buffer"),
+            "DFLASH": dict(speculative_algorithm="DFLASH"),
+        }
+        with envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True):
+            handle_linear_attn_backend(ServerArgs(**served))
+            for name, extra in refused.items():
+                with (
+                    self.subTest(name),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD"
+                    ),
+                ):
+                    handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+        for name, extra in refused.items():
+            with self.subTest(name, opt_in=False):
+                handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+
+
 class TestGDNRaggedVerifyRefusal(CustomTestCase):
     @staticmethod
     def _runner(ragged_verify=True, is_draft_worker=False):
