@@ -76,6 +76,7 @@ _is_cuda = is_cuda()
 _is_hip = is_hip()
 
 _in_replay_tail = False
+logger = logging.getLogger(__name__)
 
 
 def in_replay_tail_graph() -> bool:
@@ -110,18 +111,23 @@ def scattered_dp_counts(
     return max(tokens), rows, all(tail_graph_votes)
 
 
-def _tail_kv_store(attention, x, positions, qkv_a) -> None:
+def _tail_kv_store(attention, x, positions, qkv_a, q_rope=None) -> None:
     # The SWA store writes the step's live tail slots, so a tail graph breaks here.
+    from sglang.srt.models.deepseek_common.amd.deepseek_v4_gfx95_dense import (
+        live_rows,
+    )
+
     forward_batch = get_tc_piecewise_forward_context().forward_batch
     num_rows = forward_batch.global_num_token_non_padded_cpu
     if num_rows == 0:
         return
     attention._compute_kv_to_cache(
-        x[:num_rows],
+        live_rows(x, num_rows),
         positions[:num_rows],
         forward_batch,
         get_attn_backend(),
         qkv_a=None if qkv_a is None else qkv_a[:num_rows],
+        q_rope=None if q_rope is None else q_rope[:num_rows],
     )
 
 
@@ -175,6 +181,7 @@ class DecoderReplayTail:
         self.runner = RowBucketGraphRunner(
             row_step=row_step, max_rows=max_rows, label="Decoder tail graph"
         )
+        self._hip_break_logged = False
         self._static_ids_global: dict[torch.dtype, torch.Tensor] = {}
         # Older, smaller sets stay alive for the graphs that write and read them.
         self._bridge_buffers: dict[tuple, List[List[Optional[torch.Tensor]]]] = {}
@@ -183,6 +190,23 @@ class DecoderReplayTail:
     @classmethod
     def maybe_create(cls, model: torch.nn.Module) -> Optional[DecoderReplayTail]:
         max_rows = envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.get()
+        hip_graph = (
+            is_hip()
+            and envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
+            and check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+        )
+        if (
+            hip_graph
+            and model.tail_writes_source_kv
+            and get_parallel().attn_dp_size > 1
+        ):
+            # Not validated on HIP: eager prefill under attention DP would replay
+            # the tail graphs through plan()'s DP branch.
+            logger.info(
+                "HIP breakable prefill graphs and the exact decoder SWA tail are off "
+                "under attention DP: every prefill step runs eagerly."
+            )
+            return None
         if not (
             model.tail_writes_source_kv
             # HIP's late-layer DP re-layout is not wired through the tail graphs.
@@ -194,12 +218,23 @@ class DecoderReplayTail:
             return None
         from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
 
-        return cls(
+        tail = cls(
             model=model,
             layer_ids=range(model.late_layer_start, model.end_layer),
             row_step=SWA_WINDOW,
             max_rows=max_rows,
         )
+        if hip_graph:
+            logger.info(
+                "Enabled HIP breakable prefill exact decoder SWA tail: threshold=%d "
+                "tokens, row buckets=%d..%d. The tail graphs are captured at the "
+                "first live break after a full prefill chunk and take GPU memory "
+                "outside --mem-fraction-static; the capture logs their size.",
+                envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MIN_PREFILL_TOKENS.get(),
+                tail.runner.row_step,
+                max_rows,
+            )
+        return tail
 
     @staticmethod
     def _can_capture_moe_bound(forward_batch: ForwardBatch) -> bool:
@@ -705,12 +740,16 @@ class DecoderReplayTail:
         """The HIP model loop past the tail switch: the fused mHC boundary keeps a
         layer's FFN post pending for the next one, never past the last layer."""
         from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+        from sglang.srt.models.deepseek_common.amd.deepseek_v4_hip import (
+            fused_boundary_this_step,
+        )
         from sglang.srt.models.deepseek_v4_platform_stage import (
             forward_layer_fused_boundary,
         )
 
         model = self._model
         aux: List[torch.Tensor] = []
+        fused_step = fused_boundary_this_step(forward_batch)
         for i in self._layer_ids:
             layer = model.layers[i]
             assert layer.engram is None
@@ -723,7 +762,7 @@ class DecoderReplayTail:
                 else get_global_expert_distribution_recorder().with_current_layer(i)
             )
             with ctx:
-                if layer.hc_boundary_fused:
+                if fused_step and layer.hc_boundary_fused:
                     state = forward_layer_fused_boundary(
                         model,
                         i,
@@ -819,6 +858,19 @@ def _tail_layers_in_prefill_graph(
             return tail.rows(t[:num_tokens])
 
         num_rows = tail.positions.shape[0]
+        if (
+            is_hip()
+            and backend.prefill_graph_replay_batch is not None
+            and not get_flags().dp.capturing_prefill_graph
+            and not tail_layers._hip_break_logged
+        ):
+            logger.info(
+                "HIP prefill graph exact decoder tail active: %d live rows from "
+                "%d prompt rows.",
+                num_rows,
+                num_tokens,
+            )
+            tail_layers._hip_break_logged = True
         dp_rows = None
         if dp:
             # Exchanged before the forward, except on the dummy batches the prefill

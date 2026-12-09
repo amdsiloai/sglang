@@ -922,6 +922,12 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
+    prefill_graph_enter_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_enter_late_layer_tail
+    )
+    prefill_graph_exit_late_layer_tail = (
+        DeepseekV4AttnBackend.prefill_graph_exit_late_layer_tail
+    )
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
 
@@ -938,6 +944,13 @@ class DeepseekV4HipRadixBackend(
     )
     _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
     _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
+    _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail
+    _prefill_graph_tail_capacity = DeepseekV4AttnBackend._prefill_graph_tail_capacity
+    _prefill_graph_tail_block_rows = (
+        DeepseekV4AttnBackend._prefill_graph_tail_block_rows
+    )
+    _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
+    _prefill_graph_tail_metadata = DeepseekV4AttnBackend._prefill_graph_tail_metadata
     _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
     _low_ratio_compress = DeepseekV4AttnBackend._low_ratio_compress
     _low_ratio_compress_decode = DeepseekV4AttnBackend._low_ratio_compress_decode
