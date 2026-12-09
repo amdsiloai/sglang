@@ -360,6 +360,12 @@ class Envs:
     # selected K/V in place from the pool, instead of packing every row's
     # selection into scratch for a one-program-per-row kernel.
     SGLANG_QSA_HIP_SPLITK_DECODE = EnvBool(True)
+    # ROCm gfx950: run each Qwen4 hyper-connection boundary of a batch of
+    # MIN..MAX rows as one fused Triton seam (combine + norm + low-rank mix).
+    # Validated up to 193 rows; the kernel accepts up to 256.
+    SGLANG_ENABLE_QWEN4_HC_SEAM = EnvBool(False)
+    SGLANG_QWEN4_HC_SEAM_MIN_ROWS = EnvInt(1)
+    SGLANG_QWEN4_HC_SEAM_MAX_ROWS = EnvInt(193)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
