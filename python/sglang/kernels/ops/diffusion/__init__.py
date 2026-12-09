@@ -364,6 +364,24 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _HIP,
     ),
     (
+        "diffusion.layernorm_modulate",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:layernorm_modulate",
+        _HIP,
+    ),
+    (
+        "diffusion.gated_residual_layernorm_modulate",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:gated_residual_layernorm_modulate",
+        _HIP,
+    ),
+    (
+        "diffusion.residual_gate_add",
+        KernelBackend.TRITON,
+        "norm.gated_residual_layernorm_modulate_triton:gated_residual_add",
+        _HIP,
+    ),
+    (
         "diffusion.residual_gate_add",
         KernelBackend.TRITON,
         "norm.gated_residual_layernorm_modulate_triton:gated_residual_add",

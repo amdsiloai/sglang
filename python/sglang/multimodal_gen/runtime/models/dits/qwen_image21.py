@@ -33,6 +33,12 @@ from sglang.kernels.ops.diffusion.norm.gated_residual_layernorm_modulate_triton 
     gated_residual_layernorm_modulate,
     layernorm_modulate,
 )
+from sglang.kernels.ops.diffusion.norm.gated_residual_layernorm_modulate_triton import (
+    can_use_gated_residual_layernorm_modulate,
+    gated_residual_add,
+    gated_residual_layernorm_modulate,
+    layernorm_modulate,
+)
 from sglang.kernels.ops.diffusion.rope.qknorm_complex_rope_kv_triton import (
     qknorm_complex_rope_kv,
 )
@@ -79,6 +85,10 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
+from sglang.multimodal_gen.runtime.models.dits.common import (
+    rocm_gated_residual_operands_ok,
+    rocm_lossless,
+)
 from sglang.multimodal_gen.runtime.platforms import (
     AttentionBackendEnum,
     current_platform,
@@ -242,6 +252,15 @@ def apply_qk_norm_rope(x, norm, rope):
     ):
         return qknorm_complex_rope(x, norm.weight, rope, norm.variance_epsilon)
     if (
+        rocm_lossless()
+        and x.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and x.shape[-1] == 128
+        and norm.weight.dtype == x.dtype
+        and _rope_table_matches(x, rope, 64)
+    ):
+        return qknorm_complex_rope(x, norm.weight, rope, norm.variance_epsilon)
+    if (
         _is_cuda
         and x.is_cuda
         and x.dtype in (torch.float16, torch.bfloat16)
@@ -353,12 +372,8 @@ def apply_modulation(x, norm, scale):
 
 
 def _fused_gated_residual(residual, update, gate, *per_batch):
-    return (
-        _rocm_lossless()
-        and update.shape == residual.shape
-        and update.is_contiguous()
-        and update.dtype == residual.dtype
-        and can_use_gated_residual_layernorm_modulate(residual, gate, *per_batch)
+    return _rocm_lossless() and rocm_gated_residual_operands_ok(
+        residual, update, gate, *per_batch
     )
 
 
