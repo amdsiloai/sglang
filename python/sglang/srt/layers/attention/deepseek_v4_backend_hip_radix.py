@@ -771,6 +771,7 @@ class DSV4Metadata:
     BREAKABLE_CUDA_GRAPH_KEEP_FIELDS: ClassVar[Tuple[str, ...]] = (
         "q_pad_buffer",
         "q_pad_captured",
+        # set at capture; the live metadata a replay refreshes from never sets it
         "prefill_graph_tail",
     )
 
@@ -933,7 +934,19 @@ class DeepseekV4HipRadixBackend(
 
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
-    can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self.disables_prefill_cuda_graph:
+            return False
+        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
+
+    @property
+    def disables_prefill_cuda_graph(self) -> bool:
+        return (
+            self.enable_hip_prefill_graph_tail
+            and self.enable_decoder_swa_bounded_replay
+            and get_parallel().attn_dp_size > 1
+        )
+
     vote_prefill_cuda_graph = DeepseekV4AttnBackend.vote_prefill_cuda_graph
     # the late-layer tail block of the prefill graph: one request-cap capacity, sliced
     # per captured shape, over persistent buffers the captured segments read by address
@@ -1042,6 +1055,9 @@ class DeepseekV4HipRadixBackend(
         # The source layer whose KV write_tail_source_kv wrote for every row; cleared in
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
+        self.enable_hip_prefill_graph_tail = (
+            envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
+        )
         # Prefill CUDA graph tail: capacity, persistent row buffers, one metadata
         # per block size, and the clamped non-padded count the MoE reads in-graph.
         self._bcg_tail_capacity: Optional[int] = None
@@ -2693,7 +2709,8 @@ class DeepseekV4HipRadixBackend(
 
     def _prefill_graph_runs_tail(self, forward_batch: ForwardBatch) -> bool:
         return (
-            self.enable_decoder_swa_bounded_replay
+            self.enable_hip_prefill_graph_tail
+            and self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
         )

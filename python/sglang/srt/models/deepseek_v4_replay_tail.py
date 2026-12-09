@@ -210,7 +210,14 @@ class DecoderReplayTail:
         if not (
             model.tail_writes_source_kv
             # HIP's late-layer DP re-layout is not wired through the tail graphs.
-            and (_is_cuda or (_is_hip and get_parallel().attn_dp_size == 1))
+            and (
+                _is_cuda
+                or (
+                    _is_hip
+                    and envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
+                    and get_parallel().attn_dp_size == 1
+                )
+            )
             and max_rows > 0
             # Borrowed graph-pool storage forbids capturing mid-serving.
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
