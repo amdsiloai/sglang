@@ -220,6 +220,13 @@ def _use_aiter_deterministic_moe(
     )
 
 
+@functools.cache
+def _aiter_fused_moe_supports_stage2_fp8() -> bool:
+    from aiter.fused_moe import fused_moe
+
+    return "stage2_fp8" in inspect.signature(fused_moe).parameters
+
+
 class AiterRunnerCore(MoeRunnerCore):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
