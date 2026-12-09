@@ -1327,7 +1327,9 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
                     rocm_segments, rocm_norms, complex_freqs
                 )
                 hidden_states = self.attn(
-                    *exchanged, attn_mask_meta=attn_mask_meta, qkv_pre_all_to_all=True
+                    *exchanged,
+                    attn_mask_meta=attn_mask_meta,
+                    qkv_pre_all_to_all=True,
                 )
             else:
                 hidden_states = self.attn(

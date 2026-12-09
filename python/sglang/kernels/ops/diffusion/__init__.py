@@ -790,6 +790,12 @@ _SPECS: tuple[tuple[str, KernelBackend, str, frozenset], ...] = (
         _CPU,
     ),
     (
+        "diffusion.pack_qkv_rownorm_rope_destination_major",
+        KernelBackend.TRITON,
+        "layout.ulysses_qkv_triton:pack_qkv_rownorm_rope_destination_major",
+        _CUDA_OR_HIP,
+    ),
+    (
         "diffusion.copy_head_groups",
         KernelBackend.TRITON,
         "layout.head_group_copy_triton:copy_head_groups",
@@ -1100,6 +1106,8 @@ _EXPORTS: dict[str, str] = {
     "pack_qkv_norm_rope_destination_major": "layout.ulysses_qkv_triton",
     "can_use_pack_qkv_norm_rope": "layout.ulysses_qkv_triton",
     "pack_qkv_destination_major_cpu": "layout.ulysses_qkv_cpu",
+    "pack_qkv_rownorm_rope_destination_major": "layout.ulysses_qkv_triton",
+    "can_use_pack_qkv_rownorm_rope": "layout.ulysses_qkv_triton",
     "copy_head_groups": "layout.head_group_copy_triton",
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
