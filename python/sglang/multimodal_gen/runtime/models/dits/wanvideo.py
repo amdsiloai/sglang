@@ -156,7 +156,8 @@ class _WanGELUMLP(MLP):
         )
         FUSED_LINEAR_GELU.mark(self, "fc_in")
         self.fuse_bias_gelu_tanh = isinstance(
-            self.fc_in.quant_method, ModelOptFp4LinearMethod
+            self.fc_in.quant_method,
+            (ModelOptFp4LinearMethod, Mxfp4LinearMethod, PackedMXLinearMethod),
         )
         if self.fuse_bias_gelu_tanh:
             NVFP4_BIAS_GELU.mark(self)
