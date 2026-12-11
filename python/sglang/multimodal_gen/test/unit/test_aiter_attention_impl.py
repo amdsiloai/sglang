@@ -176,8 +176,8 @@ def test_tail_geometry_with_non_power_of_two_head_dim_runs_one_launch():
     )
     from sglang.multimodal_gen.runtime.layers.attention.backends import aiter as backend
 
-    if not backend.USE_AITER_GFX95:
-        pytest.skip("the key split is gfx950-only")
+    if not (backend.USE_AITER_GFX942 or backend.USE_AITER_GFX95):
+        pytest.skip("the key split is gfx942 and gfx950 only")
     device = torch.device("cuda", torch.cuda.current_device())
     rows = 4 * backend._num_cus(device.index) // heads * 256 + 300
     assert backend._tail_split_rows(rows, heads, 128, device) is not None
@@ -225,6 +225,8 @@ class TestBF16AttentionUnderCompile(unittest.TestCase):
         q = torch.randn(1, 8, 4, HEAD_SIZE)
         compiled_forward = torch.compile(impl.forward, backend="eager")
         with (
+            patch.object(aiter_backend, "_use_fp8_attn", False),
+            patch.object(aiter_backend, "USE_AITER_GFX1201", False),
             patch.object(aiter_backend, "USE_AITER_GFX1250", gfx1250),
             patch.object(aiter_backend, "_AITER_ENABLE_CK", enable_ck),
             patch.object(aiter_backend.aiter, "flash_attn_func", fake_flash_attn_func),
