@@ -1,136 +1,81 @@
-"""All-reduce tuner. It does not start a server and does not load a model.
+"""All-reduce tuner launcher. It does not start a server and does not load a model.
 
-One process cannot all-reduce with itself, so torchrun starts one process per
-GPU. ``--sizes`` is the message sizes in bytes. Each is timed as a bf16 tensor.
+    python -m sglang.auto_tune.run_allreduce --devices 0,1,2,3,4,5,6,7 --sizes 16384 65536 1048576 \
+        --n-runs 3 --n-iter 2 --raw-results-dir raw_results
 
-    torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \
-        --tp 8 --sizes 16384 32768 --graph 0 --output-dir /tmp/ar-tune
+This is a plain Python process, not a torchrun one. It
 
-``--graph 0`` (default) times eager calls and writes
-``allreduce_configs_eager.json`` for ``SGLANG_TUNED_EAGER_CONFIG``.
-``--graph 1`` times calls captured into a CUDA graph and writes
-``allreduce_configs_graph.json`` for ``SGLANG_TUNED_GRAPH_CONFIG``.
+  1. scans the AITER and SGLang trees for the communicators the tuner can build (source files only, no GPU),
+  2. starts ``torchrun -m sglang.auto_tune.timed_benchmark`` on the ``--devices`` GPUs, one rank each, for every
+     backend, mode and run. It gets ``HIP_VISIBLE_DEVICES`` and ``CUDA_VISIBLE_DEVICES`` set to the device list, so
+     rank ``i`` runs on the ``i``-th GPU of the list and the tensor-parallel size is the number of GPUs.
 
-``--source server`` is a separate run that times the server's own
-``GroupCoordinator.all_reduce`` instead of the scanned communicators, and
-writes ``allreduce_server_<mode>.json``. It is a reference for comparison and
-cannot be loaded as a tuned table.
+The schedule: a run is one pass per mode. In a pass the backends come in a random permutation, and each backend gets
+one torchrun, in which the worker repeats its timing round ``--n-iter`` times back to back. The worker keeps the rows
+of every round in one pandas frame, with a ``timestamp`` column that tells the rounds apart, and writes one CSV when
+the last round is done (see ``raw_results``): nothing is written per round. ``--n-runs`` repeats the run, with a new
+permutation every pass. Whatever a backend inherits from the one before it, such as GPU clocks, heat or leftover
+workspaces, then falls on a different neighbour each time. ``--seed`` fixes the permutations.
 
-How a run goes. Every rank runs all of it, on its own GPU, unless a step says
-rank 0:
+A backend that hangs or crashes costs only its own torchrun: ``--run-timeout`` kills it, with the rounds it had not
+written yet, and the sweep goes on. A torchrun that raises writes the rounds that finished. The failures are listed at
+the end and the exit code is 1.
 
-    torchrun --nproc_per_node=8
-      |
-      +-- rank r on GPU r (r = 0..7): the same program in every process
-            |
-            main()
-              1. parse and check the arguments
-              2. _init_distributed: set_device(LOCAL_RANK), then
-                 init_process_group("nccl")
-              3. check that --tp equals the number of processes
-              4. run_allreduce_tuning -> tune_allreduce (--source server opens
-                 only GroupCoordinator.all_reduce, the rest is the same)
-                   for each size, for each backend:
-                     barrier -> _agree -> pass 1 timing -> _combine_ranks
-                     -> pass 2 timing (eager only) -> _combine_ranks
-                     -> keep the smallest time
-                   the ranks meet at every barrier and _combine_ranks
-              5. rank 0 only: print the progress, write
-                 allreduce_configs_<mode>.json and print the summary
-              6. destroy_process_group
+Then summarize:
+
+    python -m sglang.auto_tune.summarize_allreduce raw_results --output-dir tune_out
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import random
+import signal
+import subprocess
 import sys
+from typing import Iterator, List, Optional, Sequence, Tuple
 
-from sglang.auto_tune.aiter_comms import (
-    DEFAULT_AITER_DIR,
-    DEFAULT_SCAN_DIRS,
-    DEFAULT_SGLANG_DIR,
-)
 from sglang.auto_tune.allreduce_tuner import (
-    _SYNC_EVERY,
     DEFAULT_NUM_WARMUP,
-    QR_QUANT_REGIMES,
-    SOURCES,
-    print_allreduce_summary,
-    run_allreduce_tuning,
+    MODES,
+    add_scan_arguments,
+    plan_scanned_backends,
+    scan_cli_args,
+    scan_kwargs,
 )
 
-
-_STACK_DIR = os.environ.get("ALLREDUCE_TUNE_STACK_DIR", "/tmp/ar-tune-stacks")
 _STACK_PERIOD_S = 20
-
-
-def _bool01(value: str) -> bool:
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "y"}:
-        return True
-    if text in {"0", "false", "no", "n"}:
-        return False
-    raise argparse.ArgumentTypeError("expected 0 or 1")
+_RUN_TIMEOUT_S = 900
 
 
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Time every all-reduce kernel per message size, eagerly "
-        "or inside a CUDA graph, and write the fastest per size.",
+        description="Time every all-reduce backend per message size, eagerly and inside a CUDA graph, in several "
+        "runs with the backend order shuffled, and write the raw per-iteration results.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-examples:
-  torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \\
-      --tp 8 --qr-quant INT4 --graph 0 --median 1 -n 200 \\
-      --output-dir /tmp/ar-tune \\
+example:
+  python -m sglang.auto_tune.run_allreduce --devices 0,1,2,3,4,5,6,7 --qr-quant INT4 --n-runs 3 --n-iter 2 \\
+      --modes eager graph --raw-results-dir raw_results \\
       --sizes 16384 65536 131072
-
-  torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce \\
-      --tp 8 --qr-quant INT4 --graph 1 --output-dir /tmp/ar-tune \\
-      --sizes 16384 65536
 """,
     )
-    parser.add_argument("--tp", "--tp-size", dest="tp_size", type=int, required=True)
     parser.add_argument(
-        "--graph",
-        type=_bool01,
-        default=False,
-        help=(
-            "0 (default): eager calls, for SGLANG_TUNED_EAGER_CONFIG. "
-            "1: calls captured into a CUDA graph inside each communicator's "
-            "capture context and replayed, for SGLANG_TUNED_GRAPH_CONFIG."
-        ),
+        "--devices",
+        "--gpus",
+        dest="devices",
+        metavar="LIST",
+        help="GPUs to time on, comma separated, as in HIP_VISIBLE_DEVICES, for example 0,1,2,3. One rank per GPU, "
+        "so the tensor-parallel size is the number of GPUs. Default: HIP_VISIBLE_DEVICES, else "
+        "CUDA_VISIBLE_DEVICES, else every GPU of the node.",
     )
     parser.add_argument(
-        "--ingraph-calls",
+        "--tp",
+        "--tp-size",
+        dest="tp_size",
         type=int,
-        default=10,
-        help=(
-            "Graph mode: all-reduces captured back to back in one graph. "
-            "The time is per call. Default 10."
-        ),
-    )
-    parser.add_argument(
-        "-n",
-        "--num-iters",
-        dest="num_iters",
-        type=int,
-        default=100,
-        help=(
-            "Timed calls per kernel and size in eager mode, timed graph "
-            "replays in graph mode. Warm-up is extra. Default 100."
-        ),
-    )
-    parser.add_argument(
-        "--median",
-        type=_bool01,
-        default=True,
-        help=(
-            "Each call (eager) or replay (graph) counts as the time of the "
-            "slowest rank. 1 (default): winner from the median of those "
-            "times. 0: their mean."
-        ),
+        help="Optional. Use only the first TP GPUs of the device list. Without it, all of them are used.",
     )
     parser.add_argument(
         "--sizes",
@@ -140,285 +85,237 @@ examples:
         help="Message sizes in bytes. Each is timed as a bf16 tensor.",
     )
     parser.add_argument(
-        "--aiter-dir",
-        default=DEFAULT_AITER_DIR,
-        help=(
-            "AITER source tree to parse for communicator classes and "
-            f"quantizations. Default {DEFAULT_AITER_DIR}."
-        ),
-    )
-    parser.add_argument(
-        "--sglang-dir",
-        default=DEFAULT_SGLANG_DIR,
-        help=(
-            "Directory that contains the sglang package. Its device "
-            f"communicators are parsed and logged. Default {DEFAULT_SGLANG_DIR}."
-        ),
-    )
-    parser.add_argument(
-        "--qr-quant",
-        default="INT4",
-        choices=list(QR_QUANT_REGIMES),
-        help=(
-            "HIP QuickReduce and FlyDSL codec. Default INT4. A row is "
-            "opened only when the scan declares this quant."
-        ),
-    )
-    parser.add_argument(
-        "--qr-cast-bf16-to-fp16",
-        type=int,
-        choices=(0, 1),
-        default=1,
-        help=(
-            "ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16 for HIP QuickReduce. 1 (the "
-            "server default) casts inside the timed kernel."
-        ),
-    )
-    parser.add_argument(
-        "--scandir",
+        "--modes",
         nargs="+",
-        action="append",
-        default=[],
-        metavar="PATH",
-        help=(
-            "Directories or files to parse for communicator classes. A "
-            "relative path is taken under --aiter-dir or --sglang-dir, "
-            "whichever has it; an absolute path must be inside one of them. "
-            "'*' is allowed. Give it to replace the defaults, so list the "
-            "SGLang directory too if it should still be scanned. Repeat the "
-            "flag, or pass several paths after one --scandir. Default: "
-            + ", ".join(DEFAULT_SCAN_DIRS)
-            + "."
-        ),
+        choices=MODES,
+        default=list(MODES),
+        help="eager: calls launched from Python, for SGLANG_TUNED_EAGER_CONFIG. graph: calls captured into a CUDA "
+        "graph, for SGLANG_TUNED_GRAPH_CONFIG. Default both.",
     )
     parser.add_argument(
-        "--num-warmups",
+        "--n-iter",
+        type=int,
+        default=1,
+        help="How many times a backend's whole timing round is repeated back to back in its torchrun, before the "
+        "next backend. The rounds are kept in memory and written as one CSV. Default 1.",
+    )
+    parser.add_argument(
+        "--n-runs",
+        "--runs",
+        dest="n_runs",
+        type=int,
+        default=3,
+        help="How many times the run is repeated. Every pass of a run takes a new random permutation of the "
+        "backends. Default 3.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        help="Seed of the random permutations, to repeat a schedule. Default: random, and the seed used is printed.",
+    )
+    parser.add_argument(
+        "--ingraph-calls",
+        type=int,
+        default=10,
+        help="Graph mode: all-reduces captured back to back in one graph. Default 10.",
+    )
+    parser.add_argument(
+        "--warmup",
         type=int,
         default=DEFAULT_NUM_WARMUP,
-        help=(
-            "Untimed calls (eager) or replays (graph) before each timed loop, "
-            f"so kernels and workspaces are built first. Default {DEFAULT_NUM_WARMUP}. "
-            "0 times from the first call."
-        ),
+        help=f"Untimed calls (eager) or replays (graph) before each timed loop. Default {DEFAULT_NUM_WARMUP}.",
     )
     parser.add_argument(
-        "--fly-algorithm",
-        default="mesh",
-        choices=("mesh", "ring"),
-        help=(
-            "FlyQuickAllReduce schedule, also applied to QuickAllReduceInt4. "
-            "AITER registers two. mesh (default): each rank pushes to all "
-            "N-1 peers on both the reduce-scatter and the all-gather, two "
-            "hops, the xGMI schedule, and QuickAllReduceInt4's own default. "
-            "ring: 2(N-1) hops, each a single write to one neighbor, the "
-            "PCIe schedule."
-        ),
-    )
-    parser.add_argument(
-        "--skip",
-        nargs="+",
-        action="append",
-        default=[],
-        metavar="CLASS",
-        help=(
-            "Communicators to leave out of the timing. Each value is a full "
-            "class name, for example "
-            "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
-            "the class name alone. Use it when a class is obsolete on this "
-            "AITER pin, or when its accuracy is not acceptable. Repeat the "
-            "flag, or pass several names after one --skip."
-        ),
-    )
-    parser.add_argument(
-        "--ignore-acr-max-size",
-        type=_bool01,
-        default=False,
-        help=(
-            "1: time AITER past AITER_CUSTOM_AR_MAX_SIZE, up to half its "
-            "registered pool. The server runs such a row the same way."
-        ),
-    )
-    parser.add_argument(
-        "--ignore-scr-max-size",
-        type=_bool01,
-        default=False,
-        help=(
-            "1: time SGLang's custom all-reduce past its max size, up to "
-            "its buffer. The server runs such a row the same way."
-        ),
-    )
-    parser.add_argument(
-        "--output-dir",
-        default="allreduce_tune_out",
-        help="Rank 0 writes allreduce_configs_<eager|graph>.json here.",
-    )
-    parser.add_argument(
-        "--sync-every",
+        "--iters-small",
         type=int,
-        default=_SYNC_EVERY,
-        help=(
-            "Barrier across ranks every this many timed calls (eager) or "
-            f"replays (graph). Default {_SYNC_EVERY}. 0 never barriers inside "
-            "the loop, which is what hangs: the kernels spin-wait on their "
-            "peers, so the ranks must not drift far apart."
-        ),
+        default=50,
+        help="Timed iterations for sizes <= 1MB. Default 50.",
     )
     parser.add_argument(
-        "--device-time",
-        type=_bool01,
-        default=True,
-        help=(
-            "Eager mode only. 1 (default): also time each backend with a spin "
-            "kernel keeping the launch queue ahead of the GPU, and report that "
-            "device time next to the dispatch time. It takes about as long "
-            "again as the eager timing. 0: skip it."
-        ),
+        "--iters-large",
+        type=int,
+        default=20,
+        help="Timed iterations for sizes > 1MB. Default 20.",
     )
     parser.add_argument(
-        "--source",
-        choices=SOURCES,
-        default="tuner",
-        help=(
-            "tuner (default): time every communicator the scan finds. server: "
-            "time only the server's GroupCoordinator.all_reduce, which picks "
-            "its own kernel for each size, as a reference to compare the "
-            "tuner's table against. Use a separate torchrun session for each. "
-            "The server run writes allreduce_server_<eager|graph>.json, "
-            "which SGLANG_TUNED_*_CONFIG cannot load. --skip, --scandir, "
-            "--qr-quant and the other tuner options are ignored."
-        ),
+        "--raw-results-dir",
+        default="raw_results",
+        help="Raw CSVs go to <dir>/<backend>_<mode>/<backend>_<timestamp>.csv. Default raw_results.",
+    )
+    parser.add_argument(
+        "--run-timeout",
+        type=float,
+        default=_RUN_TIMEOUT_S,
+        help=f"Seconds one torchrun, which times all --n-iter rounds of a backend, may take before it is killed, with "
+        f"its workers. Raise it with --n-iter. Default {_RUN_TIMEOUT_S}. 0 waits forever.",
     )
     parser.add_argument(
         "--timeout",
         dest="stack_period_s",
         type=float,
         default=_STACK_PERIOD_S,
-        help=(
-            "Seconds of no progress before every rank's stack is dumped, "
-            f"repeating. Default {_STACK_PERIOD_S}. 0 turns the dumps off. "
-            "Raise it when a size legitimately takes longer than this, so "
-            "the dumps do not bury the results."
-        ),
+        help="Seconds a timed_benchmark process may make no progress before every rank writes its stack and "
+        f"rank 0 prints the tails. Default {_STACK_PERIOD_S}. 0 turns it off.",
     )
+    parser.add_argument(
+        "--no-device-time",
+        dest="device_time",
+        action="store_false",
+        help="Time each call only on the host, skipping the second pass that measures it on the device. The "
+        "summary then reports host times, which cannot resolve a call shorter than a synchronize.",
+    )
+    add_scan_arguments(parser)
     return parser
 
 
-def _enable_stack_dumps(rank: int, period_s: float = _STACK_PERIOD_S) -> None:
-    """Print every rank's stack into this terminal while the run is hung.
+def schedule(
+    names: Sequence[str], modes: Sequence[str], n_runs: int, rng: random.Random
+) -> Iterator[Tuple[int, str, str]]:
+    """(run, mode, backend) of every torchrun in the order they are started.
 
-    A rank inside torch.cuda.synchronize is waiting on a kernel. A rank inside
-    broadcast_object_list or barrier is waiting on a peer. ``period_s`` is how
-    long a rank may make no progress before it dumps; 0 turns the dumps off.
+    A run finishes all its modes before the next one starts. Every (run, mode) pass takes a fresh random permutation
+    of ``names``.
     """
-    import faulthandler
-    import threading
-
-    if period_s <= 0:
-        return
-
-    os.makedirs(_STACK_DIR, exist_ok=True)
-    stream = open(os.path.join(_STACK_DIR, f"rank{rank}.txt"), "w")
-    faulthandler.enable(file=stream, all_threads=True)
-    faulthandler.dump_traceback_later(period_s, repeat=True, file=stream)
-    if rank != 0:
-        return
-
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-
-    def _report() -> None:
-        import time
-
-        time.sleep(period_s + 5)
-        while True:
-            parts = ["\n===== where each rank is ====="]
-            for other in range(world_size):
-                try:
-                    with open(os.path.join(_STACK_DIR, f"rank{other}.txt")) as fh:
-                        lines = fh.readlines()
-                except OSError:
-                    lines = []
-                tail = "".join(lines[-8:]).rstrip() or "(no dump yet)"
-                parts.append(f"--- rank {other} ---\n{tail}")
-            print("\n".join(parts), file=sys.stderr, flush=True)
-            time.sleep(period_s)
-
-    threading.Thread(target=_report, name="stack-report", daemon=True).start()
+    for run in range(n_runs):
+        for mode in modes:
+            for name in rng.sample(list(names), len(names)):
+                yield run, mode, name
 
 
-def _init_distributed(stack_period_s: float = _STACK_PERIOD_S) -> None:
-    import torch
-    import torch.distributed as dist
+def resolve_devices(devices: Optional[str], tp: Optional[int]) -> List[str]:
+    """The GPUs to time on, as the words HIP_VISIBLE_DEVICES takes, one rank per GPU.
 
-    if "LOCAL_RANK" not in os.environ:
-        sys.exit(
-            "All-reduce tuning needs one process per GPU:\n"
-            "torchrun --nproc_per_node=8 -m sglang.auto_tune.run_allreduce "
-            "--tp 8 --sizes <bytes>..."
+    ``devices`` is the ``--devices`` list. Without it the list is HIP_VISIBLE_DEVICES, else
+    CUDA_VISIBLE_DEVICES, else every GPU of the node. ``tp`` keeps the first ``tp`` of them.
+    """
+    if devices is None:
+        devices = os.environ.get("HIP_VISIBLE_DEVICES") or os.environ.get(
+            "CUDA_VISIBLE_DEVICES"
         )
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    _enable_stack_dumps(
-        int(os.environ.get("RANK", os.environ["LOCAL_RANK"])), stack_period_s
-    )
-    if not dist.is_initialized():
-        dist.init_process_group(backend="nccl")
+    if devices is None:
+        try:
+            import torch
+
+            devices = ",".join(str(index) for index in range(torch.cuda.device_count()))
+        except ImportError:
+            sys.exit(
+                "no GPU list: pass --devices, for example --devices 0,1,2,3,4,5,6,7"
+            )
+    listed = [word.strip() for word in devices.split(",") if word.strip()]
+    if not listed:
+        sys.exit("no GPU found: pass --devices, for example --devices 0,1,2,3,4,5,6,7")
+    if len(set(listed)) != len(listed):
+        sys.exit(f"--devices lists a GPU twice: {devices}")
+    if tp is not None:
+        if not 1 <= tp <= len(listed):
+            sys.exit(
+                f"--tp {tp} needs between 1 and {len(listed)} GPUs, the device list is {','.join(listed)}"
+            )
+        listed = listed[:tp]
+    return listed
 
 
-def main(argv: list[str] | None = None) -> None:
+def benchmark_command(args: argparse.Namespace, mode: str, backend: str) -> List[str]:
+    """The torchrun command line that times ``backend`` in ``mode`` on ``--devices``, one rank per GPU."""
+    return [
+        sys.executable, "-m", "torch.distributed.run", "--standalone", f"--nproc_per_node={args.tp_size}",
+        "-m", "sglang.auto_tune.timed_benchmark",
+        "--reduce-backend", backend,
+        "--mode", mode,
+        "--sizes", *map(str, args.sizes),
+        "--ingraph-calls", str(args.ingraph_calls),
+        "--warmup", str(args.warmup),
+        "--iters-small", str(args.iters_small),
+        "--iters-large", str(args.iters_large),
+        "--raw-results-dir", args.raw_results_dir,
+        "--n-iter", str(args.n_iter),
+        "--timeout", str(args.stack_period_s),
+        *([] if args.device_time else ["--no-device-time"]),
+        *scan_cli_args(args),
+    ]  # fmt: skip
+
+
+def run_benchmark(
+    command: Sequence[str], timeout_s: float, devices: Sequence[str]
+) -> Optional[str]:
+    """Run one timed_benchmark session on ``devices``. None when it succeeded, else why it did not.
+
+    The session gets its own process group, so a timeout kills this torchrun and its workers and nothing else.
+    Both visibility variables name the same list, so rank ``i`` runs on the ``i``-th GPU of it.
+    """
+    visible = ",".join(devices)
+    env = {
+        **os.environ,
+        "HIP_VISIBLE_DEVICES": visible,
+        "CUDA_VISIBLE_DEVICES": visible,
+    }
+    process = subprocess.Popen(command, start_new_session=True, env=env)
+    try:
+        code = process.wait(timeout=timeout_s or None)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        return f"killed after {timeout_s:.0f}s"
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+    return None if code == 0 else f"exit code {code}"
+
+
+def main(argv: Optional[List[str]] = None) -> None:
     args = create_parser().parse_args(argv)
-    if args.num_iters < 1:
-        sys.exit("-n must be at least 1")
-    if args.ingraph_calls < 1:
-        sys.exit("--ingraph-calls must be at least 1")
-    if args.sync_every < 0:
-        sys.exit("--sync-every must be 0 or more")
-    if args.num_warmups < 0:
-        sys.exit("--num-warmups must be 0 or more")
+    if args.n_runs < 1 or args.n_iter < 1:
+        sys.exit("--n-runs and --n-iter must be at least 1")
+    devices = resolve_devices(args.devices, args.tp_size)
+    args.tp_size = len(devices)
+    if (
+        args.ingraph_calls < 1
+        or args.iters_small < 1
+        or args.iters_large < 1
+        or args.warmup < 0
+    ):
+        sys.exit(
+            "--ingraph-calls, --iters-small and --iters-large must be at least 1, --warmup 0 or more"
+        )
     if any(size <= 0 or size % 2 for size in args.sizes):
         sys.exit("--sizes must be positive multiples of 2 bytes (bf16 tensors)")
-    _init_distributed(args.stack_period_s)
 
-    import torch.distributed as dist
+    names = list(plan_scanned_backends(**scan_kwargs(args), verbose=True))
+    if not names:
+        sys.exit("the scan found no backend to time")
+    seed = (
+        args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
+    )
+    print(
+        f"\n{len(names)} backends, {args.n_runs} runs, {args.n_iter} iterations each, modes {', '.join(args.modes)}, "
+        f"GPUs {','.join(devices)} (TP{args.tp_size}), seed {seed}",
+        flush=True,
+    )
 
-    rank = dist.get_rank()
-    try:
-        if args.tp_size != dist.get_world_size():
-            if rank == 0:
-                print(
-                    f"--tp {args.tp_size} does not match the torchrun world "
-                    f"size {dist.get_world_size()}. Use "
-                    f"--nproc_per_node={args.tp_size}.",
-                    file=sys.stderr,
-                )
-            sys.exit(1)
-
-        results = run_allreduce_tuning(
-            args.sizes,
-            tp_size=args.tp_size,
-            mode="graph" if args.graph else "eager",
-            output_dir=args.output_dir if rank == 0 else None,
-            verbose=(rank == 0),
-            qr_quant=args.qr_quant,
-            num_iters=args.num_iters,
-            ingraph_calls=args.ingraph_calls,
-            ignore_acr_max_size=args.ignore_acr_max_size,
-            ignore_scr_max_size=args.ignore_scr_max_size,
-            qr_cast_bf16_to_fp16=bool(args.qr_cast_bf16_to_fp16),
-            fly_algorithm=args.fly_algorithm,
-            num_warmups=args.num_warmups,
-            use_median=args.median,
-            sync_every=args.sync_every,
-            device_time=args.device_time,
-            source=args.source,
-            aiter_dir=args.aiter_dir,
-            sglang_dir=args.sglang_dir,
-            skip=tuple(name for names in args.skip for name in names),
-            scandirs=tuple(path for paths in args.scandir for path in paths),
+    failures: List[str] = []
+    passes = list(schedule(names, args.modes, args.n_runs, random.Random(seed)))
+    for index, (run, mode, backend) in enumerate(passes, start=1):
+        print(
+            f"\n[{index}/{len(passes)}] run {run + 1} {mode}, {args.n_iter} iteration(s): {backend}",
+            flush=True,
         )
-        if rank == 0:
-            print_allreduce_summary(results)
-    finally:
-        if dist.is_initialized():
-            dist.destroy_process_group()
+        why = run_benchmark(
+            benchmark_command(args, mode, backend), args.run_timeout, devices
+        )
+        if why:
+            failures.append(f"run {run + 1} {mode} {backend}: {why}")
+            print(f"  FAILED: {why}", flush=True)
+
+    print(f"\nRaw results are under {args.raw_results_dir}. Summarize them with:")
+    print(
+        f"  python -m sglang.auto_tune.summarize_allreduce {args.raw_results_dir} --output-dir <dir>"
+    )
+    if failures:
+        print(f"\n{len(failures)} of {len(passes)} torchruns failed:", file=sys.stderr)
+        for line in failures:
+            print(f"  {line}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

@@ -82,9 +82,11 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     pack_mxfp8_weight_scale_for_deepgemm,
     prepare_xpu_block_scale_for_scaled_mm,
+    repack_deepgemm_ue8m0_scale,
     requant_block_scale_ue8m0_for_deepgemm,
     resolve_block_fp8_mxfp8_backend,
     resolve_mxfp8_dense_gemm_backend,
+    stage_deepgemm_ue8m0_scale,
     unshuffle_aiter_fp8_weight,
     use_aiter_bpreshuffle_gemm,
 )
@@ -994,13 +996,19 @@ class Fp8LinearMethod(LinearMethodBase):
         ):
             from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 
-            # Set from the config alone, so all ranks holding such layers reject
-            # together; a reload cannot re-normalize FNUZ weights.
+            # Set from the config alone, so every rank that instantiates such a
+            # layer rejects. A PP stage whose linears are all `ignored_layers`
+            # never instantiates this layer, so WeightUpdater agrees the verdict
+            # across PP ranks once at startup (see agree_gfx942_group32_fp8_rejection).
             layer._derived_weight_cache_error = (
                 "Online weight updates are not supported for group32 FP8 "
                 "weights on gfx942: reloads cannot re-normalize FNUZ weights, "
                 "and captured CUDA graphs retain any BF16 expansions."
             )
+            # Marks only this reason as PP-rank-nonuniform, so the updater
+            # agrees it across PP ranks without treating every model-owned
+            # `_derived_weight_cache_error` as PP-nonuniform.
+            layer._gfx942_group32_fp8_requires_pp_broadcast = True
             # FNUZ normalization halves the E4M3 values and doubles the scales, so the
             # exact range above shifts by one; reject non-power-of-two scales.
             exact_bf16_scales = (
@@ -2409,10 +2417,9 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 padded_inter = (
                     (inter_per_part + fp4_k_align - 1) // fp4_k_align * fp4_k_align
                 )
-                # Record the padding so fused_moe is told the real intermediate size
-                # (aiter fused_moe needs intermediate_pad = padded - real; ATOM passes
-                # 128, SGLang previously defaulted to 0 -> computed the padded region).
-                layer.intermediate_pad = padded_inter - inter_per_part
+                # Workaround for ROCm/aiter#6598: a declared pad leaves stage-1 scratch
+                # unwritten for stage 2 to read; declare it once that PR is required.
+                layer.intermediate_pad = 0
                 layer.hidden_pad = 0
                 if padded_inter != inter_per_part:
                     fp4_block_k = 32
@@ -2843,6 +2850,20 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         layer.w13_input_scale = None
         layer.w2_input_scale = None
 
+    def _stages_deepgemm_scales(self) -> bool:
+        a2a = get_moe_a2a_backend()
+        mega = a2a.is_megamoe() or a2a.is_flashinfer_megamoe()
+        dg = get_moe_runner_backend().is_deep_gemm()
+        return bool(self.use_mxfp8 and not (_is_hip or _is_xpu or mega) and dg)
+
+    def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        if not self._stages_deepgemm_scales():
+            return
+        for p in ("w13", "w2"):
+            w = getattr(layer, f"{p}_weight")
+            sh = (*w.shape[:2], w.shape[2] // 32)
+            stage_deepgemm_ue8m0_scale(layer, f"{p}_weight_scale_inv", sh)
+
     def _process_mxfp8_moe_weights(self, layer: Module, quantize: bool = True) -> None:
 
         if not (
@@ -3056,11 +3077,12 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             elif get_moe_runner_backend().is_deep_gemm():
                 w13_q = layer.w13_weight.data
                 w2_q = layer.w2_weight.data
-                w13_s = _convert_ue8m0_scales_for_deepgemm(
-                    layer.w13_weight_scale_inv.data, layer.w13_weight.data.shape
+                cv = _convert_ue8m0_scales_for_deepgemm
+                w13_s = repack_deepgemm_ue8m0_scale(
+                    layer, "w13_weight_scale_inv", lambda s: cv(s, w13_q.shape)
                 )
-                w2_s = _convert_ue8m0_scales_for_deepgemm(
-                    layer.w2_weight_scale_inv.data, layer.w2_weight.data.shape
+                w2_s = repack_deepgemm_ue8m0_scale(
+                    layer, "w2_weight_scale_inv", lambda s: cv(s, w2_q.shape)
                 )
             else:
                 raise _unsupported_runner_backend()
@@ -3068,6 +3090,8 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         # Keep parameter objects to preserve weight_loader attrs for hot reload.
         # Prefer in-place copy; rebind only when shape/dtype changes (online quantize).
         def _copy_or_rebind(param: Parameter, new_value: torch.Tensor) -> None:
+            if param.data is new_value:
+                return
             if (
                 param.data.shape == new_value.shape
                 and param.data.dtype == new_value.dtype

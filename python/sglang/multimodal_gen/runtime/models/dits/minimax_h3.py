@@ -91,7 +91,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
 )
 from sglang.multimodal_gen.runtime.layers.attention.layer import (
-    PIPELINED_ATTENTION_BACKENDS,
+    supports_pipelined_attention,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
@@ -855,7 +855,7 @@ def _minimax_h3_pad_only_tail(
     )
 
 
-def _minimax_h3_sequential_dense_attention(
+def _minimax_h3_sequential_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -864,9 +864,15 @@ def _minimax_h3_sequential_dense_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """The exchange-attend-exchange the pipelined dense attention replaces."""
+    """The exchange-attend-exchange the pipelined attention replaces."""
     impl = attention._attention_impl
+    attention_kwargs = {}
+    if attention._attention_backend_enum is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     # once per shape: leave no staging behind that later calls never use
     with uncached_a2a_staging():
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
@@ -877,6 +883,7 @@ def _minimax_h3_sequential_dense_attention(
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             cu_seqlens_host=cu_seqlens_host,
+            **attention_kwargs,
         )
         out = _usp_output_all_to_all(out[None], head_dim=2)[0]
     if _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen):
@@ -886,7 +893,7 @@ def _minimax_h3_sequential_dense_attention(
     return out
 
 
-def _minimax_h3_pipelined_dense_attention(
+def _minimax_h3_pipelined_attention(
     attention: MiniMaxH3Attention,
     q: torch.Tensor,
     k: torch.Tensor,
@@ -897,11 +904,12 @@ def _minimax_h3_pipelined_dense_attention(
     max_seqlen: int,
     sequential,
     fill=None,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
-    """Dense attention with the Ulysses exchange pipelined over head groups.
+    """Attention with the Ulysses exchange pipelined over head groups.
 
     Returns None (caller keeps the sequential exchange) unless head-group
-    pipelining is enabled and a dense backend that runs a head group exactly
+    pipelining is enabled and a backend that runs a head group exactly
     as it runs those heads in the full call would serve it. ``sequential()``
     returns what the sequential exchange gives for this call; the first call
     of each shape checks the pipeline against it.
@@ -913,12 +921,18 @@ def _minimax_h3_pipelined_dense_attention(
         or torch.compiler.is_compiling()
     ):
         return None
-    if attention._attention_backend_enum not in PIPELINED_ATTENTION_BACKENDS:
+    backend = attention._attention_backend_enum
+    if not supports_pipelined_attention(backend, attention._attention_impl, q.device):
         return None
     impl = attention._attention_impl
     skip_softmax = getattr(impl, "_request_skip_softmax_threshold", None)
     if skip_softmax is not None and skip_softmax()[0]:
         return None
+    attention_kwargs = {}
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        attention_kwargs["first_segment_sparse_query_block_mask"] = (
+            sparse_query_block_mask
+        )
     from sglang.multimodal_gen.runtime.distributed.device_communicators.ipc_a2a_multi import (
         ulysses_pipelined_attention,
     )
@@ -928,6 +942,7 @@ def _minimax_h3_pipelined_dense_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        **attention_kwargs,
     )
     return ulysses_pipelined_attention(
         q,
@@ -951,6 +966,7 @@ def _minimax_h3_group_attend(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    **attention_kwargs,
 ):
     """One head group's attention over the gathered packed sequence.
 
@@ -960,8 +976,25 @@ def _minimax_h3_group_attend(
     """
     used = max_seqlen
     pad_only_tail = _minimax_h3_pad_only_tail(impl, cu_seqlens_host, max_seqlen)
+    missing_sparse_mask = (
+        "first_segment_sparse_query_block_mask" in attention_kwargs
+        and attention_kwargs["first_segment_sparse_query_block_mask"] is None
+    )
 
     def attend(q_group, k_group, v_group):
+        if (
+            missing_sparse_mask
+            and cu_seqlens_host is not None
+            and impl._sparse_ready(q_group, k_group)
+            and any(
+                stop - start >= impl.schedule.min_seq_len
+                for start, stop in itertools.pairwise(cu_seqlens_host)
+            )
+        ):
+            raise ValueError(
+                "MiniMax H3 requires subblock_sparse_query_block_mask "
+                "when SubBlock sparse attention is active"
+            )
         if not pad_only_tail:
             return impl.forward_varlen(
                 q_group,
@@ -970,6 +1003,7 @@ def _minimax_h3_group_attend(
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
                 cu_seqlens_host=cu_seqlens_host,
+                **attention_kwargs,
             )
         out = torch.empty_like(q_group)
         real = [t[:used].unsqueeze(0) for t in (q_group, k_group, v_group)]
@@ -981,16 +1015,6 @@ def _minimax_h3_group_attend(
 
     return attend
 
-
-# Backends the text-only token refiner swaps for a dense one: cube metadata
-# describes only the packed multimodal sequence, and Ascend sparse attention
-# applies only to the multimodal DiT blocks. A backend that names its own
-# dense fallback (Sol-Attn: a few hundred text keys are too few KV blocks to
-# route) is swapped for that one instead.
-_TOKEN_REFINER_DENSE_BACKENDS = {
-    AttentionBackendEnum.CUBE_SPARSE_ATTN: AttentionBackendEnum.FA,
-    AttentionBackendEnum.ASCEND_SPARSE_ATTN: AttentionBackendEnum.FA,
-}
 
 # aiter's varlen kernel gives a head group the same bytes as those heads inside
 # the full call (checked at H3's shapes on MI355X)
@@ -1087,6 +1111,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
     cu_seqlens: torch.Tensor,
     cu_seqlens_host: tuple[int, ...] | None,
     max_seqlen: int,
+    sparse_query_block_mask: torch.Tensor | None = None,
 ) -> torch.Tensor | None:
     """The pipelined attention with QK-norm + RoPE writing into the exchange.
 
@@ -1115,6 +1140,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
         cu_seqlens=cu_seqlens,
         cu_seqlens_host=cu_seqlens_host,
         max_seqlen=max_seqlen,
+        sparse_query_block_mask=sparse_query_block_mask,
     )
 
     def sequential():
@@ -1133,7 +1159,7 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             rope_dim=cos_sin_cache.shape[-1],
             round_norm_before_rope=True,
         )
-        return _minimax_h3_sequential_dense_attention(
+        return _minimax_h3_sequential_attention(
             attention, q_normed, k_normed, v, **pipeline_kwargs
         )
 
@@ -1157,39 +1183,9 @@ def _minimax_h3_qknorm_rope_pipelined_attention(
             round_norm_before_rope=True,
         )
 
-    return _minimax_h3_pipelined_dense_attention(
+    return _minimax_h3_pipelined_attention(
         attention, q, k, v, **pipeline_kwargs, sequential=sequential, fill=fill
     )
-
-
-def minimax_h3_text_audio_key_mask(forward_kwargs: dict[str, Any]) -> torch.Tensor:
-    """(seq_len,) bool over the packed sequence, True at the text and audio rows.
-
-    Text and audio are a small part of the sequence, so a block-routing backend
-    that thresholds against statistics over every KV block would let the video
-    blocks set the threshold and drop the blocks the video queries need most.
-    """
-    x = _required_kwarg(forward_kwargs, "x")
-    mask = torch.zeros(x.shape[1], dtype=torch.bool, device=x.device)
-    for key in ("text_pos_info", "audio_pos_info"):
-        rows = MiniMaxH3DiTModel._pos_ids(_required_kwarg(forward_kwargs, key), key)
-        mask[rows.to(x.device)] = True
-    return mask
-
-
-def _minimax_h3_sol_exact_kv_tokens() -> torch.Tensor | None:
-    """The forward's text and audio key mask, which the denoising stage hands
-    Sol-Attn through the forward context. Read here, in the eager body, so a
-    breakable CUDA graph replay sees the current request's mask."""
-    from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_sol import (
-        AITERSolMetadata,
-    )
-
-    context = get_forward_context_or_none()
-    metadata = None if context is None else context.attn_metadata
-    if not isinstance(metadata, AITERSolMetadata):
-        return None
-    return metadata.exact_kv_tokens
 
 
 def _minimax_h3_attention_core_impl(
@@ -1275,15 +1271,21 @@ def _minimax_h3_attention_core_impl(
             cu_seqlens_host=cu_seqlens_host,
             max_seqlen=max_seqlen,
         )
-        out = _minimax_h3_pipelined_dense_attention(
+        out = _minimax_h3_pipelined_attention(
             attention,
             q,
             k,
             v,
             **pipeline_kwargs,
-            sequential=lambda: _minimax_h3_sequential_dense_attention(
-                attention, q, k, v, **pipeline_kwargs
+            sequential=lambda: _minimax_h3_sequential_attention(
+                attention,
+                q,
+                k,
+                v,
+                **pipeline_kwargs,
+                sparse_query_block_mask=subblock_sparse_query_block_mask,
             ),
+            sparse_query_block_mask=subblock_sparse_query_block_mask,
         )
         if out is None:
             out = _minimax_h3_collective_pipelined_attention(
@@ -1387,20 +1389,6 @@ def _minimax_h3_attention_core_impl(
                 first_segment_sparse_query_block_mask=(
                     subblock_sparse_query_block_mask
                 ),
-            )
-        elif attention._attention_backend_enum is AttentionBackendEnum.AITER_SOL:
-            out = attention._attention_impl.forward_varlen(
-                q,
-                k,
-                v,
-                cu_seqlens=cu_seqlens,
-                # The BCG prompt padder widens max_seqlen to the packed length;
-                # Sol reads the live length from it to drop the alignment tail.
-                max_seqlen=(
-                    max_seqlen if cu_seqlens_host is None else cu_seqlens_host[1]
-                ),
-                cu_seqlens_host=cu_seqlens_host,
-                exact_kv_tokens=_minimax_h3_sol_exact_kv_tokens(),
             )
         else:
             extra_kwargs = {}
@@ -1557,14 +1545,19 @@ class MiniMaxH3Attention(nn.Module):
         )
 
     def _set_attention_backend(self, backend) -> None:
-        dense_backend = backend.dense_fallback_backend() or (
-            _TOKEN_REFINER_DENSE_BACKENDS.get(backend.get_enum())
-        )
-        if dense_backend is not None and not self._cube_sparse_capable:
+        if (
+            backend.get_enum() is AttentionBackendEnum.CUBE_SPARSE_ATTN
+            and not self._cube_sparse_capable
+        ) or (
+            backend.get_enum() is AttentionBackendEnum.ASCEND_SPARSE_ATTN
+            and "token_refiner" in self.prefix.split(".")
+        ):
+            # The text-only refiner has its own packed sequence and stays on
+            # dense FA; Ascend sparse attention applies to multimodal DiT blocks.
             backend = get_attn_backend(
                 self.head_dim,
                 _BF16_DTYPE,
-                selected_attention_backend=dense_backend,
+                selected_attention_backend=AttentionBackendEnum.FA,
             )
         impl_cls = backend.get_impl_cls()
         extra_impl_args = {}
@@ -1896,6 +1889,7 @@ class MiniMaxH3Attention(nn.Module):
                         cu_seqlens=cu_seqlens,
                         cu_seqlens_host=cu_seqlens_host,
                         max_seqlen=max_seqlen,
+                        sparse_query_block_mask=subblock_sparse_query_block_mask,
                     )
                     if out is not None:
                         return out.reshape(total, self.num_heads * self.head_dim)

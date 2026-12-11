@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
 from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
@@ -205,7 +206,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
     """The full rows' metadata spans the live context at any length, and a replay
     leaves the graph bucket's capture-time metadata in place."""
 
-    def _replay(self, *, seq_len, with_tail=False):
+    def _replay(self, *, seq_len, with_tail=False, dp_padded=False):
         backend = _backend()
         backend.low_ratios = (1, 2)
         backend._opus_prefill_state = None
@@ -215,7 +216,9 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         def build(forward_batch, *, max_seq_len_override):
             widths.append(max_seq_len_override)
             return DSV4Metadata(
-                core_attn_metadata=SimpleNamespace(swa_out_cache_loc=None),
+                core_attn_metadata=SimpleNamespace(
+                    swa_out_cache_loc=None, raw_out_loc=forward_batch.out_cache_loc
+                ),
                 indexer_metadata=None,
             )
 
@@ -241,7 +244,7 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         # A user-set --cuda-graph-prefill-max-context no longer pins the width.
         live.max_seq_len_override = static.max_seq_len_override = 16384
         backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
-            capture, live, static_forward_batch=static
+            capture, static if dp_padded else live, static_forward_batch=static
         )
         return backend, capture, captured_core, captured_loc, widths, static
 
@@ -263,6 +266,14 @@ class TestHipPrefillGraphLiveWidth(CustomTestCase):
         self.assertIsNotNone(tail.late_layer_tail.scatter_indices)
         self.assertEqual(backend.built[-1]["max_seq_len"], 200_000)
         self.assertEqual(backend._bcg_tail_metadata, {})
+
+    def test_dp_padded_replay_builds_only_the_live_rows(self):
+        """Attention DP pads the live batch to the graph bucket, but the breaks cut
+        their inputs to the live rows; the break-time metadata covers only those."""
+        backend, _, _, _, _, static = self._replay(seq_len=1300, dp_padded=True)
+        raw_out_loc = backend.forward_metadata.core_attn_metadata.raw_out_loc
+        self.assertEqual(raw_out_loc.shape[0], 300)
+        self.assertTrue(torch.equal(raw_out_loc, static.out_cache_loc[:300]))
 
     def test_no_default_replay_limit(self):
         self.assertIsNone(_backend().prefill_cuda_graph_default_max_seq_len)
@@ -326,6 +337,7 @@ class TestHipPrefillGraphTailSwitch(CustomTestCase):
                     extend_lens=[300] * num_reqs,
                     extend_logprob_start_lens=None,
                     return_logprob=False,
+                    encoder_swa_reset=None,
                     reqs=[
                         SimpleNamespace(
                             return_hidden_states_mode=CaptureHiddenMode.NULL
@@ -420,6 +432,65 @@ class TestHipDecoderTailGraphs(CustomTestCase):
             ):
                 tail = replay_tail.DecoderReplayTail.maybe_create(model)
                 self.assertEqual(tail is not None, created)
+
+
+class TestHipTailMegaMhcSeams(CustomTestCase):
+    def _boundaries(self, *, mega_mhc, prefill):
+        """Which boundary each tail layer takes: "fused" or "seam" (Mega-mHC)."""
+        from sglang.srt.models import deepseek_v4_platform_stage as stage
+
+        taken = []
+
+        class State:
+            residual, pre = None, None
+
+            def materialized(self, cfg):
+                return self
+
+        def layer(i):
+            def forward_hc_pre_from_prev(**kw):
+                taken.append((i, "seam"))
+                return State()
+
+            return SimpleNamespace(
+                engram=None,
+                hc_boundary_fused=True,
+                hc_cfg=None,
+                forward_hc_pre_from_prev=forward_hc_pre_from_prev,
+            )
+
+        def fused_boundary(model, i, state, **kw):
+            taken.append((i, "fused"))
+            return State()
+
+        tail = object.__new__(replay_tail.DecoderReplayTail)
+        tail._model = SimpleNamespace(
+            layers={20: layer(20), 21: layer(21)}, dspark_layers_to_capture=set()
+        )
+        tail._layer_ids = range(20, 22)
+        mode = MagicMock()
+        mode.is_extend_without_speculative.return_value = prefill
+        with (
+            envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.override(mega_mhc),
+            patch.object(replay_tail, "check_cuda_graph_backend", return_value=True),
+            patch.object(stage, "forward_layer_fused_boundary", fused_boundary),
+        ):
+            tail._layer_stack_hip(
+                State(),
+                positions=None,
+                input_ids=None,
+                input_ids_global=None,
+                forward_batch=SimpleNamespace(forward_mode=mode),
+                capture_dspark=False,
+            )
+        return [kind for _, kind in taken]
+
+    def test_tail_follows_the_model_loop_seam_choice(self):
+        """With Mega-mHC prefill on, a prefill step's tail layers must leave the fused
+        boundary as the layers before the tail do; other steps keep it."""
+        self.assertEqual(self._boundaries(mega_mhc=True, prefill=True), ["seam"] * 2)
+        self.assertEqual(self._boundaries(mega_mhc=True, prefill=False), ["fused"] * 2)
+        self.assertEqual(self._boundaries(mega_mhc=False, prefill=True), ["fused"] * 2)
 
 
 if __name__ == "__main__":

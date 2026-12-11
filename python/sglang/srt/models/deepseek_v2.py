@@ -706,7 +706,6 @@ class DeepseekV2MoE(nn.Module):
         self.moe_ep_size = get_parallel().moe_ep_size
         self.moe_runner_backend = get_moe_runner_backend()
         self.routed_scaling_factor = config.routed_scaling_factor
-        self._scales_routed_output = self.routed_scaling_factor != 1.0
         self.n_shared_experts = config.n_shared_experts
         self._deferred_finalize_max_tokens = (
             envs.SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS.get()
@@ -864,17 +863,6 @@ class DeepseekV2MoE(nn.Module):
                         else self.experts.should_fuse_routed_scaling_factor_in_topk
                     ),
                 )
-            # With one expert group the grouped top-k selects the same experts as a
-            # plain top-k, which is one fused softmax top-k kernel instead of several.
-            if (
-                _is_hip
-                and not is_deepseek_v4
-                and config.n_group == 1
-                and config.topk_group == 1
-                and config.scoring_func == "softmax"
-                and self.gate.e_score_correction_bias is None
-            ):
-                topk_kwargs["use_grouped_topk"] = False
             self.topk = TopK(**topk_kwargs)
             self.topk.bind_runner_backend(
                 self.experts.runner_backend,
@@ -1390,7 +1378,7 @@ class DeepseekV2MoE(nn.Module):
             and not _is_musa
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-        ) and self._scales_routed_output:
+        ):
             final_hidden_states *= self.routed_scaling_factor
 
         # Shared expert on alt stream, issued AFTER the main (routed) branch. See note above.
@@ -1597,7 +1585,7 @@ class DeepseekV2MoE(nn.Module):
             and not _is_xpu
             and not (_use_aiter and self.routed_scaling_factor_fused_in_topk)
             or isinstance(self.experts.quant_method, KTEPWrapperMethod)
-        ) and self._scales_routed_output:
+        ):
             final_hidden_states *= self.routed_scaling_factor
 
         if (
@@ -2235,6 +2223,7 @@ class DeepseekV2AttentionMLA(
         is_nextn: bool = False,
         attn_type: AttentionType = AttentionType.DECODER,
         sliding_window_size: int = -1,
+        enable_flashindexer: bool = False,
     ) -> None:
         super().__init__()
         self.layer_id = layer_id
@@ -2348,6 +2337,9 @@ class DeepseekV2AttentionMLA(
                 )
                 if indexer_cls is IndexerKPool:
                     indexer_kwargs["skip_rope"] = skip_rope
+                # Only when set: IndexerKPool takes no gate and so raises instead of dropping it.
+                if enable_flashindexer:
+                    indexer_kwargs["enable_flashindexer"] = True
                 self.indexer = indexer_cls(**indexer_kwargs)
 
         self.kv_b_proj = ColumnParallelLinear(

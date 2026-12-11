@@ -40,6 +40,7 @@ from multiprocessing import shared_memory
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from unittest.mock import patch
 
+import msgspec
 import torch
 import torch.distributed
 from torch.distributed import Backend, ProcessGroup
@@ -50,15 +51,6 @@ from sglang.srt.distributed.utils import (
     all_gather_single,
     reduce_scatter_single,
     set_global_tcp_store,
-)
-from sglang.srt.distributed.device_communicators.allreduce_tune_table import (
-    TUNE_TABLE_GROUPS,
-    load_allreduce_tune_table,
-)
-from sglang.srt.distributed.device_communicators.tuned_allreduce import (
-    ShareKey,
-    TunedAllReduce,
-    _TUNED_METHOD_PREFIX,
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
@@ -189,6 +181,40 @@ def _split_tensor_dict(
         else:
             metadata_list.append((key, value))
     return metadata_list, tensor_list
+
+
+def _is_send_allgather_slice(
+    value: TensorMetadata, all_gather_group: Optional["GroupCoordinator"]
+) -> bool:
+    """Whether the sender split this tensor for a send-allgather and sent only
+    this rank's slice."""
+    numel = value.size.numel()
+    return (
+        all_gather_group is not None
+        and numel > 0
+        and numel % all_gather_group.world_size == 0
+    )
+
+
+def _recv_buffer(
+    value: TensorMetadata, all_gather_group: Optional["GroupCoordinator"]
+) -> torch.Tensor:
+    """The buffer one tensor of a tensor dict message is received into."""
+    tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
+    if _is_send_allgather_slice(value, all_gather_group):
+        tensor = tensor.reshape(all_gather_group.world_size, -1)[
+            all_gather_group.rank_in_group
+        ]
+    return tensor
+
+
+class HostTensorDictPart(msgspec.Struct, frozen=True):
+    """The CPU-group half of one tensor dict message: its metadata and its CPU
+    tensors (already sliced for a send-allgather), from
+    ``GroupCoordinator.recv_tensor_dict_host_part``."""
+
+    metadata_list: List[Tuple[str, Any]]
+    cpu_tensors: Dict[str, torch.Tensor]
 
 
 _group_name_counter: Dict[str, int] = {}
@@ -382,7 +408,6 @@ class GroupCoordinator:
     ):
         # Set group info
         group_name = group_name or "anonymous"
-        self.group_name = group_name
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
 
@@ -545,23 +570,8 @@ class GroupCoordinator:
                 group_name=group_name,
             )
 
-        # Default communicators. The built-in order picks among these.
         self.ca_comm: Optional[Any] = None
         self.qr_comm: Optional[QuickAllReduce] = None
-        # One instance per table. None when that table was not given. The
-        # shared ``opened`` map below keeps one communicator per class name
-        # across the two instances.
-        self.tuned_eager: Optional[TunedAllReduce] = None
-        self.tuned_graph: Optional[TunedAllReduce] = None
-        eager_table = None
-        graph_table = None
-        if self.group_name in TUNE_TABLE_GROUPS and self.world_size > 1:
-            eager_table = load_allreduce_tune_table(
-                envs.SGLANG_TUNED_EAGER_CONFIG.get(), self.world_size, "eager"
-            )
-            graph_table = load_allreduce_tune_table(
-                envs.SGLANG_TUNED_GRAPH_CONFIG.get(), self.world_size, "graph"
-            )
 
         self.pcie_ipc_comm: Optional[Any] = None
         from sglang.srt.distributed.device_communicators.pcie_ipc_ar import (
@@ -623,24 +633,6 @@ class GroupCoordinator:
                 device=self.device,
             )
 
-        # After every default communicator, so a table class can reuse one.
-        # QuickAllReduce is shared only when both tables measured the same codec.
-        opened: Dict[str, Optional[Any]] = {}
-        opened_qr: Dict[str, ShareKey] = {}
-        if eager_table is not None:
-            self.tuned_eager = TunedAllReduce(self, eager_table, opened, opened_qr)
-        if graph_table is not None:
-            self.tuned_graph = TunedAllReduce(self, graph_table, opened, opened_qr)
-        if opened and self.rank_in_group == 0:
-            logger.info(
-                "[AR] Tuned all-reduce on group %s: eager=%s (%s), graph=%s (%s)",
-                self.group_name,
-                eager_table.source if eager_table else "built-in",
-                ", ".join(self.tuned_eager.comms) if self.tuned_eager else "nothing opened",
-                graph_table.source if graph_table else "built-in",
-                ", ".join(self.tuned_graph.comms) if self.tuned_graph else "nothing opened",
-            )
-
         # Create communicator for other hardware backends
         from sglang.srt.distributed.device_communicators.hpu_communicator import (
             HpuCommunicator,
@@ -668,34 +660,6 @@ class GroupCoordinator:
             self.mq_broadcaster = MessageQueue.create_from_process_group(
                 self.cpu_group, 1 << 22, 6
             )
-
-    def _tuned_stage(self) -> Optional[TunedAllReduce]:
-        """Tune payload for this call.
-
-        A call recorded into a CUDA graph uses the graph instance; any other
-        call, including warm-up runs inside the capture context and the split
-        ops of a piecewise graph, uses the eager instance. Either is None when
-        that table was not given.
-        """
-        if torch.cuda.is_current_stream_capturing():
-            return self.tuned_graph
-        return self.tuned_eager
-
-    def _tuned_custom_ar_comms(self) -> List[Any]:
-        """Custom all-reduce objects either payload holds, each once.
-
-        Identity, not a second open: eager and graph share the communicator,
-        and ``graph_capture`` must enter that one object. A second instance
-        would copy the input into its own staging buffer during capture.
-        """
-        comms: List[Any] = []
-        for stage in (self.tuned_eager, self.tuned_graph):
-            if stage is None:
-                continue
-            for comm in stage.custom_ar_comms():
-                if all(comm is not seen for seen in comms):
-                    comms.append(comm)
-        return comms
 
     def __repr__(self):
         return (
@@ -768,15 +732,8 @@ class GroupCoordinator:
             stream = graph_capture_context.stream
         # We don't need the context of custom quick allreduce because the ipc access
         # is already collected in init() and we can capture the quick allreduce directly.
-        # Every custom all-reduce enters its own capture context, including the
-        # ones only a tune table opened. The context is what makes
-        # ``custom_all_reduce`` hand the kernel the input itself instead of
-        # copying it into a staging buffer, and what registers the captured
-        # inputs with the peers on exit.
-        capture_comms: List[Any] = []
-        for comm in (self.ca_comm, *self._tuned_custom_ar_comms()):
-            if comm is not None and all(comm is not seen for seen in capture_comms):
-                capture_comms.append(comm)
+        ca_comm = self.ca_comm
+        maybe_ca_context = nullcontext() if ca_comm is None else ca_comm.capture()
 
         # ensure all initialization operations complete before attempting to
         # capture the graph on another stream
@@ -784,9 +741,7 @@ class GroupCoordinator:
         if curr_stream != stream:
             stream.wait_stream(curr_stream)
 
-        with self.device_module.stream(stream), contextlib.ExitStack() as ca_contexts:
-            for comm in capture_comms:
-                ca_contexts.enter_context(comm.capture())
+        with self.device_module.stream(stream), maybe_ca_context:
             # In graph mode, we have to be very careful about the collective
             # operations. The current status is:
             #     allreduce \ Mode   |  Eager  |  Graph  |
@@ -887,8 +842,6 @@ class GroupCoordinator:
             if (
                 self.ca_comm is None
                 and self.qr_comm is None
-                and not self.tuned_eager
-                and not self.tuned_graph
                 and self.pymscclpp_comm is None
                 and self.torch_symm_mem_comm is None
                 and pynccl_comm is None
@@ -1106,7 +1059,7 @@ class GroupCoordinator:
         except Exception:
             return None
 
-    def _builtin_outplace_all_reduce_method(
+    def _resolve_outplace_all_reduce_method(
         self,
         input_: torch.Tensor,
         should_use_pymscclpp_allreduce: Optional[bool] = None,
@@ -1155,20 +1108,6 @@ class GroupCoordinator:
             return "pynccl"
         return None
 
-    def _resolve_outplace_all_reduce_method(
-        self,
-        input_: torch.Tensor,
-        should_use_pymscclpp_allreduce: Optional[bool] = None,
-    ) -> Optional[str]:
-        stage = self._tuned_stage()
-        if stage is not None:
-            tuned = stage.select_method(input_)
-            if tuned is not None:
-                return tuned
-        return self._builtin_outplace_all_reduce_method(
-            input_, should_use_pymscclpp_allreduce
-        )
-
     def _can_use_flashinfer_allreduce(self, input_: torch.Tensor) -> bool:
         if self._fi_workspace_hint is None:
             return False
@@ -1214,37 +1153,11 @@ class GroupCoordinator:
                     out = input_.clone()
                     self._all_reduce_in_place(out)
                     return out
-        if outplace_all_reduce_method.startswith(_TUNED_METHOD_PREFIX):
-            stage = self._tuned_stage()
-            out = None if stage is None else stage.apply_tuned(input_)
-            if out is not None:
-                return out
-            # The table named a communicator that cannot run this tensor.
-            fallback = self._builtin_outplace_all_reduce_method(input_)
-            if fallback == "pymscclpp":
-                input_ = input_.clone()
-            elif fallback is None:
-                if pynccl_comm is not None:
-                    fallback = "pynccl"
-                else:
-                    out = input_.clone()
-                    self._all_reduce_in_place(out)
-                    return out
-            assert fallback is not None
-            outplace_all_reduce_method = fallback
         ca_comm = self.ca_comm
         qr_comm = self.qr_comm
         pymscclpp_comm = self.pymscclpp_comm
         torch_symm_mem_comm = self.torch_symm_mem_comm
-        assert any(
-            [
-                qr_comm,
-                ca_comm,
-                pymscclpp_comm,
-                torch_symm_mem_comm,
-                pynccl_comm,
-            ]
-        )
+        assert any([qr_comm, ca_comm, pymscclpp_comm, torch_symm_mem_comm, pynccl_comm])
         if outplace_all_reduce_method == "ca":
             assert not ca_comm.disabled
             out = ca_comm.custom_all_reduce(input_)
@@ -2111,22 +2024,43 @@ class GroupCoordinator:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works
 
+    def recv_tensor_dict_host_part(
+        self,
+        src: Optional[int] = None,
+        all_gather_group: Optional["GroupCoordinator"] = None,
+    ) -> HostTensorDictPart:
+        """The CPU-group half of ``recv_tensor_dict`` (a multi-rank group): the
+        metadata, then each non-empty CPU tensor in key order. It allocates no
+        device memory and posts nothing on the device group, so another thread may
+        run it ahead of the device half.
+        """
+        if src is None:
+            src = (self.rank_in_group - 1) % self.world_size
+        metadata_list = self.recv_object(src=src)
+        cpu_tensors: Dict[str, torch.Tensor] = {}
+        for key, value in metadata_list:
+            if isinstance(value, TensorMetadata) and value.device == "cpu":
+                tensor = _recv_buffer(value, all_gather_group)
+                if tensor.numel() > 0:
+                    torch.distributed.irecv(
+                        tensor, src=self.ranks[src], group=self.cpu_group
+                    ).wait()
+                    cpu_tensors[key] = tensor
+        return HostTensorDictPart(metadata_list=metadata_list, cpu_tensors=cpu_tensors)
+
     def recv_tensor_dict(
         self,
         src: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
+        host_part: Optional[HostTensorDictPart] = None,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
         NOTE: `src` is the local rank of the source rank.
+        `host_part`: this message's ``recv_tensor_dict_host_part``, already received.
         """
         # Bypass the function if we are using only 1 GPU.
         if not torch.distributed.is_initialized() or self.world_size == 1:
             return None
-
-        all_gather_size = 1 if all_gather_group is None else all_gather_group.world_size
-        all_gather_rank = (
-            0 if all_gather_group is None else all_gather_group.rank_in_group
-        )
 
         group = self.device_group
         metadata_group = self.cpu_group
@@ -2135,36 +2069,32 @@ class GroupCoordinator:
             src = (self.rank_in_group - 1) % self.world_size
         assert src < self.world_size, f"Invalid src rank ({src})"
 
-        recv_metadata_list = self.recv_object(src=src)
+        recv_metadata_list = (
+            self.recv_object(src=src) if host_part is None else host_part.metadata_list
+        )
         tensor_dict: Dict[str, Any] = {}
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
-                tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)
-                if tensor.numel() == 0:
-                    # Skip broadcasting empty tensors.
-                    tensor_dict[key] = tensor
-                    continue
-
                 # send-allgather: send only a slice, then do allgather.
-                use_all_gather = (
-                    all_gather_group is not None
-                    and tensor.numel() % all_gather_size == 0
-                )
-
-                if use_all_gather:
-                    orig_shape = tensor.shape
-                    tensor = tensor.reshape(all_gather_size, -1)[all_gather_rank]
-
-                # We have to use irecv here to make it work for both isend and send.
-                comm_group = metadata_group if tensor.is_cpu else group
-                work = torch.distributed.irecv(
-                    tensor, src=self.ranks[src], group=comm_group
-                )
-                work.wait()
+                use_all_gather = _is_send_allgather_slice(value, all_gather_group)
+                if host_part is not None and key in host_part.cpu_tensors:
+                    tensor = host_part.cpu_tensors[key]
+                else:
+                    tensor = _recv_buffer(value, all_gather_group)
+                    if tensor.numel() == 0:
+                        # Skip broadcasting empty tensors.
+                        tensor_dict[key] = tensor
+                        continue
+                    # We have to use irecv here to make it work for both isend and send.
+                    comm_group = metadata_group if tensor.is_cpu else group
+                    work = torch.distributed.irecv(
+                        tensor, src=self.ranks[src], group=comm_group
+                    )
+                    work.wait()
 
                 if use_all_gather:
                     tensor = all_gather_group.all_gather(tensor, dim=0)
-                    tensor = tensor.reshape(orig_shape)
+                    tensor = tensor.reshape(value.size)
 
                 tensor_dict[key] = tensor
             else:
@@ -2371,25 +2301,7 @@ class GroupCoordinator:
             self.pcie_ipc_comm = None
         # Also before destroy_process_group(): the symmetric workspace is released
         # collectively on cpu_group, after the custom all-reduce drops its views.
-        # Both tune maps can hold the same object, so each object is closed
-        # once. The default ca_comm is separate. Symmetric memory keeps its
-        # own teardown.
-        closed = set()
-        tuned = [
-            comm
-            for stage in (self.tuned_eager, self.tuned_graph)
-            if stage is not None
-            for comm in stage.comms.values()
-        ]
-        for comm in (self.ca_comm, *tuned):
-            if comm is None or id(comm) in closed:
-                continue
-            closed.add(id(comm))
-            if hasattr(comm, "close"):
-                comm.close()
         self.ca_comm = None
-        self.tuned_eager = None
-        self.tuned_graph = None
         if self.cpu_group is not None:
             from sglang.srt.distributed.device_communicators.symm_workspace import (
                 close_group_symm_workspaces,
@@ -2511,6 +2423,7 @@ _ATTN_TP: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
+_LM_HEAD_VP: Optional[GroupCoordinator] = None
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2603,7 +2516,14 @@ def graph_capture(stream=None):
     ):
         with contextlib.ExitStack() as stack:
             seen = {id(_TP), id(_PP)}
-            for group in (_DCP, _ATTN_TP, _SHARED_EXPERTS_TP, _MOE_EP, _MOE_TP):
+            for group in (
+                _DCP,
+                _ATTN_TP,
+                _SHARED_EXPERTS_TP,
+                _MOE_EP,
+                _MOE_TP,
+                _LM_HEAD_VP,
+            ):
                 if group is not None and id(group) not in seen:
                     seen.add(id(group))
                     stack.enter_context(group.graph_capture(context))
@@ -2768,6 +2688,7 @@ def init_distributed_environment(
     moe_a2a_backend: Optional[str] = None,
     recovered_rank: bool = False,
     max_world_size: Optional[int] = None,
+    elastic_mooncake_ep_enabled: bool = False,
 ):
     logger.debug(
         "world_size=%d rank=%d local_rank=%d distributed_init_method=%s backend=%s",
@@ -2824,15 +2745,19 @@ def init_distributed_environment(
             _WORLD_BACKEND_ACTIVE_RANKS = active_ranks
             _WORLD_BACKEND_RANKS = list(range(ar_size))
 
-        # Global TCPStore for NIXL and for the elastic-EP cohort barriers.
-        if moe_a2a_backend == "nixl" or backend == "mooncake":
+        # Global TCPStore for NIXL, elastic Mooncake EP buffers, and elastic-EP
+        # cohort barriers.
+        needs_mooncake_store = backend == "mooncake" or (
+            moe_a2a_backend == "mooncake" and elastic_mooncake_ep_enabled
+        )
+        if moe_a2a_backend == "nixl" or needs_mooncake_store:
             scalable = max_world_size is not None and max_world_size > world_size
             _create_global_tcp_store(
                 rank,
                 world_size,
                 dist_init_addr=distributed_init_method,
                 allow_dynamic_membership=recovered_rank or scalable,
-                required=backend == "mooncake",
+                required=needs_mooncake_store,
             )
 
     # set the local rank
@@ -3134,6 +3059,30 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _LM_HEAD_VP
+    assert _LM_HEAD_VP is None, "lm_head_vp group already initialized"
+    lm_head_vp_size = parallel.lm_head_vp_size
+    if lm_head_vp_size > 1 and lm_head_vp_size == tensor_model_parallel_size:
+        _LM_HEAD_VP = _TP
+    elif lm_head_vp_size > 1 and lm_head_vp_size == attn_tp_size:
+        _LM_HEAD_VP = _ATTN_TP
+    elif lm_head_vp_size > 1:
+        # Contiguous ranks: the size divides TP, so groups never cross PP stages.
+        _LM_HEAD_VP = init_model_parallel_group(
+            [
+                list(range(start, start + lm_head_vp_size))
+                for start in range(0, world_size, lm_head_vp_size)
+            ],
+            get_world_group().local_rank,
+            backend,
+            use_custom_allreduce=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="lm_head_vp",
+            recovered_rank=recovered_rank,
+            rank_offset=rank_offset,
+            max_world_size=max_world_size,
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3306,6 +3255,7 @@ def initialize_model_parallel(
         "attn_cp_group": _ATTN_CP,
         "shared_experts_tp_group": _SHARED_EXPERTS_TP,
         "dcp_group": _DCP,
+        "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
         **{name: group for name, group in built.items() if group is not None}
@@ -3576,11 +3526,15 @@ def get_moe_tensor_parallel_rank():
 def destroy_model_parallel():
     """Set the groups to none and destroy them."""
     from sglang.srt.distributed.bootstrap import reset_parallel_initialised
+    from sglang.srt.distributed.device_communicators.vocab_exchange import (
+        vocab_gather_for,
+    )
     from sglang.srt.platforms import current_platform
     from sglang.srt.runtime_context import get_resources
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
     get_resources().attn_tp_push_comm = None
@@ -3590,7 +3544,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3601,8 +3555,9 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _LM_HEAD_VP,
     )
-    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = None
+    _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
     _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
 
 

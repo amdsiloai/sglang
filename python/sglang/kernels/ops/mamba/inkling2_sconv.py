@@ -18,7 +18,7 @@ _INT_DTYPES = (
     torch.int64,
     torch.int32,
 )
-# CUDA extend batches of at least this many rows use the 2-D tiled kernel.
+# Extend batches of at least this many rows use the 2-D tiled kernel.
 PREFILL_MIN_ROWS = 2048
 
 
@@ -64,6 +64,8 @@ def _sconv_kernel(
     WINDOW: tl.constexpr = False,
     ROUND_BF16: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
+    WindowRows=None,
+    WINDOW_ROWS: tl.constexpr = False,
 ):
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
@@ -72,6 +74,10 @@ def _sconv_kernel(
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     valid = col < D
     seq = row if DECODE else tl.load(Seq + row)
+    if WINDOW_ROWS:
+        window_row = tl.load(WindowRows + seq).to(tl.int64)
+    else:
+        window_row = seq.to(tl.int64)
     bos = row if DECODE else tl.load(Cu + seq)
     slot = tl.load(Indices + seq).to(tl.int64)
     # Every CUDA-graph padding row maps to the reserved slot 0; sharing its state
@@ -136,7 +142,11 @@ def _sconv_kernel(
                 other=0,
             ).to(tl.float32)
             tl.store(
-                Window + seq * SWB + (row - bos) * SWT + (W - 2 - lag) * SWW + col,
+                Window
+                + window_row * SWB
+                + (row - bos) * SWT
+                + (W - 2 - lag) * SWW
+                + col,
                 tl.where(from_x, value, raw_prefix),
                 valid & in_pool,
             )
@@ -200,34 +210,6 @@ def _sconv_kernel(
 
 
 @triton.jit
-def _sconv_prefix(
-    value,
-    Cache,
-    slot,
-    src,
-    bos,
-    col,
-    valid,
-    from_x,
-    has_cache,
-    SC0: tl.constexpr,
-    SC1: tl.constexpr,
-    SC2: tl.constexpr,
-    W: tl.constexpr,
-):
-    """value, with the rows before their request's first token read from the cache."""
-    prefix = tl.load(
-        Cache
-        + slot[:, None] * SC0
-        + (src - bos + W - 1)[:, None] * SC1
-        + col[None, :] * SC2,
-        valid & ~from_x & has_cache[:, None],
-        other=0,
-    ).to(tl.float32)
-    return tl.where(from_x, value, prefix)
-
-
-@triton.jit
 def _sconv_prefill_kernel(
     X,
     Weight,
@@ -253,33 +235,24 @@ def _sconv_prefill_kernel(
     SCALE: tl.constexpr,
     BM: tl.constexpr,
     BN: tl.constexpr,
-    Partial=None,
-    Attention=None,
-    EPILOGUE: tl.constexpr = 0,
-    SKIP_CACHE: tl.constexpr = False,
     USE_PDL: tl.constexpr = False,
 ):
-    """_sconv_kernel for extend batches over (BM rows, BN columns) tiles.
-    SKIP_CACHE (laid out after vLLM's ROCm Inkling2 sconv): a tile with no row among
-    the first W - 1 of its request reads no conv-state cache. EPILOGUE is
-    _sconv_kernel's, summed the same way, stored into Y."""
+    """_sconv_kernel for extend batches over (BM rows, BN columns) tiles."""
     if USE_PDL:
         tl.extra.cuda.gdc_wait()
         tl.extra.cuda.gdc_launch_dependents()
     rows = tl.program_id(0) * BM + tl.arange(0, BM)
     col = tl.program_id(1) * BN + tl.arange(0, BN)
-    row_ok = rows < n_rows
-    valid = row_ok[:, None] & (col < D)[None, :]
+    valid = (rows < n_rows)[:, None] & (col < D)[None, :]
     rows = tl.minimum(rows, n_rows - 1)
     seq = tl.load(Seq + rows)
     bos = tl.load(Cu + seq)
-    if SKIP_CACHE:
-        reads_cache = tl.sum((row_ok & (rows - bos < W - 1)).to(tl.int32), 0) > 0
-    else:
-        slot = tl.load(Indices + seq).to(tl.int64)
-        has_cache = (tl.load(Mask + seq) != 0) & (slot > 0)
+    slot = tl.load(Indices + seq).to(tl.int64)
+    has_cache = (tl.load(Mask + seq) != 0) & (slot > 0)
+    current = tl.load(X + rows[:, None] * SX + col[None, :], valid, other=0).to(
+        tl.float32
+    )
     acc = tl.full((BM, BN), 0, tl.float32)
-    current = tl.full((BM, BN), 0, tl.float32)
     for tap in tl.static_range(W):
         lag = tap if DYNAMIC else W - 1 - tap
         src = rows - lag
@@ -287,23 +260,15 @@ def _sconv_prefill_kernel(
         value = tl.load(
             X + src[:, None] * SX + col[None, :], valid & from_x, other=0
         ).to(tl.float32)
-        if lag == 0:
-            # src == rows >= bos: the row's own input, never a cached one.
-            current = value
-        if SKIP_CACHE:
-            if reads_cache:
-                # Only such tiles load the requests' slots.
-                slot = tl.load(Indices + seq).to(tl.int64)
-                has_cache = (tl.load(Mask + seq) != 0) & (slot > 0)
-                value = _sconv_prefix(
-                    value, Cache, slot, src, bos, col, valid, from_x, has_cache,
-                    SC0, SC1, SC2, W,
-                )  # fmt: skip
-        else:
-            value = _sconv_prefix(
-                value, Cache, slot, src, bos, col, valid, from_x, has_cache,
-                SC0, SC1, SC2, W,
-            )  # fmt: skip
+        prefix = tl.load(
+            Cache
+            + slot[:, None] * SC0
+            + (src - bos + W - 1)[:, None] * SC1
+            + col[None, :] * SC2,
+            valid & ~from_x & has_cache[:, None],
+            other=0,
+        ).to(tl.float32)
+        value = tl.where(from_x, value, prefix)
         if DYNAMIC:
             dyn = tl.load(
                 Dynamic
@@ -330,57 +295,7 @@ def _sconv_prefill_kernel(
     if RESIDUAL:
         acc = acc + current
     acc = acc * SCALE
-    offs = rows[:, None] * D + col[None, :]
-    if EPILOGUE == 0:
-        tl.store(Y + offs, acc, valid)
-    else:
-        y = acc.to(X.dtype.element_ty).to(tl.float32)
-        attention = tl.load(Attention + offs, valid, other=0).to(tl.float32)
-        if EPILOGUE == 1:
-            total = tl.zeros((BM, BN), dtype=tl.float32)
-            total += tl.load(Partial + offs, valid, other=0).to(tl.float32)
-            total += attention
-            total += y
-        else:
-            total = attention + y
-        tl.store(Y + offs, total, valid)
-
-
-# (rows, columns, warps) of _sconv_prefill_kernel's ROCm tiles: swept on MI350X (8K-16K
-# rows of 4608 channels); the CUDA tiles (16 x 128) ran 5x slower there. Narrower rows
-# keep the rows and the columns per warp: for the 128-channel K / V convs at 2K-16K
-# rows, 16 x 128 on 2 warps ran 2.6-3x faster (static) or as fast (dynamic) as
-# 64 x 128 on 8 warps.
-ROCM_PREFILL_TILE = (16, 512, 8)
-# ROCm extend runs the row kernel (_sconv_kernel) while its grid, rows x 256-column
-# blocks, has fewer programs than this: on MI350X the two cross over between 2K and 4K
-# programs, at 4608 channels (~190 rows) and at 128 (2K-4K rows) alike.
-ROCM_PREFILL_MIN_PROGRAMS = 4096
-
-
-def _sconv_prefill(
-    x, weight, dynamic_weights, cache, metadata, output, *,
-    width, head_dim, residual, scale, attention, partial, epilogue,
-):  # fmt: skip
-    if _is_hip:
-        bm, bn, warps = ROCM_PREFILL_TILE
-        narrow = min(bn, triton.next_power_of_2(x.shape[1]))
-        bn, warps = narrow, max(1, warps * narrow // bn)
-        launch = {"num_warps": warps, "SKIP_CACHE": True}
-    else:
-        bm, bn = 16, 128
-        launch = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
-    _sconv_prefill_kernel[(triton.cdiv(x.shape[0], bm), triton.cdiv(x.shape[1], bn))](
-        x, weight, dynamic_weights, cache,
-        metadata["safe_idx"], metadata["cache_mask"], metadata["cu"], metadata["si"],
-        output, x.shape[0],
-        x.stride(0), *weight.stride(), *cache.stride(),
-        x.shape[1], width, head_dim, dynamic_weights is not None, residual, scale,
-        bm, bn,
-        Partial=partial, Attention=attention, EPILOGUE=epilogue,
-        enable_fp_fusion=False,
-        **launch,
-    )  # fmt: skip
+    tl.store(Y + rows[:, None] * D + col[None, :], acc, valid)
 
 
 @cache_once
@@ -421,6 +336,7 @@ def _cuda_sconv(
     attention=None,
     out=None,
     window=None,
+    window_rows=None,
     round_bf16=False,
 ):
     """_sconv_kernel in CUDA; False when an operand layout or dtype is unsupported.
@@ -452,6 +368,7 @@ def _cuda_sconv(
         and weight.dtype in _CUDA_TYPES
         and cache.dtype in _CUDA_TYPES
         and (window is None or window.dtype == cache.dtype)
+        and (window_rows is None or window_rows.dtype == torch.int32)
         and (output is None or output.dtype == torch.bfloat16)
         and (attention is None or attention.dtype in _CUDA_TYPES)
         and (out is None or out.dtype in _CUDA_TYPES)
@@ -516,6 +433,7 @@ def _cuda_sconv(
         ptr(out),
         ptr(window),
         *(window.stride()[:3] if window is not None else (0, 0, 0)),
+        ptr(window_rows),
         d,
         head_dim,
         scale,
@@ -535,53 +453,53 @@ def short_convolution(
     track_mask: torch.Tensor | None = None,
     track_indices: torch.Tensor | None = None,
     window: torch.Tensor | None = None,
-    attention: torch.Tensor | None = None,
-    partial: torch.Tensor | None = None,
+    window_rows: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """With window (MTP verify, [batch, tokens, W - 1, D]), also saves each row's
-    conv window like save_intermediate_conv_windows.
-
-    Extend (no window) runs _sconv_prefill_kernel, bitwise equal to the row kernel:
-    on ROCm from ROCM_PREFILL_MIN_PROGRAMS row-kernel programs, on CUDA from
-    PREFILL_MIN_ROWS rows. With attention (ROCm extend only, on either kernel; its
-    only caller is ShortConvolution with extend_residual), returns the layer's
-    residual update
-    partial + attention + conv as residual_add would, or attention + conv with
-    partial None, instead of conv."""
+    conv window like save_intermediate_conv_windows: at window[window_rows[seq]]
+    (int32), or window[seq] when window_rows is None."""
     dynamic = dynamic_weights is not None
     assert window is None or (not decode and window.stride(-1) == 1)
     width = weight.shape[0] if dynamic else weight.shape[1]
     head_dim = x.shape[1] // dynamic_weights.shape[1] if dynamic else x.shape[1]
     scale = (width * (2 if dynamic else 1) + int(use_residual)) ** -0.5
-    extend = not decode and window is None
-    if _is_hip:
-        programs = x.shape[0] * triton.cdiv(x.shape[1], 256)
-        prefill = extend and programs >= ROCM_PREFILL_MIN_PROGRAMS
-    else:
-        prefill = extend and x.shape[0] >= PREFILL_MIN_ROWS
-    if attention is None:
-        assert partial is None
-        epilogue = 0
-        output = torch.empty_like(x, memory_format=torch.contiguous_format)
-    else:
-        assert _is_hip and extend, "the residual epilogue is ROCm extend only"
-        assert attention.shape == x.shape and attention.is_contiguous()
-        if partial is None:
-            epilogue, dtype = 2, torch.result_type(attention, x)
-        else:
-            assert partial.shape == x.shape and partial.is_contiguous()
-            epilogue, dtype = 1, partial.dtype
-        output = torch.empty(x.shape, dtype=dtype, device=x.device)
+    output = torch.empty_like(x, memory_format=torch.contiguous_format)
     if x.shape[0]:
         assert x.is_cuda and x.stride(-1) == 1
         assert cache.ndim == 3 and cache.shape[1:] == (width - 1, x.shape[1])
         assert (track_mask is None) == (track_indices is None)
-        if prefill:
-            _sconv_prefill(
-                x, weight, dynamic_weights, cache, metadata, output,
-                width=width, head_dim=head_dim, residual=use_residual, scale=scale,
-                attention=attention, partial=partial, epilogue=epilogue,
-            )  # fmt: skip
+        if not decode and window is None and x.shape[0] >= PREFILL_MIN_ROWS:
+            _sconv_prefill_kernel[
+                (triton.cdiv(x.shape[0], 16), triton.cdiv(x.shape[1], 128))
+            ](
+                x,
+                weight,
+                dynamic_weights,
+                cache,
+                metadata["safe_idx"],
+                metadata["cache_mask"],
+                metadata["cu"],
+                metadata["si"],
+                output,
+                x.shape[0],
+                x.stride(0),
+                *weight.stride(),
+                *cache.stride(),
+                x.shape[1],
+                width,
+                head_dim,
+                dynamic,
+                use_residual,
+                scale,
+                16,
+                128,
+                enable_fp_fusion=False,
+                **(
+                    {"USE_PDL": True, "launch_pdl": True}
+                    if is_arch_support_pdl()
+                    else {}
+                ),
+            )
             return output
         if _cuda_sconv(
             x,
@@ -598,6 +516,7 @@ def short_convolution(
             track_mask=track_mask,
             track_indices=track_indices,
             window=window,
+            window_rows=window_rows,
         ):
             return output
         _sconv_kernel[(x.shape[0], triton.cdiv(x.shape[1], 256))](
@@ -609,13 +528,13 @@ def short_convolution(
             metadata["cache_mask"],
             metadata["cu"],
             metadata["si"],
-            output if epilogue == 0 else None,
+            output,
             track_mask,
             track_indices,
             None,
-            partial,
-            attention,
-            output if epilogue else None,
+            None,
+            None,
+            None,
             x.shape[0],
             x.stride(0),
             *weight.stride(),
@@ -629,12 +548,13 @@ def short_convolution(
             use_residual,
             scale,
             256,
-            EPILOGUE=epilogue,
             Window=window,
             SWB=window.stride(0) if window is not None else 0,
             SWT=window.stride(1) if window is not None else 0,
             SWW=window.stride(2) if window is not None else 0,
             WINDOW=window is not None,
+            WindowRows=window_rows,
+            WINDOW_ROWS=window_rows is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )
@@ -654,6 +574,7 @@ def routed_sconv_epilogue(
     track_mask=None,
     track_indices=None,
     window=None,
+    window_rows=None,
     round_bf16=False,
 ):
     """Fusion of the routed-expert combine (unit weights, rounded like
@@ -688,6 +609,7 @@ def routed_sconv_epilogue(
             attention=attention,
             out=out,
             window=window,
+            window_rows=window_rows,
             round_bf16=round_bf16,
         ):
             return out
@@ -728,6 +650,8 @@ def routed_sconv_epilogue(
             SWT=window.stride(1) if window is not None else 0,
             SWW=window.stride(2) if window is not None else 0,
             WINDOW=window is not None,
+            WindowRows=window_rows,
+            WINDOW_ROWS=window_rows is not None,
             enable_fp_fusion=False,
             **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
         )

@@ -321,6 +321,7 @@ class ExecKernel(msgspec.Struct):
         Arg(
             help="Choose the backend for grammar-guided decoding.",
             choices=GRAMMAR_BACKEND_CHOICES,
+            resolvable=True,
         ),
     ] = None
     fp8_gemm_runner_backend: A[
@@ -335,7 +336,7 @@ class ExecKernel(msgspec.Struct):
     fp4_gemm_runner_backend: A[
         str,
         Arg(
-            help="Choose the runner backend for NVFP4 GEMM operations. Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+). ",
+            help="Choose the runner backend for FP4 GEMM operations (NVFP4 on CUDA, Quark MXFP4 dense linear on ROCm). Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, triton on ROCm, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+), 'aiter' (ROCm gfx95 only; AITER CK/ASM MXFP4 GEMM with preshuffled weights, uses AITER's tuned a4w4 GEMM configs), 'triton' (ROCm only; AITER Triton MXFP4 GEMM fallback). ",
             cli_name="--fp4-gemm-backend",
             choices=FP4_GEMM_RUNNER_BACKEND_CHOICES,
             resolvable=True,
@@ -521,8 +522,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fp4_indexer: A[
         bool,
         "Store the DSA indexer keys in MXFP4 and score them with AITER's FP4 MQA-logits kernels "
-        "(Kimi-K3.1 on gfx950 with DCP): the row-group kernel in decode and target verify, the "
-        "prefill kernel over the DCP-gathered keys in prefill.",
+        "(Kimi-K3.1 on gfx950 at DCP1 or with DCP-sharded keys): the row-group kernel in "
+        "decode, target verify and (at DCP1) draft extend v2, the prefill kernel over "
+        "gathered keys in prefill.",
+    ] = False
+    enable_flashindexer: A[
+        bool,
+        "Use FlashIndexer head selection in the DSA indexer: a learned gate keeps the top-8 heads per token on prefill. Needs a checkpoint with the FlashIndexer gate weights (ERNIE 5.5). Default keeps all heads.",
     ] = False
     enable_dsa_fused_indexer: A[
         Optional[bool],
@@ -724,7 +730,7 @@ class ExecMamba(msgspec.Struct):
     # of the same length. Linear-chain (topk <= 1) only.
     enable_linear_replayssm_spec: A[
         bool,
-        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models, linear-chain (--speculative-eagle-topk in {None, 1}) only.",
+        "Enable the ReplaySSM spec-verify: fold-every-commit -- a per-slot raw-input window replaces the recurrent verify's per-draft full-state snapshots. GDN or KDA hybrid linear-attn models and Nemotron-H Mamba2 layers (with --mamba-backend flashinfer), linear-chain (--speculative-eagle-topk in {None, 1}) only.",
     ] = False
 
 
@@ -1324,15 +1330,17 @@ class ExecOffload(msgspec.Struct):
         Arg(
             help="Where the DeepSeek-V4.1 Engram tables live, as JSON: "
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
-            "cpu uses the MemFabric host pool), 'replication' "
+            "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "
             "'timeout_seconds' (default 1800) and 'executor' (mte by default; "
             "aicpu for A5 cross-node URMA). MemFabric assigns ranks and "
             "discovers contributors. Omit 'pool' to use a node-local pool. "
+            "On Ascend A2, 'host_uva': true maps each rank's INT8 shard directly "
+            "with 'placement': 'cpu', 'replication': 'none', and no 'pool'. "
             "See docs/advanced_features/engram.",
             type_parser=json.loads,
         ),

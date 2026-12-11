@@ -13,6 +13,9 @@ from test_npu_flash_mla import mod
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    full_logits_unless_kept,
+)
 from sglang.test.ci.ci_register import register_npu_ci
 
 register_npu_ci(est_time=3, suite="extra-a-test-npu")
@@ -44,6 +47,7 @@ def source_method(path, cls, method, namespace):
 @pytest.fixture
 def backend():
     obj = mod.AscendAttnBackend.__new__(mod.AscendAttnBackend)
+    obj.dspark_dsa_ragged_verify = False
     obj.use_quant_flash_attn = False
     obj.use_paged_mtp = True
     obj.paged_mtp_attention_decode = Mock()
@@ -329,6 +333,7 @@ def test_target_verify_preserves_cpu_path_unless_backend_opts_out(needs_cpu, mir
             "torch": torch,
             "DFlashVerifyInput": SimpleNamespace,
             "CaptureHiddenMode": SimpleNamespace(FULL=0),
+            "full_logits_unless_kept": full_logits_unless_kept,
         },
     )
     fb = batch((127,))
@@ -342,7 +347,13 @@ def test_target_verify_preserves_cpu_path_unless_backend_opts_out(needs_cpu, mir
                 attn_backend=SimpleNamespace(needs_cpu_seq_lens=needs_cpu)
             )
         ),
-        _forward_prepared_verify=Mock(return_value=object()),
+        _forward_prepared_verify=Mock(
+            return_value=SimpleNamespace(
+                logits_output=SimpleNamespace(
+                    next_token_logits=None, next_token_logits_vocab_shard=None
+                )
+            )
+        ),
     )
     kwargs = dict(
         batch=fb,

@@ -140,6 +140,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.preview import (
+    LatentPreviewer,
+    flow_denoised_estimate,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     PipelineStage,
@@ -395,7 +399,6 @@ class DenoisingStage(PipelineStage):
         # Breakable CUDA graph runners, lazily created per (module, quality
         # level); see _maybe_get_bcg_runner for why the level is in the key.
         self._bcg_runners: dict[tuple[int, str], Any] = {}
-        self._sol_beta_states = {}
 
         hidden_size = self.server_args.pipeline_config.dit_config.hidden_size
         num_attention_heads = (
@@ -1849,6 +1852,10 @@ class DenoisingStage(PipelineStage):
             )[0]
             if latents.dtype != latents_dtype and latents.device.type == "mps":
                 latents = latents.to(latents_dtype)
+            if ctx.extra.get("preview_due"):
+                ctx.extra["preview_x0"] = flow_denoised_estimate(
+                    ctx.scheduler, ctx.latents, noise_pred
+                )
             ctx.latents = latents
 
         # 6. Re-apply any model-specific latent constraints after the update.
@@ -1859,6 +1866,23 @@ class DenoisingStage(PipelineStage):
             ctx.latents,
             ctx.z,
         )
+
+    def _send_preview(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        previewer: LatentPreviewer,
+        step_index: int,
+    ) -> None:
+        """Hand the denoised estimate, in decode layout, to the previewer."""
+        latents = ctx.extra.pop("preview_x0", None)
+        if latents is None:
+            # a model-specific step or scheduler: the current latents instead,
+            # copied since a step may update them in place
+            latents = ctx.latents.clone()
+        latents, _ = self._postprocess_sp_latents(batch, latents, None)
+        latents = self.server_args.pipeline_config.post_denoising_loop(latents, batch)
+        previewer.submit(step_index, latents)
 
     def _record_trajectory(
         self,
@@ -2255,6 +2279,7 @@ class DenoisingStage(PipelineStage):
         # below honor this request's is_warmup state. Layer hooks are
         # registered by the residency manager at the use-site.
         use_nvtx = self._apply_nvtx_gate(ctx.is_warmup)
+        previewer = LatentPreviewer.for_request(batch, num_steps=num_timesteps)
 
         with (
             precision_autocast_context(
@@ -2291,9 +2316,15 @@ class DenoisingStage(PipelineStage):
                             t_host,
                             timesteps_cpu,
                         )
+                        preview_due = previewer is not None and previewer.due(
+                            step_index
+                        )
+                        ctx.extra["preview_due"] = preview_due
                         self._run_denoising_step(ctx, step, batch, server_args)
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
+                        if preview_due:
+                            self._send_preview(ctx, batch, previewer, step_index)
 
                         self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
@@ -2363,24 +2394,6 @@ class DenoisingStage(PipelineStage):
         if accepts_var_kwargs:
             return kwargs
         return {k: v for k, v in kwargs.items() if k in param_names}
-
-    def _prepare_sol_beta(
-        self, batch: Req, step: int, device: torch.device, server_args: ServerArgs
-    ) -> torch.Tensor | None:
-        if self.attn_backend.get_enum() != AttentionBackendEnum.AITER_SOL:
-            return None
-        from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_sol_schedule import (
-            prepare_sol_beta,
-        )
-
-        return prepare_sol_beta(
-            states=self._sol_beta_states,
-            step=step,
-            total_steps=batch.num_inference_steps,
-            is_warmup=batch.is_warmup,
-            device=device,
-            config=server_args.attention_backend_config or {},
-        )
 
     def _should_batch_cfg(
         self, current_model, cfg_policy, latent_model_input, server_args, batch
@@ -2490,10 +2503,6 @@ class DenoisingStage(PipelineStage):
             batch, current_guidance_scale
         )
 
-        sol_beta = self._prepare_sol_beta(
-            batch, timestep_index, latent_model_input.device, server_args
-        )
-
         def predict_fn(branch):
             branch.configure_batch(batch)
             with set_forward_context(
@@ -2501,7 +2510,6 @@ class DenoisingStage(PipelineStage):
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
-                sol_beta=sol_beta,
             ):
                 raw = self._predict_noise(
                     current_model=current_model,
@@ -2555,7 +2563,6 @@ class DenoisingStage(PipelineStage):
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
                 quality=batch.sampling_params.quality,
-                sol_beta=sol_beta,
             ):
                 raw = self._predict_noise(
                     current_model=current_model,

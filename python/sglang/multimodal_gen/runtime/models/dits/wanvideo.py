@@ -53,16 +53,12 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     rows_of_one_buffer,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
-from sglang.multimodal_gen.runtime.layers.quantization.aiter_packed_mx import (
-    PackedMXLinearMethod,
-)
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
     ModelOptFp4LinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.mxfp4 import Mxfp4LinearMethod
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     NDRotaryEmbedding,
     RotaryEmbedding,
@@ -130,8 +126,7 @@ class _WanGELUMLP(MLP):
         )
         FUSED_LINEAR_GELU.mark(self, "fc_in")
         self.fuse_bias_gelu_tanh = isinstance(
-            self.fc_in.quant_method,
-            (ModelOptFp4LinearMethod, Mxfp4LinearMethod, PackedMXLinearMethod),
+            self.fc_in.quant_method, ModelOptFp4LinearMethod
         )
         if self.fuse_bias_gelu_tanh:
             NVFP4_BIAS_GELU.mark(self)

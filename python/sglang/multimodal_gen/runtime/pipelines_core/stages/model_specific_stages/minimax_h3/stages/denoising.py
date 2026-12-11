@@ -21,9 +21,6 @@ from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
     disable_cache_on_transformer,
 )
-from sglang.multimodal_gen.runtime.layers.attention.backends.aiter_sol import (
-    AITERSolMetadata,
-)
 from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
     AscendFAMetadata,
     AscendFAMetadataBuilder,
@@ -38,6 +35,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
     is_fsdp_managed_module,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.preview import LatentPreviewer
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import (
     DenoisingStage,
@@ -395,17 +393,6 @@ def _resolve_denoise_model(
             model.eval()
         return model
     return model.to(device).eval()
-
-
-def _sol_attention_metadata(call_kwargs: dict[str, Any]) -> AITERSolMetadata:
-    """Sol-Attn metadata for one DiT forward: its text and audio keys are
-    computed exactly. Built per call because CFG branches pack text of
-    different lengths."""
-    from sglang.multimodal_gen.runtime.models.dits.minimax_h3 import (
-        minimax_h3_text_audio_key_mask,
-    )
-
-    return AITERSolMetadata(exact_kv_tokens=minimax_h3_text_audio_key_mask(call_kwargs))
 
 
 def _build_cube_attn_metadata(
@@ -856,14 +843,6 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             emb,
             include_video_pos=subblock_enabled,
         )
-        if self._transformer_uses_sol_attention():
-            from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_sequence import (
-                minimax_h3_curve_order_target_video,
-            )
-
-            # Sol-Attn pools and routes KV blocks of consecutive rows, which
-            # need spatially compact video tokens.
-            packed = minimax_h3_curve_order_target_video(packed)
         tags = packed["token_tags"]
         tags[packed["text_pos"].view(-1)] = (
             emb["text_token_tags"].view(-1).to(torch.long)
@@ -1017,6 +996,18 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     if not batch.is_warmup:
                         self.step_profile()
 
+                previewer = LatentPreviewer.for_request(
+                    batch,
+                    num_steps=len(sigmas_video) - 1,
+                    component_name="video_vae",
+                )
+
+                def on_denoised(step, target_rows):
+                    if previewer.due(step):
+                        previewer.submit(
+                            step, _target_rows_to_latents(ctx, target_rows.clone())
+                        )
+
                 video_rows, audio_rows = minimax_h3_denoise_loop(
                     model=model,
                     model_forward=partial(
@@ -1045,6 +1036,7 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                     ),
                     rollout_ctx=rollout_ctx,
                     renoise_generator=renoise_generator,
+                    on_denoised=on_denoised if previewer is not None else None,
                 )
                 if rollout_ctx is not None:
                     batch.rollout_trajectory_data = (
@@ -1266,13 +1258,13 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
             attn_metadata = AscendSparseAttentionMetadataBuilder().build(
                 **metadata_kwargs
             )
-        if build_vsa_h3_step_metadata is not None:
-            attn_metadata = build_vsa_h3_step_metadata(step_index)
-        elif attn_metadata is None and self._transformer_uses_sol_attention():
-            attn_metadata = _sol_attention_metadata(call_kwargs)
         with set_forward_context(
             current_timestep=step_index,
-            attn_metadata=attn_metadata,
+            attn_metadata=(
+                build_vsa_h3_step_metadata(step_index)
+                if build_vsa_h3_step_metadata is not None
+                else attn_metadata
+            ),
             forward_batch=batch,
         ):
             if (
@@ -1333,16 +1325,6 @@ class MiniMaxH3DenoisingStage(DenoisingStage):
                 return self._bcg_run(runner, call_kwargs, model)
             finally:
                 live_packed_prompt.reset(token)
-
-    def _transformer_uses_sol_attention(self) -> bool:
-        """Whether the DiT runs Sol-Attn. The DiT resolves its backend on its
-        first forward, so the stage asks the pipeline config instead."""
-        backend = (
-            self.server_args.pipeline_config.resolve_transformer_attention_backend(
-                self.server_args
-            )
-        )
-        return backend is AttentionBackendEnum.AITER_SOL
 
     def verify_input(self, batch: Req, server_args: ServerArgs) -> VerificationResult:
         # The base checks minus batch.generator: H3 seeds its own noise from
@@ -1790,6 +1772,20 @@ def _scale_pdd_initial_noise(
     return initial_video, initial_audio
 
 
+def _target_rows_to_latents(
+    ctx: _FullLoopContext, target_rows: torch.Tensor
+) -> torch.Tensor:
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
+        minimax_h3_unpatchify_video_tokens,
+    )
+
+    return minimax_h3_unpatchify_video_tokens(
+        target_rows,
+        latent_shape=[ctx.latent_t, ctx.latent_h // 2, ctx.latent_w // 2, 24],
+        patch_size=[1, 2, 2],
+    )
+
+
 def _publish_full_loop_outputs(
     ctx: _FullLoopContext,
     *,
@@ -1802,16 +1798,12 @@ def _publish_full_loop_outputs(
 
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.packed_tokens import (
         minimax_h3_unpack_audio_tokens,
-        minimax_h3_unpatchify_video_tokens,
     )
 
-    target_rows = video_rows[positive.video_target_slice]
     # Keep latents on CUDA so decode can reuse them without a device round-trip;
     # decode autocast is enabled only for CUDA inputs.
-    batch.latents = minimax_h3_unpatchify_video_tokens(
-        target_rows,
-        latent_shape=[ctx.latent_t, ctx.latent_h // 2, ctx.latent_w // 2, 24],
-        patch_size=[1, 2, 2],
+    batch.latents = _target_rows_to_latents(
+        ctx, video_rows[positive.video_target_slice]
     )
     audio_target_rows = audio_rows[positive.audio_target_slice]
     batch.audio_latents = minimax_h3_unpack_audio_tokens(

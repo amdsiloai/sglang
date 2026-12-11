@@ -24,10 +24,7 @@ from safetensors.torch import load_file
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
-from sglang.kernels.ops.attention.fla.layernorm_gated import (
-    _layer_norm_fwd,
-    quant_heads_num_warps,
-)
+from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
     qwen3_5_gdn_prefill_projection_views,
@@ -170,7 +167,7 @@ _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
 _is_hip = is_hip()
 _QWEN3_5_MOE_TEXT_MODEL_TYPES = ("qwen3_5_moe_text", "qwen4_exp_text")
-# qwen4_exp shares these classes; on ROCm it packs only the Quark FP8 projections.
+# qwen4_exp shares these classes; on ROCm the FP8 allowlist also covers BF16 in_proj packing.
 _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
@@ -180,6 +177,10 @@ _use_aiter = use_aiter()
 if _use_aiter:
     from aiter.tuned_gemm import tgemm
 
+    from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
+        rowmajor_gemm,
+        rowmajor_gemm_applies,
+    )
     from sglang.kernels.ops.gemm.smallm_fp8_gfx950 import (
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
@@ -303,10 +304,6 @@ if _is_npu:
     )
 
 
-# A producer quantizes for its linear when the forward has at most this many tokens, whatever its mode.
-_FP8_TUPLE_MAX_TOKENS = 256
-
-
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     quant_method = getattr(linear, "quant_method", None)
     return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
@@ -315,31 +312,19 @@ def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     )
 
 
-def _fp8_tuple_input(linear: nn.Module, num_tokens: int, dtype: torch.dtype) -> bool:
-    """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair: the one apply_fp8_linear's own
-    per-token quant of the producer's BF16 output gives it, for at most ``_FP8_TUPLE_MAX_TOKENS`` tokens."""
+def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
+    """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
     scheme = getattr(linear, "scheme", None)
     return (
         _use_aiter
-        # gfx950: the producers quantize to e4m3fn and the launch shapes are checked there
-        and _is_gfx95
-        and 0 < num_tokens <= _FP8_TUPLE_MAX_TOKENS
-        # the GEMM returns BF16
-        and dtype == torch.bfloat16
+        and num_tokens > 0
         and type(scheme).__name__ == "QuarkW8A8Fp8"
         and scheme.per_token
         and scheme.weight_qscheme == "per_channel"
-        # None: an output width the GEMM cannot take, served dequantized
-        and linear.weight_scale is not None
+        and smallm_fp8_gemm_config(num_tokens, *linear.weight.shape[::-1]) is not None
         and not torch.compiler.is_compiling()
         and not get_forward().sp_active
-    )
-
-
-def _smallm_fp8_gemm_takes(linear: nn.Module, num_tokens: int) -> bool:
-    return (
-        smallm_fp8_gemm_enabled()
-        and smallm_fp8_gemm_config(num_tokens, *linear.weight.shape[::-1]) is not None
+        and smallm_fp8_gemm_enabled()
     )
 
 
@@ -538,7 +523,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        # A BF16 checkpoint keeps BF16 projections: RL weight sync reloads them
+        # and compares log-probs with a BF16 trainer.
+        if (
+            _gdn_online_mxfp4
+            and quant_config is not None
+            and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
                 AiterMxfp4OnlineLinearMethod,
             )
@@ -773,11 +764,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
         if _use_aiter and self._finalize_fused_fp8_in_proj():
             return
-        if (
-            _use_aiter
-            and self.config.model_type not in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
-        ):
-            return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
             and isinstance(ba.quant_method, UnquantizedLinearMethod)
@@ -908,9 +894,14 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                             fused_out[:, split : split + self._fused_in_proj_ba_width],
                         )
                 else:
-                    fused_out = tgemm.mm(
-                        x, self._fused_in_proj_weight, None, otype=x.dtype
-                    )
+                    if _is_gfx95 and rowmajor_gemm_applies(
+                        x, self._fused_in_proj_weight
+                    ):
+                        fused_out = rowmajor_gemm(x, self._fused_in_proj_weight)
+                    else:
+                        fused_out = tgemm.mm(
+                            x, self._fused_in_proj_weight, None, otype=x.dtype
+                        )
                     return (
                         fused_out[:, : self._fused_in_proj_qkvz_width],
                         fused_out[:, self._fused_in_proj_qkvz_width :],
@@ -1116,16 +1107,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if (
-            not use_strided_prefill_z
-            and _fp8_tuple_input(self.out_proj, len(z) // nv, z.dtype)
-            # without a launch that rounds as the unfused one does, the norm and the quant stay two
-            # launches; the small-M GEMM's shapes keep the launch they always had
-            and (
-                quant_heads_num_warps(len(z), z.shape[-1], nv, z.device) is not None
-                or _smallm_fp8_gemm_takes(self.out_proj, len(z) // nv)
-            )
-        ):
+        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,
@@ -1667,7 +1649,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
-            if _fp8_tuple_input(self.o_proj, attn_output.shape[0], attn_output.dtype):
+            if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
             elif not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
@@ -1738,6 +1720,10 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
+
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or "mtp" in name
 
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -2053,9 +2039,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2245,9 +2229,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2425,6 +2407,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2518,9 +2503,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         bare_backbone = False
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2645,6 +2628,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2814,9 +2800,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -3038,8 +3022,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
 
 def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
-    """Why this Qwen3.5 checkpoint cannot fuse its shared expert, or None.
-    ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
+    """ROCm MXFP4 and CuTe DSL all-reduce fusion need a standalone shared expert.
     Accepts either the entry config or its text config."""
     text_config = getattr(hf_config, "text_config", hf_config)
     if not _qwen3_5_is_moe(text_config):

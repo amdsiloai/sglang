@@ -72,15 +72,29 @@ def rocm_overrides(
 ) -> bool:
     """The other MiniMax-M3 checkpoints on ROCm: the M3.1 Quark export's gfx950 defaults.
     Returns whether custom all-reduce stays on: on gfx950, quark_mxfp4 and the M3.1 Quark
-    export are measured faster with it at equal accuracy; MXFP8 is not."""
+    export are measured faster with it at equal accuracy; MXFP8 is not. On gfx942 the
+    M3.1 Quark export is measured faster with it too, at an attention TP within its KV
+    heads; past that it keeps NCCL as before."""
     gfx950 = get_platform().is_gfx95
     m31_quark = gfx950 and quantization == "quark" and is_m31_quark_export(hf_config)
     if m31_quark:
         _m31_quark_gfx950_overrides(cfg, overrides)
     keeps_custom_all_reduce = m31_quark or (gfx950 and quantization == "quark_mxfp4")
     if keeps_custom_all_reduce:
-        _require_attention_tp_within_kv_heads(
-            cfg, hf_config, allow_kv_replication=m31_quark
+        _require_attention_tp_within_kv_heads(cfg, hf_config)
+    elif (
+        get_platform().is_gfx942
+        and quantization == "quark"
+        and is_m31_quark_export(hf_config)
+    ):
+        kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
+        keeps_custom_all_reduce = (
+            derive_attn_tp_size(
+                tp_size=cfg.tp_size,
+                attn_cp_size=cfg.attn_cp_size,
+                attn_dp_size=cfg.attn_dp_size,
+            )
+            <= kv_heads
         )
     return keeps_custom_all_reduce
 
@@ -158,21 +172,18 @@ def _m31_gfx950_all_reduce(cfg: Any) -> None:
         os.environ.setdefault("AITER_CUSTOM_AR_MAX_SIZE", "2516582")
 
 
-def _require_attention_tp_within_kv_heads(
-    cfg: Any, hf_config: Any, *, allow_kv_replication: bool
-) -> None:
-    # KV and index heads replicate past one per rank; only M3.1 Quark has run that way
+def _require_attention_tp_within_kv_heads(cfg: Any, hf_config: Any) -> None:
+    # on ROCm, past one KV / index head per rank the server returns NUL bytes
     kv_heads = getattr(hf_config, "text_config", hf_config).num_key_value_heads
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
         attn_dp_size=cfg.attn_dp_size,
     )
-    if attn_tp <= kv_heads or (allow_kv_replication and attn_tp % kv_heads == 0):
-        return
-    raise ValueError(
-        f"M3.1 attention TP is {attn_tp} but the model has {kv_heads} KV heads, and "
-        "replicating them is allowed only for the M3.1 Quark export, at a multiple "
-        f"of {kv_heads}. Use --tp-size {kv_heads} or fewer, or divide the attention "
-        f"TP with --attn-dp-size {cfg.tp_size // kv_heads}."
-    )
+    if attn_tp > kv_heads:
+        raise ValueError(
+            f"M3.1 attention TP is {attn_tp} but the model has {kv_heads} KV "
+            "heads, which are not replicated: every request would return "
+            f"garbage. Use --tp-size {kv_heads} or fewer, or divide the attention "
+            f"TP with --attn-dp-size {cfg.tp_size // kv_heads}."
+        )

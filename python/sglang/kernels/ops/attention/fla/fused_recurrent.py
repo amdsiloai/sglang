@@ -10,6 +10,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_cuda
 
 
@@ -518,6 +519,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
+def _kda_packed_decode_value_tile(initial_state: torch.Tensor) -> int:
+    """V rows each program of the packed KDA decode updates."""
+    # With an FP32 state on SM90 and SM10x, 8-row tiles launch 4x the programs
+    # of BV = 32 and take 8-40% less kernel time on H20 and 1-25% on B300 at
+    # 8-64 heads, batch 1-256. Output and state are bit-identical to BV = 32.
+    # BF16 states keep BV = 32; not measured.
+    if (
+        is_cuda()
+        and initial_state.dtype == torch.float32
+        and torch.cuda.get_device_capability(initial_state.device)[0] in (9, 10)
+    ):
+        return 8
+    return 32
+
+
 def fused_recurrent_kda_packed_decode(
     mixed_qkv: torch.Tensor,
     a: torch.Tensor,
@@ -664,7 +680,12 @@ def fused_recurrent_kda_packed_decode(
     # (reduction order); small batches keep triton (launch-bound anyway).
     # Safe-gate layers stay on triton: at GLM-5.3-Flash's 8-32 heads per rank it
     # is faster than the row-streaming kernel at every batch on H200 and B200.
-    if use_qk_l2norm_in_kernel and lower_bound is None:
+    # It only engages from a batch size up, so batch-invariant mode keeps triton.
+    if (
+        use_qk_l2norm_in_kernel
+        and lower_bound is None
+        and not is_batch_invariant_mode_enabled()
+    ):
         from sglang.kernels.ops.attention import kda_packed_decode as kda_decode_cuda
 
         if kda_decode_cuda.covered(
@@ -698,7 +719,7 @@ def fused_recurrent_kda_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
     num_stages = 3
     num_warps = 1
 

@@ -57,6 +57,11 @@ class HybridAttnBackend(AttentionBackend):
     def window_capacity_children(self) -> list:
         return [self.prefill_backend, self.decode_backend]
 
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self._select_backend(forward_mode).requires_eager_metadata_for(
+            forward_mode
+        )
+
     def resolve(self, forward_mode: ForwardMode) -> AttentionBackend:
         return self._select_backend(forward_mode).resolve(forward_mode)
 
@@ -64,6 +69,13 @@ class HybridAttnBackend(AttentionBackend):
     def supports_ragged_verify_graph(self) -> bool:
         # Ragged verify is TARGET_VERIFY-only; delegate to its executor.
         return self.target_verify_backend().supports_ragged_verify_graph
+
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return (
+            self.decode_backend.requires_eager_metadata
+            or self.target_verify_backend().requires_eager_metadata
+        )
 
     def target_verify_backend(self) -> AttentionBackend:
         """The backend that runs target verify: the decode backend when
