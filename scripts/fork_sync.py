@@ -56,7 +56,7 @@ BODY_FALLBACK = CONFIG.get("body_fallback", True)
 INCLUDE_DRAFTS = CONFIG.get("include_drafts", True)
 # Files where a conflict is settled by keeping both sides' lines (git merge-file --union).
 UNION_PATHS = set(CONFIG.get("union_paths", []))
-PR_FIELDS = "number,title,body,files,latestReviews,isDraft,baseRefName,headRefName,isCrossRepository"
+PR_FIELDS = "number,title,body,files,latestReviews,reviewDecision,isDraft,baseRefName,headRefName,isCrossRepository"
 
 
 def git(*args, check=True, input=None):
@@ -109,7 +109,14 @@ def classify(pr):
 
 
 def approved(pr):
-    return any(r.get("state") == "APPROVED" for r in pr.get("latestReviews") or [])
+    """GitHub's own verdict where the repository requires reviews (reviewDecision). Where it
+    gives none (no required reviews on that base branch), at least one approving and no
+    change-requesting latest review."""
+    decision = pr.get("reviewDecision") or ""
+    if decision:
+        return decision == "APPROVED"
+    states = [r.get("state") for r in pr.get("latestReviews") or []]
+    return "APPROVED" in states and "CHANGES_REQUESTED" not in states
 
 
 def gh_pr_list(*args):
