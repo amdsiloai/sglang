@@ -77,19 +77,6 @@ if _is_sail:
 # fused_flatten_fp8_group_quant) are called with in the ROCm forward methods.
 GFX95_FUSED_FP8_GROUP_SIZE = 128
 
-# Fp8LinearMethod registers block scales as `weight_scale_inv` and per-tensor
-# scales as `weight_scale`; other quant paths use `weight_scale` for blocks too.
-_FP8_WEIGHT_SCALE_NAMES = ("weight_scale", "weight_scale_inv")
-
-
-def _has_fp8_weight_scale(proj: torch.nn.Module) -> bool:
-    """Whether a weight scale has been materialized under either known name.
-
-    Callers use this to tell "not quantized / not loaded yet" apart from
-    "loaded, but not a layout the fused kernels accept".
-    """
-    return any(getattr(proj, n, None) is not None for n in _FP8_WEIGHT_SCALE_NAMES)
-
 
 def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     """Whether proj is block-scale fp8 with 128-wide K blocks, the only layout the
@@ -97,10 +84,8 @@ def _is_block_scale_fp8(proj: torch.nn.Module) -> bool:
     `weight_scale_inv` and must use [128, 128] blocks; other quant methods keep it
     as `weight_scale`. Per-channel ([N, 1]) and MXFP8 ([1, 32] blocks) scales are
     rejected."""
-    if not hasattr(proj, "weight") or proj.weight.dtype != torch.float8_e4m3fn:
-        return False
-    weight = proj.weight
-    if weight.dim() != 2:
+    weight = getattr(proj, "weight", None)
+    if weight is None or weight.dtype != torch.float8_e4m3fn or weight.dim() != 2:
         return False
     weight_scale = getattr(proj, "weight_scale_inv", None)
     if weight_scale is not None:

@@ -14,7 +14,8 @@ Even channel counts up to 2048. CUDA only.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import functools
+from typing import TYPE_CHECKING, Callable, Iterable
 
 import torch
 
@@ -56,6 +57,22 @@ def _jit_module(vec: int, lanes: int, units: int, has_bias: bool) -> Module:
     )
 
 
+def channel_rmsnorm_silu_nhwc_builders(
+    sites: Iterable[tuple[int, bool]],
+) -> list[Callable[[], Module]]:
+    """One module factory per distinct specialization among ``(channels, has_bias)`` sites.
+
+    A decoder reaches several channel widths and each is a build of its own on
+    first use; hand these to ``parallel_compile`` to build them together.
+    """
+    keys = {
+        (*_specialization(channels), has_bias)
+        for channels, has_bias in sites
+        if channels % 2 == 0 and 0 < channels <= _MAX_CHANNELS
+    }
+    return [functools.partial(_jit_module, *key) for key in sorted(keys)]
+
+
 def _channel_last_dims(x: torch.Tensor) -> tuple[int, ...]:
     return (0, *range(2, x.ndim), 1)
 
@@ -66,14 +83,6 @@ def is_channels_last_dense(x: torch.Tensor) -> bool:
         x.ndim in (4, 5)
         and x.stride(1) == 1
         and x.permute(*_channel_last_dims(x)).is_contiguous()
-    )
-
-
-def has_same_layout(y: torch.Tensor, h: torch.Tensor) -> bool:
-    # strides of size-1 dims are arbitrary (a squeezed frame dim differs between
-    # a permuted view and a fresh tensor) and do not change the element order
-    return all(
-        hs == ys for size, hs, ys in zip(y.shape, h.stride(), y.stride()) if size > 1
     )
 
 
@@ -141,5 +150,6 @@ def channel_rmsnorm_silu_nhwc(
 __all__ = [
     "can_use_channel_rmsnorm_silu_nhwc",
     "channel_rmsnorm_silu_nhwc",
+    "channel_rmsnorm_silu_nhwc_builders",
     "is_channels_last_dense",
 ]

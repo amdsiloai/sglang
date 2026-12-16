@@ -1010,7 +1010,8 @@ class ExecMoe(msgspec.Struct):
             "ascend_ops",
             "pplx",
             "flashinfer_megamoe",
-        ],
+        ]
+        | None,
         Arg(
             help="Choose the backend for MoE A2A. 'flashinfer_nvlink_one_sided' is "
             "FlashInfer's NVLink one-sided all-to-all.",
@@ -1030,8 +1031,9 @@ class ExecMoe(msgspec.Struct):
                 "flashinfer_megamoe",
             ],
             resolvable=True,
+            fallback="none",
         ),
-    ] = "none"
+    ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
         "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
@@ -1340,7 +1342,7 @@ class ExecOffload(msgspec.Struct):
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "

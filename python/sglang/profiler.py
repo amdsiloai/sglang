@@ -30,6 +30,7 @@ def run_profile(
     profile_prefix: Optional[str] = None,
     start_step: Optional[int] = None,
     admin_api_key: Optional[str] = None,
+    detailed_annotations: bool = False,
 ) -> str:
     if output_dir is None:
         output_dir = PROFILER_DIR
@@ -64,6 +65,8 @@ def run_profile(
     }
     if start_step is not None:
         json_data["start_step"] = str(start_step)
+    if detailed_annotations:
+        json_data["detailed_annotations"] = True
 
     response = requests.post(
         url=url + "/start_profile",
@@ -128,6 +131,12 @@ if __name__ == "__main__":
         help="Whether to profile memory usage (https://pytorch.org/memory_viz)",
     )
     parser.add_argument(
+        "--rocprof",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Whether to trigger ROCm rocprofv3 --selected-regions via roctxProfilerResume/Pause",
+    )
+    parser.add_argument(
         "--rpd",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -154,6 +163,8 @@ if __name__ == "__main__":
         activities.append("GPU")
     if args.mem:
         activities.append("MEM")
+    if args.rocprof:
+        activities.append("ROCPROF")
     if args.rpd:
         activities.append("RPD")
 

@@ -54,7 +54,9 @@ class TestLTX2DiffusionDecoderTileAssign(CustomTestCase):
         volumes = [4, 2, 6]
         owners = _assign_tiles_lpt(volumes, 8)
         # Largest tiles land on distinct least-loaded ranks; no tile is dropped.
-        self.assertEqual(sorted(self._loads(volumes, owners, 8), reverse=True)[:3], [6, 4, 2])
+        self.assertEqual(
+            sorted(self._loads(volumes, owners, 8), reverse=True)[:3], [6, 4, 2]
+        )
         self.assertEqual(len(owners), 3)
 
 

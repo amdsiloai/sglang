@@ -17,7 +17,9 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, 
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.allocator.hisparse import HiSparseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import (
+    PageInterleavePoolAllocator,
     new_chain_rotation_base,
     page_interleave_shard_size,
 )
@@ -166,10 +168,14 @@ class StaticKVStorage:
     def bind_free_fence(self, forward_stream) -> None:
         """Make the frees of rows the forward launched last may still read wait
         for the work queued on ``forward_stream``: rows a window no longer
-        reads, and a request's rows the prefix tree replaced by its own copy.
-        A scheduler that runs ahead of its forwards with no write-after-read
-        barrier frees them while that forward runs."""
-        self._free_fence = forward_stream
+        reads, a request's rows the prefix tree replaced by its own copy, and
+        the window rows a prefix-tree recovery moves to other tokens. A
+        scheduler that runs ahead of its forwards with no write-after-read
+        barrier frees them while that forward runs. Only pools with a window
+        pool are fenced: there the freed rows' window mapping is rewritten on
+        the scheduler's stream, which the forward reads for its window writes."""
+        if self._allocator.window_pool_names():
+            self._free_fence = forward_stream
 
     def bind_shape(self, shape: StaticPoolShape) -> None:
         """Describe the static pools for their usage and prefix-tree slots.
@@ -585,15 +591,32 @@ class StaticKVStorage:
     def release_taken(self, sub_pool: str, ids: torch.Tensor) -> None:
         self._band(sub_pool).free(ids)
 
-    def free_units(self, sub_pool: str, ids: torch.Tensor) -> None:
+    def free_units(
+        self, sub_pool: str, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
+        # ``rotation_base``: the first page's rotation phase under logical-page
+        # KV sharding; only the page-interleaved pool frees by it.
         if sub_pool == _WINDOW:
+            # The prefix tree evicts window rows that a chunk still in flight may read.
+            self._wait_for_forward(ids)
             self._allocator.free_swa_segment(ids, start_pos=0)
+        elif rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
         else:
             self._band(sub_pool).free_segment(ids, start_pos=0)
 
-    def free_token_rows(self, ids: torch.Tensor) -> None:
+    def free_token_rows(
+        self, ids: torch.Tensor, *, rotation_base: Optional[int] = None
+    ) -> None:
         self._wait_for_forward(ids)
-        self._allocator.free_segment(ids, start_pos=0)
+        if rotation_base is not None and isinstance(
+            self._allocator, PageInterleavePoolAllocator
+        ):
+            self._allocator.free_segment(ids, start_pos=0, rotation_base=rotation_base)
+        else:
+            self._allocator.free_segment(ids, start_pos=0)
 
     def free_owner_rows(self, ids: torch.Tensor) -> None:
         self._allocator.free_full_segment(ids, start_pos=0)
@@ -613,6 +636,8 @@ class StaticKVStorage:
     ) -> torch.Tensor:
         # The static window is reached through a token -> window row mapping:
         # point the kept ids at the incoming rows and clear the incoming ids.
+        # The launched forward may still resolve its window writes through it.
+        self._wait_for_forward(incoming_ids)
         window_ids = self.window_ids(sub_pool, incoming_ids)
         self._allocator.clear_full_to_swa_mapping(incoming_ids)
         self._allocator.set_full_to_swa_mapping(kept_ids, window_ids)
@@ -749,11 +774,16 @@ class StaticKVStorage:
                 ),
             ]
         else:
+            # Admission also checks the hot pool; occupancy counts logical KV.
+            is_hisparse = isinstance(allocator, HiSparseTokenToKVPoolAllocator)
+            token_allocator = (
+                allocator.logical_attn_allocator if is_hisparse else allocator
+            )
             # A state model's token capacity is what its requests can schedule.
             capacity = (
-                self.requests.schedulable_token_capacity(allocator.size)
+                self.requests.schedulable_token_capacity(token_allocator.size)
                 if shape.has_state
-                else shape.token_capacity
+                else (token_allocator.size if is_hisparse else shape.token_capacity)
             )
             usage = [
                 SubPoolUsage(
@@ -761,7 +791,7 @@ class StaticKVStorage:
                     metrics="full",
                     label="full",
                     capacity=capacity,
-                    available=allocator.available_size(),
+                    available=token_allocator.available_size(),
                 )
             ]
         if shape.has_state:
@@ -1216,37 +1246,44 @@ def _static_state_entries(
             )
             # Hybrid DSA pools keep their index cache and kpool tail in the
             # full-attention sub-pool rather than in the Mamba state above.
-            # Ascend registers index-K alongside K/V in its KV entry groups.
-            # Registering it again as DSA state gives split ranks a different
-            # state schema from decode (including ranks owning no layers).
-            if getattr(token_to_kv_pool, "use_dsa", False) and not isinstance(
-                token_to_kv_pool.full_kv_pool, NPUMLATokenToKVPool
-            ):
+            if getattr(token_to_kv_pool, "use_dsa", False):
                 dsa_pool = token_to_kv_pool.full_kv_pool
-                dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    dsa_pool.get_compress_tail_buf_infos()
-                )
-                # The draft's index cache and tail follow the target's in the
-                # same components, as in the plain DSA branch below.
-                if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
-                    draft_ptrs, draft_lens, draft_item_lens = (
-                        draft_token_to_kv_pool.get_state_buf_infos()
+                if isinstance(dsa_pool, NPUMLATokenToKVPool):
+                    from sglang.srt.hardware_backend.npu.disaggregation import (
+                        register_npu_indexer_state,
                     )
-                    dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
-                    dsa_lens = list(dsa_lens) + list(draft_lens)
-                    dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
-                    draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
-                        draft_token_to_kv_pool.get_compress_tail_buf_infos()
+
+                    register_npu_indexer_state(
+                        add,
+                        dsa_pool,
+                        draft_token_to_kv_pool,
+                        total_kv_layers,
                     )
-                    tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
-                    tail_lens = list(tail_lens) + list(draft_tail_lens)
-                    tail_item_lens = list(tail_item_lens) + list(draft_tail_item_lens)
-                # NPU includes index buffers in its main KV entries.
-                if not isinstance(dsa_pool, NPUMLATokenToKVPool):
+                else:
+                    dsa_ptrs, dsa_lens, dsa_item_lens = dsa_pool.get_state_buf_infos()
+                    tail_ptrs, tail_lens, tail_item_lens = (
+                        dsa_pool.get_compress_tail_buf_infos()
+                    )
+                    # The draft's index cache and tail follow the target's in the
+                    # same components, as in the plain DSA branch below.
+                    if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
+                        draft_ptrs, draft_lens, draft_item_lens = (
+                            draft_token_to_kv_pool.get_state_buf_infos()
+                        )
+                        dsa_ptrs = list(dsa_ptrs) + list(draft_ptrs)
+                        dsa_lens = list(dsa_lens) + list(draft_lens)
+                        dsa_item_lens = list(dsa_item_lens) + list(draft_item_lens)
+                        draft_tail_ptrs, draft_tail_lens, draft_tail_item_lens = (
+                            draft_token_to_kv_pool.get_compress_tail_buf_infos()
+                        )
+                        tail_ptrs = list(tail_ptrs) + list(draft_tail_ptrs)
+                        tail_lens = list(tail_lens) + list(draft_tail_lens)
+                        tail_item_lens = list(tail_item_lens) + list(
+                            draft_tail_item_lens
+                        )
                     add(StateType.DSA, dsa_ptrs, dsa_lens, dsa_item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+                    if tail_ptrs:
+                        add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
             if isinstance(token_to_kv_pool, QSATokenToKVPool):
                 qsa_ptrs, qsa_lens, qsa_item_lens = (
                     token_to_kv_pool.get_qsa_pending_state_buf_infos()
@@ -1302,12 +1339,18 @@ def _static_state_entries(
                     compressed_item_lens,
                     layer_ids=compressed_layer_ids,
                 )
-        elif isinstance(token_to_kv_pool, (DSATokenToKVPool, NPUMLATokenToKVPool)):
-            tail_ptrs, tail_lens, tail_item_lens = [], [], []
-            if isinstance(token_to_kv_pool, DSATokenToKVPool):
-                tail_ptrs, tail_lens, tail_item_lens = (
-                    token_to_kv_pool.get_compress_tail_buf_infos()
-                )
+        elif isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
+            from sglang.srt.hardware_backend.npu.disaggregation import (
+                register_npu_indexer_state,
+            )
+
+            register_npu_indexer_state(
+                add, token_to_kv_pool, draft_token_to_kv_pool, total_kv_layers
+            )
+        elif isinstance(token_to_kv_pool, DSATokenToKVPool):
+            tail_ptrs, tail_lens, tail_item_lens = (
+                token_to_kv_pool.get_compress_tail_buf_infos()
+            )
             if draft_token_to_kv_pool is not None and isinstance(
                 draft_token_to_kv_pool, DSATokenToKVPool
             ):
@@ -1325,12 +1368,9 @@ def _static_state_entries(
                 tail_ptrs = tail_ptrs + draft_tail_ptrs
                 tail_lens = tail_lens + draft_tail_lens
                 tail_item_lens = tail_item_lens + draft_tail_item_lens
-            # An NPU MLA pool sends its index and tail with the KV (PD reads
-            # its buffer groups from the pool), so it adds no state entry.
-            if not isinstance(token_to_kv_pool, NPUMLATokenToKVPool):
-                add(StateType.DSA, data_ptrs, data_lens, item_lens)
-                if tail_ptrs:
-                    add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
+            add(StateType.DSA, data_ptrs, data_lens, item_lens)
+            if tail_ptrs:
+                add(StateType.DSA_TAIL, tail_ptrs, tail_lens, tail_item_lens)
 
     if is_npu() and _is_dsv4_npu(token_to_kv_pool):
         # Register unconditionally: under layer split a rank may own no

@@ -50,6 +50,20 @@ def _attention_is_tensor_parallel(cfg) -> bool:
     return attn_tp_size > 1
 
 
+def _warn_dp_breakable_prefill_on_hip(cfg) -> None:
+    if (
+        get_platform().is_hip
+        and attn_dp_enabled_of(cfg)
+        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+    ):
+        logger.warning(
+            "DP attention with --cuda-graph-backend-prefill breakable pads every "
+            "DP rank to one shared prefill graph bucket; on ROCm this can be "
+            "slower than eager prefill for long inputs. Use "
+            "--cuda-graph-backend-prefill disabled if prefill throughput matters."
+        )
+
+
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -90,20 +104,18 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
         config = dataclasses.replace(config, pool=config.pool or EngramPoolConfig())
     if config.lookup == EngramLookup.PEER_READ and not get_platform().is_cuda:
         raise ValueError("--engram-config: lookup 'peer_read' needs CUDA.")
-    if config.lookup == EngramLookup.ALL_GATHER and not get_platform().is_hip:
-        raise ValueError("--engram-config: lookup 'all_gather' needs ROCm.")
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
         cfg.attn_dp_size <= 1 or not get_platform().is_cuda
     ):
         raise ValueError(
             f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
         )
-    if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
+    if config.lookup == EngramLookup.ALL_TO_ALL:
         text_config = model_config_of(server_args).hf_text_config
         columns = text_config.engram_n_heads * (text_config.engram_max_ngram_size - 1)
         if cols_per_rank(columns, cfg.tp_size) is None:
             raise ValueError(
-                f"--engram-config: lookup {config.lookup!r} needs the {columns} hash "
+                f"--engram-config: lookup 'all_to_all' needs the {columns} hash "
                 f"columns to divide over --tp-size {cfg.tp_size}."
             )
     # CUDA host tables open one mapping through /proc within a TP group.
@@ -445,6 +457,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
+    _warn_dp_breakable_prefill_on_hip(cfg)
     incompatible = (
         (
             "prefill CP with the prefill CUDA graph",

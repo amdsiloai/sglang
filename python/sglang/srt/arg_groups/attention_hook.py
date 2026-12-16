@@ -248,34 +248,6 @@ def handle_attention_backend_compatibility(server_args: Any):
 
     run_post_process_pass(server_args, _fa4_page_constraint)
 
-    # AMD platforms backends
-    if resolved_view(server_args).attention_backend == "aiter":
-        if model_config.context_len > 8192:
-            # Check whether the operator supplied a memory fraction using
-            # the raw input snapshot; resolution may have filled the value in.
-            explicit_mem_fraction = (
-                getattr(server_args, "_raw_input", None) or {}
-            ).get("mem_fraction_static") is not None
-            if (
-                explicit_mem_fraction
-                and envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get()
-            ):
-                logger.warning(
-                    "attention_backend=aiter with context_len=%d (>8192) normally "
-                    "scales mem_fraction_static by 0.85 to reserve non-static "
-                    "workspace, but SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION is set, "
-                    "so mem_fraction_static=%.3f is used as-is. Ensure enough memory "
-                    "is left for attention workspace and CUDA graphs.",
-                    model_config.context_len,
-                    cfg.mem_fraction_static,
-                )
-            else:
-                declare_resolution(
-                    server_args,
-                    "_handle_attention_backend_compatibility",
-                    mem_fraction_static=cfg.mem_fraction_static * 0.85,
-                )
-
     # Other platforms backends
     run_post_process_pass(server_args, _attention_backend_platform_fallbacks)
 
@@ -734,6 +706,30 @@ def handle_multi_item_scoring(server_args: Any):
     )
 
 
+def deterministic_inference_requested(cfg) -> bool:
+    """Whether deterministic inference is on once handle_deterministic_inference
+    has run. Model hooks run before it, so they ask this, not the flag alone."""
+    return cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+
+
+def pin_deterministic_kda_verify_backend(server_args: Any, hook: str) -> bool:
+    """Deterministic speculative decoding verifies KDA on triton when no verify
+    backend is set: check_deterministic_kda refuses the others. True if it pinned."""
+    cfg = resolving_view(server_args)
+    if (
+        cfg.speculative_algorithm is None
+        or cfg.linear_attn_verify_backend is not None
+        or not deterministic_inference_requested(cfg)
+    ):
+        return False
+    declare_resolution(server_args, hook, linear_attn_verify_backend="triton")
+    logger.info(
+        "Speculative decoding with deterministic inference: pinning "
+        "--linear-attn-verify-backend to triton."
+    )
+    return True
+
+
 def handle_deterministic_inference(server_args: Any):
     from sglang.srt.arg_groups.choices import (
         RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND,
@@ -797,6 +793,7 @@ def handle_deterministic_inference(server_args: Any):
                     "DeepseekV3ForCausalLM",
                     "DeepseekV32ForCausalLM",
                     "MistralLarge3ForCausalLM",
+                    "MistralLarge4ForCausalLM",
                     "PixtralForConditionalGeneration",
                     "GlmMoeDsaForCausalLM",
                     "Glm4MoeLiteForCausalLM",

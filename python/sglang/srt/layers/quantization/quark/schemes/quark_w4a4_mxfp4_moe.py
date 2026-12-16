@@ -25,7 +25,6 @@ from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import (
     get_bool_env_var,
     is_gfx95_supported,
@@ -1062,26 +1061,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             return
 
-        # Deterministic mode runs SwiGLU and gated SiLU experts through AITER's
-        # deterministic fused_moe, which takes gate/up-interleaved weights.
-        from sglang.srt.layers.moe.moe_runner.aiter import (
-            aiter_deterministic_moe_covers,
-        )
-
-        if (
-            _is_shuffle_moe_mxfp4
-            and not _is_gfx1250
-            and get_exec().deterministic.enable_deterministic_inference
-            and aiter_deterministic_moe_covers(layer.moe_runner_config)
-        ):
-            self._shuffle_gu_interleaved(layer)
-            layer.w13_gu_interleaved = True
-            if hasattr(layer, "dispatcher"):
-                layer.dispatcher.set_quant_config(
-                    {"weight_dtype": torch.float4_e2m1fn_x2}
-                )
-            return
-
         # Pre-shuffle weight scales
         if _is_gfx1250:
             # gfx1250 grouped MoE GEMM consumes B-scales in the n32k4 layout.
@@ -1207,15 +1186,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             from aiter.ops.flydsl.moe_common import GateMode
 
             # Quark checkpoints store gate and up projections as separate
-            # contiguous row ranges. Keep that ordering for correctness, unless the
-            # weights were preshuffled GU-interleaved (deterministic mode).
-            _fused_moe_kwargs = {
-                "gate_mode": (
-                    GateMode.INTERLEAVE.value
-                    if getattr(layer, "w13_gu_interleaved", False)
-                    else GateMode.SEPARATED.value
-                )
-            }
+            # contiguous row ranges. Keep that ordering for correctness.
+            _fused_moe_kwargs = {"gate_mode": GateMode.SEPARATED.value}
         else:
             _fused_moe_kwargs = None
 
@@ -1322,10 +1294,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
-        from sglang.kernels.ops.moe.w4a16_expert_routing import (
-            can_use_w4a16_expert_routing,
-            w4a16_expert_routing,
-        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1343,24 +1311,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        valid = topk_ids.reshape(-1) >= 0
-        if can_use_w4a16_expert_routing(topk_ids):
-            combine, gather, gammas, counts = w4a16_expert_routing(
-                topk_ids, topk_weights, self.num_experts
-            )
-        else:
-            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
-            flat_ids = flat_ids.to(torch.int64)
-            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-            gather = torch.div(combine, top_k, rounding_mode="trunc")
-            counts = torch.zeros(
-                self.num_experts + 1, dtype=torch.int32, device=x.device
-            )
-            counts.scatter_add_(
-                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
-            )
-            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+        flat_ids = topk_ids.reshape(-1).to(torch.int64)
+        valid = flat_ids >= 0
+        flat_ids = torch.where(valid, flat_ids, self.num_experts)
+        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+        gather = torch.div(combine, top_k, rounding_mode="trunc")
+        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
+        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
+        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
         gate_up = matmul(
             x,

@@ -9,9 +9,13 @@ group's ``add_cli_args`` on its own parser instead of inheriting.
 
 import argparse
 import dataclasses
-from typing import ClassVar, List, Optional, Tuple
+import itertools
+import random
+from typing import ClassVar, Iterator, List, Optional, Tuple
 
-PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "XPU", "MLU")
+import numpy as np
+
+PROFILE_ACTIVITIES = ("CPU", "GPU", "CUDA_PROFILER", "ROCPROF", "XPU", "MLU")
 
 GSP_ARGUMENT_GROUP = "generated-shared-prefix dataset arguments"
 
@@ -79,6 +83,7 @@ class ServerProfileArgs(OptionGroup):
     profile_start_step: Optional[int] = None
     profile_steps: Optional[int] = None
     profile_by_stage: bool = False
+    profile_detailed_annotations: bool = False
     profile_output_dir: Optional[str] = None
     profile_prefix: Optional[str] = None
 
@@ -97,7 +102,7 @@ class ServerProfileArgs(OptionGroup):
             default=list(cls.profile_activities),
             # MEM is a server-side memory snapshot, not a profiler activity.
             choices=[*PROFILE_ACTIVITIES, "MEM"],
-            help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, MEM "
+            help="Profiler activities to capture: CPU, GPU, XPU, MLU, CUDA_PROFILER, ROCPROF, MEM "
             "(MEM dumps a torch.cuda.memory snapshot, viewable at https://pytorch.org/memory_viz).",
         )
         parser.add_argument(
@@ -114,6 +119,13 @@ class ServerProfileArgs(OptionGroup):
         )
         parser.add_argument(
             "--profile-by-stage", action="store_true", default=cls.profile_by_stage
+        )
+        parser.add_argument(
+            "--profile-detailed-annotations",
+            action="store_true",
+            default=cls.profile_detailed_annotations,
+            help="Ask the server to fold per-step request and KV-length aggregates "
+            "into the trace's step[...] markers (detailed_annotations in /start_profile).",
         )
         parser.add_argument(
             "--profile-output-dir",
@@ -168,6 +180,38 @@ class LoraArgs(OptionGroup):
             "Must be > 1. Only used when --lora-request-distribution=skewed.",
         )
         super().add_cli_args(parser)
+
+    def validate_lora(self) -> None:
+        if self.lora_request_distribution in ("distinct", "skewed"):
+            assert self.lora_name is not None and len(self.lora_name) > 1, (
+                "More than 1 LoRA adapter must be specified via --lora-name to use "
+                "'distinct' or 'skewed' request distribution."
+            )
+        assert self.lora_zipf_alpha > 1, (
+            f"Got invalid value for --lora-zipf-alpha of {self.lora_zipf_alpha}. "
+            "It must be greater than 1."
+        )
+
+    def sample_lora_names(self) -> Iterator[str]:
+        """One --lora-name entry per request, picked per
+        --lora-request-distribution; each pick draws from the seeded global
+        `random` or `numpy.random` state when it is taken."""
+        names = self.lora_name
+        if self.lora_request_distribution == "uniform":
+            while True:
+                yield random.choice(names)
+        elif self.lora_request_distribution == "distinct":
+            yield from itertools.cycle(names)
+        elif self.lora_request_distribution == "skewed":
+            weights = np.array([self.lora_zipf_alpha**-i for i in range(len(names))])
+            probs = weights / np.sum(weights)
+            while True:
+                yield np.random.choice(names, p=probs)
+        else:
+            raise ValueError(
+                "Unexpected lora_request_distribution: "
+                f"{self.lora_request_distribution!r}"
+            )
 
 
 @dataclasses.dataclass
@@ -230,6 +274,7 @@ class DatasetArgs(OptionGroup):
         "generated-shared-prefix",
         "mmmu",
         "image",
+        "video",
         "mooncake",
         "longbench_v2",
         "speed-bench",
