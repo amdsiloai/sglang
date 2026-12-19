@@ -60,6 +60,7 @@ QUANTIZATION_CHOICES = [
     "compressed-tensors",  # for Ktransformers
     "modelslim",  # for NPU
     "mxfp_w4a8",  # for NPU W4A8 (MXFP4 weights + MXFP8 activations)
+    "mistral5_mx",  # Mistral 5: MXFP8 linears, MXFP4 W4A8 experts (checkpoint-native).
     "quark",  # AMD Quark quantizer (FP8 / MXFP4 / Int4FP8 etc.)
     "quark_int4fp8_moe",
     "quark_mxfp4",  # Online MOE + linear quantization (incl. NVFP4 -> MXFP4 requantization).
@@ -92,6 +93,7 @@ ATTENTION_BACKEND_CHOICES = [
     "flex_attention",
     "dsa",
     "qsa",
+    "sparse_mqa",
     "unlimited_ocr_v2",
     "dsv4",
     "ernie55",
@@ -212,6 +214,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "cutlass",
     "aiter",
     "marlin",
@@ -231,6 +234,7 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "deep_gemm",
     "flashinfer_cutedsl",
     "flashinfer_megamoe",
+    "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
 ]

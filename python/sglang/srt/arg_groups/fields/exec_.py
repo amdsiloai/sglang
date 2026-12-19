@@ -818,7 +818,7 @@ class ExecGraph(msgspec.Struct):
     cuda_graph_persistence: A[
         Optional[Literal["save", "load"]],
         Arg(
-            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full' or 'disabled' (default disabled).",
+            help="Persist the CUDA graphs across restarts with Foundry (optional dependency sglang[foundry]). 'save' captures as usual and writes the graphs and the memory layout they reference to an archive; 'load' rebuilds the graphs from that archive instead of capturing. SAVE and LOAD must use the same model, flags and GPUs. Decode graphs use the full backend; prefill graphs are 'full', 'breakable' or 'disabled' (default disabled).",
             choices=["save", "load"],
         ),
     ] = None
@@ -1036,9 +1036,10 @@ class ExecMoe(msgspec.Struct):
     ] = None
     enable_w4a4_mxfp4_megamoe: A[
         bool,
-        "Enable the W4A4 MXFP4 MegaMoE path with DeepGEMM's "
-        "mxf4xmxf4 MMA type. Use with "
-        "--moe-a2a-backend megamoe.",
+        "Enable the W4A4 MXFP4 MegaMoE path: DeepGEMM's mxf4xmxf4 MMA type "
+        "with --moe-a2a-backend megamoe, or FlashInfer's SM107 MXFP4 x MXFP4 "
+        "MegaMoE for FP4-expert checkpoints with --moe-a2a-backend "
+        "flashinfer_megamoe.",
     ] = False
     deepep_v2_mode: A[
         Literal["direct", "hybrid"],
@@ -1149,6 +1150,10 @@ class ExecMoe(msgspec.Struct):
     enable_waterfill: A[
         bool,
         "Enable Waterfill: dispatch the fused shared expert as an extra routed expert slot to the least-loaded EP rank. Supports DeepEP and MegaMOE MoE A2A backends, implicitly enables shared-expert fusion, and supports --deepep-mode auto, normal, or low_latency when used with DeepEP. Use auto or low_latency for production DeepEP decode so CUDA graph remains enabled. Supported on DeepSeek-V3/R1 with EP >= 2.",
+    ] = False
+    enable_aiter_mega_moe_tp: A[
+        bool,
+        "Run the eager extend forwards (up to SGLANG_AITER_MEGA_MOE_TP_MAX_TOKENS tokens, default 4096) of a GLM-5-Next model (Glm5NextForConditionalGeneration, e.g. GLM-5.3-Flash) as one AITER MegaMoE-TP kernel that fuses the routed experts, the shared expert and the TP all-reduce. Any other model is refused at load. Needs MXFP4 experts on the AITER MoE runner, ROCm gfx950 and TP 2-8 on one node. Decode, CUDA graphs and torch.compile keep the stock MoE path; online weight updates are not supported.",
     ] = False
     ep_join_mode: A[
         Optional[Literal["scale", "recover"]],
@@ -1342,7 +1347,7 @@ class ExecOffload(msgspec.Struct):
             "'placement' gpu|cpu (device memory or host memory; on NPU, "
             "cpu uses the MemFabric host pool by default), 'replication' "
             "none|per_node|group_shards, 'lookup' "
-            "auto|all_reduce|reduce_scatter|all_to_all|peer_read; an omitted key "
+            "auto|all_reduce|reduce_scatter|all_to_all|peer_read|all_gather; an omitted key "
             "takes the first value. 'group_shards' also takes 'group_size' and "
             "'group_store'. NPU host offload also accepts 'pool' with "
             "'store_url', 'world_size', 'contribute' (boolean), and optional "

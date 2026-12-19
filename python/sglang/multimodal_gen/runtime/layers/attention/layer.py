@@ -67,11 +67,13 @@ from sglang.multimodal_gen.runtime.layers.attention.turbo_layer import (
     async_a2a_communicate,
 )
 from sglang.multimodal_gen.runtime.layers.usp import (
+    _can_use_packed_qkv_a2a_4d,
     _ipc_input_a2a_qkv,
     _merge_attention_partials,
     _ring_attention_varlen,
     _usp_input_all_to_all,
     _usp_input_all_to_all_qkv,
+    _usp_input_all_to_all_qkv_behind_prefix,
     _usp_input_all_to_all_varlen,
     _usp_output_all_to_all,
     _usp_output_all_to_all_varlen,
@@ -1011,6 +1013,7 @@ class USPAttention(nn.Module):
         q_prefix: torch.Tensor | None = None,
         k_prefix: torch.Tensor | None = None,
         v_prefix: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for USPAttention.
@@ -1034,6 +1037,9 @@ class USPAttention(nn.Module):
                 Callers may pass ``build_varlen_mask_meta(attn_mask)`` or a
                 known contiguous padding gap. Masked query rows are zero-filled
                 on output (differs from SDPA semantics).
+            output: optional [B, S_local, H, D] view (heads contiguous in a row)
+                that the plain Ulysses path writes the result into; other
+                paths return their own tensor, so compare data pointers.
 
         Note: Replicated tensors are not supported in this implementation.
         When skip_sequence_parallel=True (set at construction time), all SP
@@ -1664,7 +1670,7 @@ class USPAttention(nn.Module):
         # Ulysses-style All-to-All to restore original sharding
         if sp_size > 1:
             # -> [B, S_local, H, D]
-            out = _usp_output_all_to_all(out, head_dim=2)
+            out = _usp_output_all_to_all(out, head_dim=2, out=output)
 
         return out
 
@@ -1720,6 +1726,7 @@ class USPAttention(nn.Module):
         q_prefix: torch.Tensor | None = None,
         k_prefix: torch.Tensor | None = None,
         v_prefix: torch.Tensor | None = None,
+        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, rows, heads = q.shape[:3]
         skip_sp = self.skip_sequence_parallel or skip_sequence_parallel_override
@@ -1730,7 +1737,17 @@ class USPAttention(nn.Module):
         if q_prefix is not None and attn_mask is not None:
             # The masked local path attends over the segmented prefix rows too.
             rows += q_prefix.shape[1]
-        return q.new_empty((batch, rows, heads, v.shape[-1]))
+        shape = (batch, rows, heads, v.shape[-1])
+        # A caller buffer with the same layout receives the replayed output
+        # directly, so the caller can use it without an extra copy.
+        if (
+            output is not None
+            and tuple(output.shape) == shape
+            and output.dtype == q.dtype
+            and output.device == q.device
+        ):
+            return output
+        return q.new_empty(shape)
 
     def _pipelined_ulysses(
         self,
@@ -2502,7 +2519,23 @@ class USPAttention(nn.Module):
             return self.attn_impl.forward(q_group, k_group, v_group, ctx_attn_metadata)
 
         def sequential():
-            if (
+            packed_ok = _can_use_packed_qkv_a2a_4d(
+                q, k_shard, v_shard, get_ulysses_parallel_world_size()
+            )
+            if packed_ok and q.shape[0] == 1 and get_ring_parallel_world_size() == 1:
+                h_local = q.shape[2] // get_ulysses_parallel_world_size()
+                heads = slice(u_rank * h_local, (u_rank + 1) * h_local)
+                q_all, k_all, v_all = _usp_input_all_to_all_qkv_behind_prefix(
+                    q, k_shard, v_shard, k_rep[:, :, heads], v_rep[:, :, heads]
+                )
+                out = self.attn_impl.forward(q_all, k_all, v_all, ctx_attn_metadata)
+                return _usp_output_all_to_all(out, head_dim=2)
+            if packed_ok:
+                # One packed collective moves Q and the K/V suffix together.
+                q_gathered, k_gathered, v_gathered = _usp_input_all_to_all_qkv(
+                    q, k_shard, v_shard
+                )
+            elif (
                 q.device.type == "cuda"
                 and get_ulysses_parallel_world_size() > 1
                 and not torch.compiler.is_compiling()

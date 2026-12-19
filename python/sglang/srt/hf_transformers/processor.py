@@ -25,6 +25,7 @@ from transformers import (
 )
 from transformers.utils import cached_file
 
+from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_MODEL_TYPE
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
@@ -40,6 +41,7 @@ from .common import (
     resolve_runai_obj_uri,
 )
 from .mistral_utils import (
+    is_bare_tekken_checkpoint,
     is_mistral_common_tokenizer,
     is_mistral_model,
     load_mistral_config,
@@ -510,6 +512,29 @@ def _get_processor(
             )
         else:
             raise
+    except OSError:
+        # Native Mistral vision checkpoints can ship without HF processor files.
+        if config.model_type not in (
+            "mistral3",
+            MISTRAL_LARGE_5_MODEL_TYPE,
+        ) or not is_bare_tekken_checkpoint(tokenizer_name, revision):
+            raise
+        logger.info(
+            "No HF processor files for bare-tekken %s; building PixtralProcessor "
+            "from the model config",
+            tokenizer_name,
+        )
+        processor = wrap_as_pixtral(
+            get_tokenizer(
+                tokenizer_name,
+                tokenizer_mode=tokenizer_mode,
+                trust_remote_code=trust_remote_code,
+                tokenizer_revision=revision,
+                tokenizer_backend=tokenizer_backend,
+            ),
+            config,
+            spatial_merge_size=getattr(config, "spatial_merge_size", None),
+        )
 
     processor = _apply_image_processor_backend(
         processor,
@@ -520,10 +545,9 @@ def _get_processor(
         image_processor_backend,
         kwargs,
     )
-    if (
-        isinstance(processor, PreTrainedTokenizerBase)
-        and getattr(config, "model_type", None) == "pixtral"
-    ):
+    if isinstance(processor, PreTrainedTokenizerBase) and getattr(
+        config, "model_type", None
+    ) in ("pixtral", MISTRAL_LARGE_5_MODEL_TYPE):
         processor = wrap_as_pixtral(processor, config)
 
     tokenizer = get_tokenizer_from_processor(processor)

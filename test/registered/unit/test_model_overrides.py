@@ -23,6 +23,7 @@ from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
 from sglang.srt.arg_groups.model_overrides import qwen3_vl as qwen3_vl_module
 from sglang.srt.arg_groups.overrides import (
+    _mla_backend_page_constraints,
     collect_model_override_declarations,
     resolution_result,
     validate_declarations,
@@ -46,6 +47,29 @@ class _FakeArgs:
     resolved_by_model: A[str, Arg(help="x", resolvable=True)] = "auto"
     also_resolved: A[Optional[int], Arg(help="y", resolvable=True)] = None
     metadata_but_not_overridable: A[bool, Arg(help="z")] = False
+
+
+class TestTrtllmMhaDraftPageResolution(CustomTestCase):
+    def test_glm53_dsa_keeps_its_logical_page_with_mha_draft(self):
+        view = SimpleNamespace(
+            page_size=256,
+            attention_backend="dsa",
+            decode_attention_backend=None,
+            prefill_attention_backend=None,
+            speculative_draft_attention_backend="trtllm_mha",
+            _model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["Glm5NextForConditionalGeneration"],
+                    index_topk=2048,
+                    index_kpool=4,
+                )
+            ),
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {})
+        view._model_config.hf_config = SimpleNamespace(
+            architectures=["LlamaForCausalLM"]
+        )
+        self.assertEqual(_mla_backend_page_constraints(view), {"page_size": 64})
 
 
 class TestBoundaryParallelismResolution(CustomTestCase):
@@ -138,6 +162,7 @@ class TestV4BoundaryReduction(CustomTestCase):
             speculative_draft_model_revision=None,
             json_model_override_args="{}",
             boundary_reduction="auto",
+            _allow_legacy_dspine=False,
         )
         for fixed_rs in (False, True):
             v4_default = "rs+rsv" if fixed_rs else "rsv"
@@ -245,6 +270,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dsa_prefill_backend",
                     "dsa_decode_backend",
                     "dsv4_attn_backend",
+                    "dsv41_lora_can_fuse_wqa_wkv",
                     "enable_decoder_swa_bounded_replay",
                     "dsa_topk_backend",
                     "enable_dsa_fused_indexer",
@@ -268,6 +294,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_draft_model_quantization",
                     "speculative_dspark_lm_head_dtype",
                     "speculative_dflash_draft_kv_ring",
+                    "_allow_legacy_dspine",
                     "aux_hidden_state_capture",
                     "watermark_context_window",
                     "watermark_default_enabled",
@@ -914,6 +941,41 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with self.assertRaises(ValueError):
             _deterministic_attention_backend(view)
 
+    def test_deterministic_dsa_runs_without_the_radix_cache(self):
+        """An accepted dsa setup on an absorbed-MLA model (GLM-5.3) must neither be
+        refused nor keep the radix cache: an extend from a cached prefix is not yet
+        verified to give a cold run's bits there."""
+        from sglang.srt.arg_groups import attention_hook
+
+        view = SimpleNamespace(
+            rl_on_policy_target=None,
+            enable_deterministic_inference=True,
+            enable_aiter_allreduce_fusion=False,
+            enable_mixed_chunk=False,
+            model_path="zai-org/GLM-5.3",
+            attention_backend="dsa",
+            tp_size=1,
+        )
+        declared = {}
+        hf_config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        with (
+            patch.object(attention_hook, "resolving_view", return_value=view),
+            patch.object(attention_hook, "resolved_view", return_value=view),
+            patch.object(attention_hook, "run_post_process_pass"),
+            patch.object(
+                attention_hook,
+                "model_config_of",
+                return_value=SimpleNamespace(hf_config=hf_config),
+            ),
+            patch.object(
+                attention_hook,
+                "declare_resolution",
+                side_effect=lambda _args, _source, **fields: declared.update(fields),
+            ),
+        ):
+            attention_hook.handle_deterministic_inference(SimpleNamespace())
+        self.assertIs(declared.get("disable_radix_cache"), True)
+
     def test_deterministic_dsa_only_with_tilelang_on_gfx950(self):
         """dsa is batch-invariant only with the TileLang prefill and decode kernels on
         gfx950; every other dsa setup must still be refused."""
@@ -921,19 +983,30 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
 
         cases = [
-            # (gfx950, dsa prefill, dsa decode, speculative algorithm, accepted)
-            (True, "tilelang", "tilelang", None, True),
-            (False, "tilelang", "tilelang", None, False),
-            (True, "flashmla_sparse", "tilelang", None, False),
-            (True, "tilelang", None, None, False),
-            (True, "tilelang", "tilelang", "EAGLE", False),
+            # (gfx950, index_kpool, dsa prefill, dsa decode, speculative, accepted)
+            (True, 4, "tilelang", "tilelang", None, True),
+            (False, 4, "tilelang", "tilelang", None, False),
+            (True, 1, "tilelang", "tilelang", None, False),  # no pooled indexer
+            (True, 4, "flashmla_sparse", "tilelang", None, False),
+            (True, 4, "tilelang", None, None, False),
+            (True, 4, "tilelang", "tilelang", "EAGLE", False),
         ]
-        for gfx950, prefill, decode, spec, accepted in cases:
+        for gfx950, kpool, prefill, decode, spec, accepted in cases:
             with (
-                self.subTest(gfx950=gfx950, prefill=prefill, decode=decode, spec=spec),
+                self.subTest(
+                    gfx950=gfx950,
+                    kpool=kpool,
+                    prefill=prefill,
+                    decode=decode,
+                    spec=spec,
+                ),
                 patch(
                     "sglang.srt.arg_groups.overrides.is_gfx95_supported",
                     return_value=gfx950,
+                ),
+                patch(
+                    "sglang.srt.arg_groups.overrides._dsa_index_kpool",
+                    return_value=kpool,
                 ),
             ):
                 view = ResolvedView(
@@ -1995,6 +2068,9 @@ class TestStep5Overrides(CustomTestCase):
             **{
                 "kv_cache_dtype": "auto",
                 "speculative_algorithm": None,
+                "speculative_eagle_topk": None,
+                "speculative_num_steps": None,
+                "speculative_num_draft_tokens": None,
                 "enable_hierarchical_cache": False,
                 "disaggregation_mode": "null",
                 "pp_size": 1,
@@ -2016,7 +2092,11 @@ class TestStep5Overrides(CustomTestCase):
                 **options,
             }
         )
-        hf_config = SimpleNamespace(architectures=["Step5ForConditionalGeneration"])
+        text_config = SimpleNamespace(num_nextn_predict_layers=3)
+        hf_config = SimpleNamespace(
+            architectures=["Step5ForConditionalGeneration"],
+            get_text_config=lambda: text_config,
+        )
         with override_platform(is_cuda=True, device_sm=100, is_sm100=True):
             return _step5_overrides(args, hf_config)
 
@@ -2029,6 +2109,26 @@ class TestStep5Overrides(CustomTestCase):
     def test_non_triton_phase_backend_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "triton"):
             self._overrides(attention_backend="triton", decode_attention_backend="fa4")
+
+    def test_fp8_kv_cache_is_accepted(self):
+        self._overrides(kv_cache_dtype="fp8_e4m3")
+        self._overrides(
+            kv_cache_dtype="fp8_e4m3", speculative_draft_kv_cache_dtype="fp8_e4m3"
+        )
+        with self.assertRaisesRegex(ValueError, "--kv-cache-dtype"):
+            self._overrides(kv_cache_dtype="fp8_e5m2")
+        with self.assertRaisesRegex(ValueError, "--quantization-param-path"):
+            self._overrides(
+                kv_cache_dtype="fp8_e4m3", quantization_param_path="/tmp/scales.json"
+            )
+        for draft_kv in ("bf16", "auto"):
+            with self.assertRaisesRegex(
+                ValueError, "--speculative-draft-kv-cache-dtype"
+            ):
+                self._overrides(
+                    kv_cache_dtype="fp8_e4m3",
+                    speculative_draft_kv_cache_dtype=draft_kv,
+                )
 
     def test_eplb_is_rejected_at_startup(self):
         with self.assertRaisesRegex(ValueError, "--enable-eplb"):
@@ -2047,9 +2147,42 @@ class TestStep5Overrides(CustomTestCase):
                 )
             )
 
-    def test_vl_checkpoint_requires_language_model_only(self):
-        with self.assertRaisesRegex(ValueError, "--language-model-only"):
-            self._overrides(language_model_only=False)
+    def test_eagle_turns_on_multi_layer_mtp(self):
+        for algorithm in ("EAGLE", "eagle", "nextn"):
+            with self.subTest(algorithm=algorithm):
+                overrides = self._overrides(
+                    speculative_algorithm=algorithm,
+                    speculative_eagle_topk=1,
+                    speculative_num_steps=3,
+                    speculative_num_draft_tokens=4,
+                )
+                self.assertTrue(overrides["enable_multi_layer_eagle"])
+        self.assertNotIn("enable_multi_layer_eagle", self._overrides())
+
+    def test_mtp_rejects_unsupported_draft_shapes(self):
+        for options in (
+            dict(speculative_num_steps=2),
+            dict(speculative_eagle_topk=1),
+            dict(
+                speculative_eagle_topk=2,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=4,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=4,
+                speculative_num_draft_tokens=5,
+            ),
+            dict(
+                speculative_eagle_topk=1,
+                speculative_num_steps=3,
+                speculative_num_draft_tokens=8,
+            ),
+        ):
+            with self.subTest(**options), self.assertRaises(ValueError):
+                self._overrides(speculative_algorithm="EAGLE", **options)
+        with self.assertRaisesRegex(ValueError, "EAGLE"):
+            self._overrides(speculative_algorithm="NGRAM")
 
 
 class TestNemotronDecisionStartup(CustomTestCase):
@@ -2162,6 +2295,7 @@ class TestNemotronDecisionStartup(CustomTestCase):
                         ),
                     ),
                 )
+                args._raw_input = {"mem_fraction_static": None}
                 args._model_config = SimpleNamespace(
                     hf_config=PretrainedConfig(
                         architectures=[architecture],

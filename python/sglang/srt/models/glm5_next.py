@@ -64,7 +64,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import post_experts_output_is_complete
+from sglang.srt.layers.moe import aiter_mega_moe_tp, post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -160,7 +160,10 @@ from sglang.srt.utils import (
     is_cuda,
     is_npu,
 )
-from sglang.srt.utils.aiter import use_aiter_gfx95
+from sglang.srt.utils.aiter import (
+    aiter_block_fp8_moe_applies_swiglu_limit,
+    use_aiter_gfx95,
+)
 from sglang.srt.utils.common import BumpAllocator, LazyValue
 from sglang.srt.utils.device import get_device_capability
 from sglang.srt.utils.log_utils import log_info_on_rank0
@@ -1083,6 +1086,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
+            aiter_mega_moe_tp.register(self.mlp)
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = Glm5NextMLP(
@@ -1346,6 +1350,17 @@ class Glm5NextDecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+
+        if isinstance(self.mlp, Glm5NextMoE):
+            reduced = aiter_mega_moe_tp.maybe_forward(
+                self.mlp, hidden_states, forward_batch, gemm_output_zero_allocator
+            )
+            if reduced is not None:
+                # One kernel ran the routed and shared experts and the TP all-reduce.
+                hidden_states = self.ffn_boundary.complete_now(
+                    reduced, forward_batch, already_reduced=True
+                )
+                return (hidden_states, topk_indices)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1913,6 +1928,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
                         "HIP shared experts fusion requires routed and shared "
                         "experts to use the same block-FP8 layout."
                     )
+            # The separate shared expert clamps at swiglu_limit; fused into expert
+            # 288 it is clamped only by an AITER that applies the limit.
+            if parallel.tp_size == 2 and not aiter_block_fp8_moe_applies_swiglu_limit():
+                return (
+                    "HIP shared experts fusion of block-FP8 experts at TP2 requires "
+                    "an AITER build whose fused MoE applies swiglu_limit."
+                )
         return None
 
     @staticmethod

@@ -41,6 +41,18 @@ register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
+for _fn in (
+    "prims_ts_token_routes",
+    "expert_rmsnorm_permuted_routes",
+):
+    register_op(
+        f"moe.{_fn}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        module="prims_ts_routes",
+    )
+del _fn
+
 register_op(
     "moe.moe_align_block_size",
     KernelBackend.AOT,
@@ -197,6 +209,7 @@ register_op(
     spec.CUDA_ONLY,
     module="gemma4_routing",
 )
+register_op("moe.w4a16_expert_routing", KernelBackend.TRITON, spec.HIP_ONLY)
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
 register_op("moe.mask_topk_ids", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4")
 register_op(

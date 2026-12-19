@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
@@ -125,6 +126,105 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
 _TRITON_W4A16_NUM_WARPS = 8
+
+# gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
+# (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
+# triton_kernels' default picks num_warps=2 and block_k=128 for small decode batches,
+# which leaves most of the CUs idle on gfx942. Swept on MI325X for
+# MiniMax-M3.1-Flash at TP2 (intermediate 1536) and TP4 (768); each entry matches
+# the default output. Prefill buckets (> 512 tokens) keep block_k <= 128 at the
+# default block_m=128, since block_k=256 there exceeds gfx942's 64 KiB LDS.
+_GFX942_W4A16_OPT_FLAGS = {
+    (128, 6144, 1536): {
+        "w13": {
+            1: dict(block_m=64, block_n=128, block_k=128, num_warps=8, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, block_k=256),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            512: dict(block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_m=64, block_n=128, block_k=128, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=128, num_warps=4, split_k=1),
+            8192: dict(block_m=64, block_n=128, num_warps=4),
+            16384: dict(block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            512: dict(block_k=256),
+            1024: dict(block_m=64, block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            16384: dict(block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    (128, 6144, 768): {
+        "w13": {
+            1: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=64, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=8),
+            512: dict(block_m=32, block_k=256, num_warps=8),
+            1024: dict(block_m=64, block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4, split_k=1),
+            4096: dict(block_n=128, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            16384: dict(block_m=128, block_k=64, num_warps=8),
+        },
+        "w2": {
+            1: {},
+            8: {},
+            32: {},
+            128: dict(block_m=16, block_n=64, block_k=128, num_warps=4, split_k=1),
+            512: dict(block_m=32, block_n=128, block_k=128, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4, split_k=1),
+            2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
+}
+# (largest num_tokens in the bucket, bucket key); larger calls use the 16384 entry.
+_GFX942_W4A16_TOKEN_BUCKETS = (
+    (4, 1),
+    (16, 8),
+    (64, 32),
+    (256, 128),
+    (512, 512),
+    (1536, 1024),
+    (3072, 2048),
+    (6144, 4096),
+    (12288, 8192),
+)
+
+
+def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
+    if _arch != "gfx942":
+        return {}
+    table = _GFX942_W4A16_OPT_FLAGS.get(shape_key)
+    if table is None:
+        return {}
+    for upper, bucket in _GFX942_W4A16_TOKEN_BUCKETS:
+        if num_tokens <= upper:
+            return table[gemm][bucket]
+    return table[gemm][16384]
+
+
+def _w4a16_opt_flags_scope(shape_key, gemm: str, num_tokens: int):
+    flags = _w4a16_opt_flags(shape_key, gemm, num_tokens)
+    if not flags:
+        return contextlib.nullcontext()
+    try:
+        from triton_kernels.matmul_details.opt_flags import (
+            scoped_opt_flags_constraints,
+        )
+    except ImportError:
+        return contextlib.nullcontext()
+    return scoped_opt_flags_constraints(flags)
 
 
 def _clamped_swiglu_oai(
@@ -994,6 +1094,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # and aiter's fused_moe selects the preshuffle_on kernel family.
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
+        # apply_weights then passes INTERLEAVE, so AITER reads w13 in this layout.
+        layer.situ_gate_up_interleaved = gate_up
 
         layer.w13_weight_scale = torch.nn.Parameter(
             w13_weight_scale, requires_grad=False
@@ -1186,8 +1288,14 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             from aiter.ops.flydsl.moe_common import GateMode
 
             # Quark checkpoints store gate and up projections as separate
-            # contiguous row ranges. Keep that ordering for correctness.
-            _fused_moe_kwargs = {"gate_mode": GateMode.SEPARATED.value}
+            # contiguous row ranges; only the A8W4 SiTU preshuffle interleaves them.
+            _fused_moe_kwargs = {
+                "gate_mode": (
+                    GateMode.INTERLEAVE.value
+                    if getattr(layer, "situ_gate_up_interleaved", False)
+                    else GateMode.SEPARATED.value
+                )
+            }
         else:
             _fused_moe_kwargs = None
 
@@ -1294,6 +1402,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
+        from sglang.kernels.ops.moe.w4a16_expert_routing import (
+            can_use_w4a16_expert_routing,
+            w4a16_expert_routing,
+        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1311,24 +1423,36 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # stays on device (no bincount) so this is CUDA-graph capturable.
         # -1 ids (experts on other EP ranks) go to an extra bucket that sorts last,
         # gets no GEMM rows, and is zeroed before the top_k reduction.
-        flat_ids = topk_ids.reshape(-1).to(torch.int64)
-        valid = flat_ids >= 0
-        flat_ids = torch.where(valid, flat_ids, self.num_experts)
-        combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-        gather = torch.div(combine, top_k, rounding_mode="trunc")
-        counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=x.device)
-        counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+        valid = topk_ids.reshape(-1) >= 0
+        # The one-kernel routing is validated on gfx942; consumer RDNA keeps torch.
+        if _arch == "gfx942" and can_use_w4a16_expert_routing(topk_ids):
+            combine, gather, gammas, counts = w4a16_expert_routing(
+                topk_ids, topk_weights, self.num_experts
+            )
+        else:
+            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
+            flat_ids = flat_ids.to(torch.int64)
+            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+            gather = torch.div(combine, top_k, rounding_mode="trunc")
+            counts = torch.zeros(
+                self.num_experts + 1, dtype=torch.int32, device=x.device
+            )
+            counts.scatter_add_(
+                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
+            )
+            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
-        gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
 
-        gate_up = matmul(
-            x,
-            self.w13_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            gather_indx=gather,
-            precision_config=self.w13_precision_config,
-        )
+        shape_key = (self.num_experts, x.shape[-1], self.intermediate_size)
+        with _w4a16_opt_flags_scope(shape_key, "w13", num_tokens):
+            gate_up = matmul(
+                x,
+                self.w13_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                gather_indx=gather,
+                precision_config=self.w13_precision_config,
+            )
         if self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
@@ -1343,15 +1467,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        out = matmul(
-            act,
-            self.w2_triton_weight,
-            None,
-            a_ragged_metadata=ragged,
-            scatter_indx=combine,
-            gammas=gammas,
-            precision_config=self.w2_precision_config,
-        )
+        with _w4a16_opt_flags_scope(shape_key, "w2", num_tokens):
+            out = matmul(
+                act,
+                self.w2_triton_weight,
+                None,
+                a_ragged_metadata=ragged,
+                scatter_indx=combine,
+                gammas=gammas,
+                precision_config=self.w2_precision_config,
+            )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so reduce here, in one kernel that
         # skips the other ranks' slots and writes x.dtype.

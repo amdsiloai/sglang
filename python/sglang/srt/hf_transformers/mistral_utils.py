@@ -14,6 +14,10 @@ from typing import Any, Optional
 import numpy as np
 from transformers import AutoConfig, PretrainedConfig, WhisperConfig
 
+from sglang.srt.configs.mistral_large_5 import (
+    is_mistral_large_5_params,
+    mistral_large_5_config_dict,
+)
 from sglang.srt.utils import logger
 from sglang.srt.utils.common import find_local_repo_dir
 
@@ -29,6 +33,9 @@ def adapt_config_dict(
     config_dict: dict[str, Any], model: str, **kwargs
 ) -> tuple[dict, PretrainedConfig]:
     config_dict.update(kwargs)
+    if is_mistral_large_5_params(config_dict):
+        config_dict = mistral_large_5_config_dict(config_dict, model)
+        return config_dict, PretrainedConfig.from_dict(config_dict)
     has_explicit_max_seq_len = "max_seq_len" in config_dict
     config_dict = _remap_general_mistral_args(config_dict)
 
@@ -804,7 +811,7 @@ def load_mistral_config(
     return loaded_config
 
 
-def wrap_as_pixtral(processor, config):
+def wrap_as_pixtral(processor, config, spatial_merge_size: Optional[int] = None):
     """Wrap a tokenizer as a PixtralProcessor for Mistral vision models."""
     from transformers.models.pixtral.image_processing_pixtral import (
         PixtralImageProcessor,
@@ -816,7 +823,8 @@ def wrap_as_pixtral(processor, config):
     vision_config = config.vision_config
     patch_size = vision_config.patch_size
     image_size = vision_config.image_size
-    spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
+    if spatial_merge_size is None:
+        spatial_merge_size = getattr(vision_config, "spatial_merge_size", 1)
 
     effective_patch = patch_size * spatial_merge_size
     image_processor = PixtralImageProcessor(

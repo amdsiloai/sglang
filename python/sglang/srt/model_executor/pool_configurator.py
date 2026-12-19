@@ -41,6 +41,8 @@ from sglang.srt.configs.step5 import (
     Step5AttentionProfile,
     Step5Config,
     parse_step5_attention_profile,
+    step5_ring_capacity,
+    step5_verify_tokens,
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.dcp.layout import dsa_shards_index_k
@@ -266,8 +268,15 @@ def _step5_request_slot_bytes_per_layer(model_config: ModelConfig) -> int:
     profile = _step5_profile(model_config)
     if profile is None:
         return 0
-    ring_bytes = profile.region_size * profile.index_head_dim * torch.bfloat16.itemsize
-    tag_bytes = profile.region_size * torch.int64.itemsize
+    capacity = step5_ring_capacity(
+        region_size=profile.region_size,
+        tokens_per_forward=step5_verify_tokens(
+            speculative_algorithm=get_spec().speculative_algorithm,
+            speculative_num_draft_tokens=get_spec().speculative_num_draft_tokens,
+        ),
+    )
+    ring_bytes = capacity * profile.index_head_dim * torch.bfloat16.itemsize
+    tag_bytes = capacity * torch.int64.itemsize
     return 2 * ring_bytes + tag_bytes
 
 
@@ -567,6 +576,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if dcp_size is None:
             dcp_size = get_parallel().attn_dcp_size
 
+        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+        if uses_sparse_mqa(model_config.hf_config):
+            from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+            return SparseMqaTokenToKVPool.bytes_per_token(
+                dtype=kv_cache_dtype, num_layers=effective_num_layers
+            )
         if kvc.modelslim_cache_layout is not None:
             cell_size = (
                 kvc.modelslim_cache_layout.bytes_per_token * effective_num_layers
@@ -1124,6 +1141,14 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     None,
                 )
                 if mtp_local_layer_ids is not None:
+                    if (
+                        kvc.spec_algorithm.is_eagle()
+                        and get_spec().enable_multi_layer_eagle
+                    ):
+                        draft_layers = min(
+                            draft_layers,
+                            get_spec().speculative_num_steps or draft_layers,
+                        )
                     local_layer_ids = set(mtp_local_layer_ids)
                     self._draft_swa_full_layers_num = sum(
                         layer_id in local_layer_ids for layer_id in range(draft_layers)

@@ -98,14 +98,6 @@ def token_req_indices(forward_batch, *, num_tokens=None) -> torch.Tensor:
     assert forward_batch.forward_mode.is_extend(), (
         "the V4.1 torch attention path serves extend, target-verify and decode"
     )
-    lens_cpu = forward_batch.extend_seq_lens_cpu
-    real = sum(lens_cpu) if lens_cpu is not None else None
-    if num_tokens is not None and real is not None and num_tokens > real:
-        # MLP-sync padding rows use request 0, the padding row of the request pool.
-        rows = torch.repeat_interleave(
-            req, forward_batch.extend_seq_lens.to(torch.int64), output_size=real
-        )
-        return torch.nn.functional.pad(rows, (0, num_tokens - real), value=0)
     return torch.repeat_interleave(
         req, forward_batch.extend_seq_lens.to(torch.int64), output_size=num_tokens
     )
@@ -134,6 +126,27 @@ def fused_low_ratio_compress_supported() -> bool:
     return torch.cuda.get_device_capability()[0] >= 9
 
 
+class _CompressorLinear(nn.Linear):
+    """Keep C2 projections in FP32, including when wrapped for LoRA."""
+
+    is_dsv41_compressor_linear = True
+
+    def __init__(self, hidden_size, head_dim, *, fp32, fused=False):
+        super().__init__(
+            hidden_size,
+            (2 if fused else 1) * head_dim,
+            bias=False,
+            dtype=torch.bfloat16,
+        )
+        self.fp32 = fp32
+        self.output_offsets = (0, head_dim, 2 * head_dim) if fused else (0, head_dim)
+
+    def forward(self, x):
+        if self.fp32:
+            return linear_bf16_fp32(x, self.weight)
+        return super().forward(x)
+
+
 class DeepseekV41Compressor(nn.Module):
     """Pool consecutive tokens into one pre-RoPE KV latent; bf16 weights, fp32
     projection and softmax pooling, rounded back to bf16 in `finish`."""
@@ -159,17 +172,13 @@ class DeepseekV41Compressor(nn.Module):
         )
         self.use_fused_gate = compress_ratio > 1 and self.use_fused_compress
         if self.use_fused_gate:
-            self.wkv_gate = nn.Linear(
-                hidden_size, 2 * head_dim, bias=False, dtype=torch.bfloat16
+            self.wkv_gate = _CompressorLinear(
+                hidden_size, head_dim, fp32=True, fused=True
             )
         else:
-            self.wkv = nn.Linear(
-                hidden_size, head_dim, bias=False, dtype=torch.bfloat16
-            )
+            self.wkv = _CompressorLinear(hidden_size, head_dim, fp32=compress_ratio > 1)
             if compress_ratio > 1:
-                self.wgate = nn.Linear(
-                    hidden_size, head_dim, bias=False, dtype=torch.bfloat16
-                )
+                self.wgate = _CompressorLinear(hidden_size, head_dim, fp32=True)
 
     def project(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if self.compress_ratio == 1:
@@ -180,13 +189,11 @@ class DeepseekV41Compressor(nn.Module):
             return fused[..., :head_dim], fused[..., head_dim:]
         # Two GEMMs, not one fused [2D, K] projection: c2_decode_pool reads kv and
         # score as contiguous [n, D] rows; column slices of a fused output are not.
-        kv = linear_bf16_fp32(x, self.wkv.weight)
-        score = linear_bf16_fp32(x, self.wgate.weight)
-        return kv, score
+        return self.wkv(x), self.wgate(x)
 
     def project_fused(self, x: torch.Tensor) -> torch.Tensor:
         """`[n, 2D]` fp32, `| kv | score |`."""
-        return linear_bf16_fp32(x, self.wkv_gate.weight)
+        return self.wkv_gate(x)
 
     def finish(self, kv: torch.Tensor) -> torch.Tensor:
         return self.norm(kv.to(torch.bfloat16))
@@ -320,5 +327,5 @@ class DeepseekV41Indexer(nn.Module):
             # Same bits, without the [t, H, n] BF16 scores (SM80 prefill has no
             # DeepGEMM path, so every chunk comes here).
             return fused_head_scores(q, k, weights)
-        s = torch.einsum("bhd,nd->bhn", q, k)
-        return reduce_head_scores(s, weights)
+        scores = torch.einsum("bhd,nd->bhn", q, k)
+        return reduce_head_scores(scores, weights, overwrite_scores=True)

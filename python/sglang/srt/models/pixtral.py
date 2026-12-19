@@ -109,6 +109,13 @@ class PixtralForConditionalGeneration(nn.Module):
             return 0
         return MistralLarge3ForCausalLM.num_fusable_shared_experts(text_config)
 
+    @staticmethod
+    def get_hf_to_sglang_mapper(hf_config):
+        # Quark names modules by checkpoint tensor; the text model maps them.
+        if getattr(hf_config.text_config, "model_type", "") == "mistral_large_4":
+            return MistralLarge4ForCausalLM.get_hf_to_sglang_mapper(hf_config)
+        return None
+
     def __init__(self, *, config, prefix: str = "", **kwargs):
         super().__init__()
         self.config = config
@@ -574,7 +581,7 @@ class PixtralHFMLP(nn.Module):
 
 
 class VisionLanguageAdapter(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, dim: int):
+    def __init__(self, args: VisionEncoderArgs, dim: int, gelu_approximate="none"):
         super().__init__()
         assert isinstance(args, VisionEncoderArgs)
         self.w_in = nn.Linear(
@@ -582,7 +589,7 @@ class VisionLanguageAdapter(nn.Module):
             dim,
             bias=args.adapter_bias,
         )
-        self.gelu = nn.GELU()
+        self.gelu = nn.GELU(approximate=gelu_approximate)
         self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

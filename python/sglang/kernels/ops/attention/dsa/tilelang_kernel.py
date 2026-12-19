@@ -94,13 +94,26 @@ def _pick_inner_iter(
     return it
 
 
+# Batch-invariant mode sums a row's selected key blocks in at most this many groups,
+# fixed by the block count; measured on MI350X, 4 runs prefill about as fast as the
+# default pick, while one block per group held 16x its transient partials.
+_BATCH_INVARIANT_MAX_GROUPS = 4
+
+
+def _batch_invariant_inner_iter(ni: int) -> int:
+    """The smallest divisor of ni that leaves at most _BATCH_INVARIANT_MAX_GROUPS
+    groups (ni is 33 for GLM-5.3's 2,048 + tail index columns, so not a power of 2)."""
+    lowest = -(-ni // _BATCH_INVARIANT_MAX_GROUPS)
+    return next(d for d in range(lowest, ni + 1) if ni % d == 0)
+
+
 def _sparse_fwd_inner_iter(
     seq: int, ni: int, cu: int, block_per_cu: int, **pick_kwargs
 ) -> int:
     # A row's selected key blocks are summed in groups of inner_iter, so in
     # batch-invariant mode the grouping must not follow the batch's token count.
     if is_batch_invariant_mode_enabled():
-        return 1
+        return _batch_invariant_inner_iter(ni)
     return _pick_inner_iter(seq, ni, cu, block_per_cu, **pick_kwargs)
 
 

@@ -45,6 +45,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
@@ -151,6 +152,9 @@ for _mod, _fn in (
     ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
     # DeepSeek DSA
     ("dsa.triton_sparse_mla", "triton_sparse_mla_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fp8_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fp8_gather_bf16"),
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),
@@ -383,6 +387,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         module="minimax_sparse.decode.indexer_cp",
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+register_op(
+    "attention.flash_prefill_union_tile_fp8_sm90",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="minimax_sparse.prefill.union_tile_fp8_sm90",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
@@ -413,6 +426,11 @@ register_op(
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="unlimited_ocr_dash.attend",
+)
+register_op(
+    "attention.sam_rel_pos_attention",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 register_op(
     "attention.mtp_verify_attn_fwd_asm",
