@@ -1081,6 +1081,9 @@ class PrefillAdder:
             limit = max(limit, self.mamba_chunk_grid)
         if self.deterministic_chunk_grid is not None:
             limit = max(limit, self.deterministic_chunk_grid)
+        if truncation_align_size is not None:
+            # Likewise for the alignment the cut is floored onto below.
+            limit = max(limit, truncation_align_size)
         _rem_tokens = min(_rem_tokens, limit)
 
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
@@ -1108,8 +1111,11 @@ class PrefillAdder:
         new_len = self.floor_chunked_tokens(
             min(cand_extend_input_len, _rem_tokens), cand_extend_input_len
         )
-        grid = self.deterministic_chunk_grid
-        if grid is not None and new_len < cand_extend_input_len:
+        # The next chunk's prefix starts at this cut, so it lands on the
+        # deterministic grid and the alignment, as a new request's cut does;
+        # free memory can stop it anywhere.
+        grid = math.lcm(self.deterministic_chunk_grid or 1, truncation_align_size or 1)
+        if grid > 1 and new_len < cand_extend_input_len:
             new_len = new_len // grid * grid
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
