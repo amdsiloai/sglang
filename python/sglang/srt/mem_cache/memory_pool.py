@@ -45,6 +45,7 @@ from sglang.kernels.ops.kvcache.cache_move import (
     set_kv_buffer_prefix_valid_tiled_fp8,
 )
 from sglang.kernels.ops.kvcache.cache_ops import launch_reshape_and_cache_flash
+from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
 from sglang.kernels.ops.kvcache.kvcache import (
     can_use_store_cache,
     can_use_store_k_cache,
@@ -4791,6 +4792,10 @@ class HybridLinearKVPool(KVCache):
         return getattr(self.full_kv_pool, "dsa_kv_cache_store_fp8", False)
 
     @property
+    def dsa_kv_cache_store_mxfp4(self) -> bool:
+        return getattr(self.full_kv_pool, "dsa_kv_cache_store_mxfp4", False)
+
+    @property
     def kv_scale_ue8m0(self) -> bool:
         return getattr(self.full_kv_pool, "kv_scale_ue8m0", False)
 
@@ -5258,6 +5263,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
     fp8_cast_on_write = False
     _backed_view_rows: Optional[int] = None
     rocm_fp8_cast_on_write = False
+    dsa_kv_cache_store_mxfp4 = False
 
     def __init__(
         self,
@@ -5303,6 +5309,12 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             and not use_dsa
             and dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
         )
+        self.dsa_kv_cache_store_mxfp4 = (
+            use_dsa
+            and dtype == torch.uint8
+            and override_kv_cache_dim == 400
+            and not current_platform.is_out_of_tree()
+        )
         self.dsa_kv_cache_store_fp8 = (
             use_dsa
             and dtype == torch.float8_e4m3fn
@@ -5312,7 +5324,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         # override kv cache dim is correct and use it directly.
         self.kv_cache_dim = (
             override_kv_cache_dim
-            if self.dsa_kv_cache_store_fp8
+            if self.dsa_kv_cache_store_fp8 or self.dsa_kv_cache_store_mxfp4
             else (kv_lora_rank + qk_rope_head_dim)
         )
 
@@ -5552,6 +5564,7 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             type(self).set_mla_kv_buffer is MLATokenToKVPool.set_mla_kv_buffer
             and type(self)._write_mla_kv_buffer is MLATokenToKVPool._write_mla_kv_buffer
             and type(self)._scatter_mla_rows is MLATokenToKVPool._scatter_mla_rows
+            and not self.dsa_kv_cache_store_mxfp4
             and not self.requires_physical_write_loc
             and self._write_loc_dcp_span == get_parallel().attn_dcp_size
         )
@@ -5590,6 +5603,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
         )
+        if self.dsa_kv_cache_store_mxfp4:
+            raise NotImplementedError(
+                "mxfp4_ds_mla does not support combined-row KV writes."
+            )
         assert not self.dsa_kv_cache_store_fp8
         # No DCP-aware variant is possible: the two backends reaching this door
         # disagree on the loc space (flashinfer-MLA widened, Triton collapsed).
@@ -5675,6 +5692,8 @@ class MLATokenToKVPool(KVCache, MLAKVView):
             # NoPE bytes are [FP8 values | one FP32 scale per 128 values].
             # RoPE bytes contain the raw BF16 tail and may have zero width.
             self._scatter_mla_rows(dst_buffer, loc, cache_k_nope_fp8, cache_k_rope_fp8)
+        elif self.dsa_kv_cache_store_mxfp4:
+            set_mla_kv_buffer_mxfp4(dst_buffer, loc, cache_k_nope, cache_k_rope)
         elif (
             self.fp8_cast_on_write
             and cache_k_nope.dtype == torch.bfloat16
@@ -5773,6 +5792,10 @@ class MLATokenToKVPool(KVCache, MLAKVView):
         dst_dtype: Optional[torch.dtype] = None,
         layer_id_override: Optional[int] = None,
     ):
+        if self.dsa_kv_cache_store_mxfp4:
+            raise NotImplementedError(
+                "mxfp4_ds_mla does not support raw MLA KV gathers."
+            )
         # get k nope and k rope from the kv buffer, and optionally cast them to dst_dtype.
         layer_id = (
             layer_id_override if layer_id_override is not None else layer.layer_id
