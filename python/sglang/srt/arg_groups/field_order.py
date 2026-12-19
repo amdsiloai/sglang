@@ -616,5 +616,6 @@ POSITIONAL_FIELD_ORDER = (
     "metrics_server_port",
     "enable_aiter_mega_moe_tp",
     "kv_cache_dtype_skip_layers",
+    "mm_image_encode_threads",
 )
 # fmt: on
