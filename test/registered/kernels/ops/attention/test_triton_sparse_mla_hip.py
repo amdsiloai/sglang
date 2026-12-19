@@ -511,6 +511,31 @@ def test_mxfp4_writer_roundtrip():
     torch.testing.assert_close(out[0].float(), expected, rtol=0, atol=3e-2)
 
 
+def test_mxfp4_writer_overwrites_nonfinite_slot():
+    import triton
+
+    if triton.knobs.runtime.debug:
+        pytest.skip("device assertions trap nonfinite rows when TRITON_DEBUG=1")
+    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
+
+    device = "cuda"
+    cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
+    k_nope = torch.ones((1, 1, 512), dtype=torch.bfloat16, device=device)
+    k_nope[0, 0, 0] = float("nan")
+    k_rope = torch.ones((1, 1, 64), dtype=torch.bfloat16, device=device)
+    set_mla_kv_buffer_mxfp4(
+        cache,
+        torch.tensor([7], dtype=torch.int32, device=device),
+        k_nope,
+        k_rope,
+    )
+    assert (
+        torch.all(cache[7, 0, :256] == 0)
+        and torch.all(cache[7, 0, 256:272] == 127)
+        and torch.all(cache[7, 0, 272:] == 0)
+    )
+
+
 def _decode_reference(qn, qr, idx, kd, sm, mxfp8_q=True):
     """FP32 attention using the production MXFP8 Q quantizer and dequantized KV."""
     R, H, _ = qn.shape
@@ -599,6 +624,44 @@ def test_sparse_mla_prefill_gfx950():
     o, r = out[0, keep].float(), ref_out[keep]
     assert ((o - r).norm() / r.norm()).item() < 4e-3
     torch.testing.assert_close(lse[keep], ref_lse[keep], rtol=0, atol=1e-4)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
+@pytest.mark.parametrize("splits", [None, 8])
+def test_sparse_mla_gfx950_reads_rows_past_2gib(splits):
+    """A row past byte 2**31 of the KV pool reads what it reads in a small pool, so
+    the same rows at the top of a >2 GiB pool give bitwise the same output and LSE."""
+    T, H, topk = 24, 12, 1000
+    small, _ = _scaled_fp8_ds_mla_kv(_PREFILL_POOL, seed=7)
+    big_rows = (1 << 31) // 656 + 2 * _PREFILL_POOL
+    big = torch.zeros(big_rows, 1, 656, device=_DEVICE, dtype=torch.uint8)
+    base = big_rows - _PREFILL_POOL
+    big[base:] = small
+    torch.manual_seed(7)
+    q_nope = torch.randn(T, H, _DV, device=_DEVICE, dtype=torch.bfloat16) * 3.0
+    q_rope = torch.randn(T, H, _DR, device=_DEVICE, dtype=torch.bfloat16) * 3.0
+    idx = torch.randint(0, _PREFILL_POOL, (T, topk), device=_DEVICE, dtype=torch.int32)
+    idx[:4, -300:] = -1
+    big_idx = torch.where(idx >= 0, idx + base, idx)
+    sm_scale = (_DV + _DR) ** -0.5
+    assert sparse_mla_prefill_gfx950.supports_sparse_mla_prefill_gfx950(
+        q_nope, q_rope, big, _DV
+    )
+
+    def run(kv, indices):
+        if splits is None:
+            return sparse_mla_prefill_gfx950.sparse_mla_prefill_gfx950(
+                q_nope, q_rope, kv, indices, sm_scale, _DV, return_lse=True
+            )
+        return sparse_mla_prefill_gfx950.sparse_mla_split_gfx950(
+            q_nope, q_rope, kv, indices, sm_scale, splits, _DV, return_lse=True
+        )
+
+    out, lse = run(small, idx)
+    big_out, big_lse = run(big, big_idx)
+    del big
+    assert out.abs().sum() > 0
+    assert torch.equal(out, big_out) and torch.equal(lse, big_lse)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")

@@ -361,115 +361,19 @@ class TestDPBalanceStats(CustomTestCase):
         self.assertEqual(carry.seconds, 0.0)
 
 
-class TestDecodeToExtendConversionVote(CustomTestCase):
-    """A decode batch votes for the prefill graph only when its 1-token extend
-    view can represent every row. Beam requests cannot: the converted batch
-    takes the prefill result path, which commits them per-req instead of
-    through the batch decode fold, and member rows carry no req."""
-
-    def _vote(self, *, beam, backend_vote=None):
-        runner = Mock(spec=dp_attn.PrefillCudaGraphRunner)
-        runner.enable_lora = False
-        runner.max_context_size = None
-        runner.max_seq_len = None
-        runner._backend_vote_prefill_cuda_graph = backend_vote
-        runner.can_replay_locally.return_value = True
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.DECODE,
-            batch_size=lambda: 2,
-            seq_lens_cpu=torch.tensor([300, 41], dtype=torch.int64),
-            return_logprob=False,
-            has_grammar=False,
-            multimodal_inputs=None,
-            reqs=[
-                SimpleNamespace(beam_group=Mock() if beam else None),
-                SimpleNamespace(beam_group=None),
-            ],
-        )
-        with (
-            patch.object(
-                dp_attn, "get_moe_a2a_backend", return_value=Mock(is_none=lambda: True)
-            ),
-            patch.object(dp_attn, "uses_ssm_state", return_value=False),
-            patch.object(
-                dp_attn,
-                "get_memory",
-                return_value=SimpleNamespace(enable_hisparse=False),
-            ),
-            patch.object(
-                dp_attn,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    overlap=SimpleNamespace(enable_two_batch_overlap=False)
-                ),
-            ),
-            patch.object(dp_attn, "get_cp_strategy", return_value=None),
-        ):
-            return dp_attn._local_prefill_cuda_graph_vote(
-                local_batch=batch,
-                num_tokens=2,
-                prefill_graph_runner=runner,
-                coordinated_prefill=True,
-                breakable_prefill=True,
-                spec_algorithm=SpeculativeAlgorithm.NONE,
-                model_config=object(),
-            )
-
-    def test_plain_decode_batch_votes_for_conversion(self):
-        self.assertTrue(self._vote(beam=False))
-
-    def test_beam_request_blocks_conversion(self):
-        self.assertFalse(self._vote(beam=True))
-
-    def test_backend_vote_sees_the_converted_one_token_extend(self):
-        """The backend judges a decode batch as the extend `convert_decode_to_extend`
-        builds: one token per request, with `seq_len - 1` as its prefix."""
-        backend_vote = Mock(return_value=True)
-
-        self.assertTrue(self._vote(beam=False, backend_vote=backend_vote))
-
-        backend_vote.assert_called_once()
-        view = backend_vote.call_args.args[0]
-        self.assertEqual(view.extend_lens, [1, 1])
-        self.assertEqual(view.prefix_lens, [299, 40])
-        self.assertEqual(view.extend_logprob_start_lens, [0, 0])
-        self.assertFalse(view.return_logprob)
-
-    def test_backend_veto_keeps_a_decode_rank_eager(self):
-        """A backend that refuses the converted batch makes this rank vote eager, so
-        it cannot fall back after the sync while a peer replays the graph."""
-        self.assertFalse(self._vote(beam=False, backend_vote=Mock(return_value=False)))
-
-
 class TestPrefillCudaGraphVote(CustomTestCase):
-    @staticmethod
-    def _runner(*, multimodal_eager=False):
-        """A runner with fixed state whose ``can_replay_locally`` is the real
-        policy."""
+    def _vote(self, mode, *, mm=None):
         runner_cls = dp_attn.PrefillCudaGraphRunner
         runner = Mock(spec=runner_cls)
         runner.enable_lora = False
         runner.max_context_size = None
         runner.max_seq_len = None
-        runner._qwen_bcg_multimodal_eager = multimodal_eager
+        runner._qwen_bcg_hc_sidechannel = True
         runner._backend_vote_prefill_cuda_graph = None
-        runner._is_full_backend = False
-        runner._captured_attn_metadata_max_bs = None
-        runner.prefer_eager_mixed_prefill = False
-        runner.prefill_backend_name = Backend.BREAKABLE
-        runner.has_mha_companion_layers = False
-        runner._has_uncapturable_chunked_prefix.return_value = False
-        runner._dcp_extend_active = False
-        runner.max_num_tokens = 64
-        runner.capture_num_tokens = [4, 64]
-        runner._pad_to_bucket = runner_cls._pad_to_bucket
         runner.can_replay_locally.side_effect = lambda **kwargs: (
-            runner_cls.can_replay_locally(self=runner, **kwargs)
+            not kwargs["contains_mm_inputs"]
+            or runner_cls.can_replay_locally(self=runner, **kwargs)
         )
-        return runner
-
-    def _vote(self, mode, *, mm=None, multimodal_eager=False):
-        runner = self._runner(multimodal_eager=multimodal_eager)
         batch = SimpleNamespace(
             forward_mode=mode,
             extend_num_tokens=4,
@@ -497,8 +401,25 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         """An extend or mixed batch over the captured attention metadata's
         request bound votes eager, so no dp rank replays while another falls
         back at forward time."""
-        runner = self._runner()
+        runner_cls = dp_attn.PrefillCudaGraphRunner
+        runner = Mock(spec=runner_cls)
+        runner.enable_lora = False
+        runner.max_context_size = None
+        runner.max_seq_len = None
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._backend_vote_prefill_cuda_graph = None
+        runner._is_full_backend = False
         runner._captured_attn_metadata_max_bs = 2
+        runner.prefer_eager_mixed_prefill = False
+        runner.prefill_backend_name = Backend.BREAKABLE
+        runner.has_mha_companion_layers = False
+        runner._has_uncapturable_chunked_prefix.return_value = False
+        runner.max_num_tokens = 64
+        runner.capture_num_tokens = [64]
+        runner._pad_to_bucket = runner_cls._pad_to_bucket
+        runner.can_replay_locally.side_effect = lambda **kwargs: (
+            runner_cls.can_replay_locally(self=runner, **kwargs)
+        )
 
         def vote(mode, batch_size):
             batch = SimpleNamespace(
@@ -528,48 +449,6 @@ class TestPrefillCudaGraphVote(CustomTestCase):
             with self.subTest(mode=mode):
                 self.assertTrue(vote(mode, batch_size=2))
                 self.assertFalse(vote(mode, batch_size=3))
-
-    @patch.object(dp_attn, "get_parallel")
-    @patch.object(dp_attn, "exchange_sync_rows")
-    def test_multimodal_rank_vote_follows_speculative_policy(self, gather, parallel):
-        """When the runner refuses multimodal batches (speculative decoding on),
-        an image rank keeps the whole group eager; otherwise the image rank
-        replays. The flag is derived from the speculative algorithm in
-        test_qwen_breakable_multimodal_policy_follows_speculative_decoding
-        (test_prefill_cuda_graph_runner.py)."""
-        image = [SimpleNamespace(contains_mm_input=lambda: True)]
-        parallel.return_value.tp_group.active_ranks_cpu = torch.ones(2)
-        for multimodal_eager in (True, False):
-            with self.subTest(multimodal_eager=multimodal_eager):
-                infos = [
-                    dp_attn.MLPSyncBatchInfo(
-                        num_dp_ranks=2,
-                        tp_size=1,
-                        cp_size=1,
-                        num_tokens=4,
-                        num_tokens_for_logprob=1,
-                        can_run_decode_cuda_graph=False,
-                        can_run_draft_cuda_graph=False,
-                        can_run_prefill_cuda_graph=self._vote(
-                            ForwardMode.EXTEND,
-                            mm=mm,
-                            multimodal_eager=multimodal_eager,
-                        )[0],
-                        is_extend_in_batch=True,
-                        local_can_run_tbo=False,
-                        local_forward_mode=ForwardMode.EXTEND.value,
-                    )
-                    for mm in (image, None)
-                ]
-                values = torch.cat(
-                    [info._get_local_tensor(device="cpu") for info in infos]
-                )
-                gather.side_effect = lambda output, *a, **kw: output.copy_(values)
-                for info in infos:
-                    info.all_gather(device="cpu", group=None)
-                    self.assertEqual(
-                        info.can_run_prefill_cuda_graph, not multimodal_eager
-                    )
 
 
 # The ring path (2), primes, an even non-power-of-two, and two powers of two

@@ -3,7 +3,7 @@
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -34,8 +34,7 @@ from sglang.srt.model_executor.runner_backend.breakable_cuda_graph_backend impor
     BreakableCudaGraphBackend,
 )
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_context, get_parallel
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -173,55 +172,6 @@ def _three_token_extend(runner, **fields):
 
 
 class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
-    def test_qwen_breakable_multimodal_policy_follows_speculative_decoding(self):
-        """A Qwen breakable runner refuses multimodal batches only when
-        speculative decoding is on. NGRAM has no draft model and keeps
-        refusing."""
-        for spec_algorithm, multimodal_eager in (
-            (SpeculativeAlgorithm.NONE, False),
-            (SpeculativeAlgorithm.EAGLE, True),
-            (SpeculativeAlgorithm.NGRAM, True),
-        ):
-            with self.subTest(spec_algorithm=spec_algorithm):
-                model_runner = SimpleNamespace(
-                    attn_backend=SimpleNamespace(dllm_attention=None),
-                    model=SimpleNamespace(),
-                    model_config=SimpleNamespace(
-                        is_multimodal=True,
-                        hf_config=SimpleNamespace(
-                            model_type="not_deepseek_v41",
-                            architectures=["Qwen4ExpForConditionalGeneration"],
-                        ),
-                    ),
-                    lora_manager=None,
-                    is_generation=True,
-                    is_draft_worker=False,
-                    spec_algorithm=spec_algorithm,
-                )
-                runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
-                with (
-                    get_context().override_server_args(
-                        cuda_graph_config=SimpleNamespace(
-                            prefill=SimpleNamespace(backend=Backend.BREAKABLE, bs=[4])
-                        ),
-                    ),
-                    get_parallel().override(attn_dp_enabled=False),
-                    patch.object(
-                        runner_module.BaseCudaGraphRunner,
-                        "__init__",
-                        return_value=None,
-                    ),
-                    patch.object(
-                        runner_module,
-                        "get_prefill_num_tokens_to_capture",
-                        side_effect=RuntimeError("policy flags are set"),
-                    ),
-                    self.assertRaisesRegex(RuntimeError, "policy flags are set"),
-                ):
-                    runner.__init__(model_runner)
-
-                self.assertEqual(runner._qwen_bcg_multimodal_eager, multimodal_eager)
-
     def test_dummy_batch_sharding_tracks_forward_token_width(self):
         """Warmup must use the runner's SP policy, including embedding widths."""
 
@@ -383,7 +333,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             device="cuda",
             is_draft_worker=False,
             lora_manager=None,
-            attn_backend=SimpleNamespace(disables_prefill_cuda_graph=False),
             spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
             server_args=SimpleNamespace(),
             model=SimpleNamespace(),
@@ -396,36 +345,6 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             patch.object(graph_setup, "check_cuda_graph_backend", return_value=False),
             patch.object(
                 graph_setup, "resolve_language_model", return_value=SimpleNamespace()
-            ),
-        ):
-            capture = capture_prefill_graph(
-                model_runner=model_runner,
-                eager_runner=eager_runner,
-            )
-
-        self.assertIs(capture.runner, eager_runner)
-        self.assertEqual(capture.memory_usage, {"prefill": 0})
-
-    def test_backend_refusing_prefill_graphs_captures_none(self):
-        """Prefill graphs that were captured and never replayed broke DeepSeek-V4
-        attention-DP serving on ROCm: a backend that refuses every prefill graph
-        must get the eager runner and no capture."""
-        eager_runner = object()
-        model_runner = SimpleNamespace(
-            device="cuda",
-            is_draft_worker=False,
-            lora_manager=None,
-            model=object(),
-            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
-            attn_backend=SimpleNamespace(disables_prefill_cuda_graph=True),
-        )
-
-        with (
-            patch.object(graph_setup, "check_cuda_graph_backend", return_value=False),
-            patch.object(
-                graph_setup,
-                "resolve_language_model",
-                side_effect=RuntimeError("reached graph construction"),
             ),
         ):
             capture = capture_prefill_graph(
@@ -650,7 +569,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._capture_req_slots = 4
         runner.enable_lora = False
-        runner._qwen_bcg_multimodal_eager = False
+        runner._qwen_bcg_hc_sidechannel = False
+        runner._qwen_bcg_mtp_draft = False
         runner.capture_hidden_mode = CaptureHiddenMode.NULL
         runner.max_num_tokens = 4
         runner.capture_num_tokens = [4]
@@ -874,11 +794,19 @@ class TestExtendForwardKwargs(CustomTestCase):
 
 class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
     @staticmethod
-    def _runner(counter, is_full_backend=True):
+    def _runner(counter, is_full_backend=True, layer_split=False):
         runner = PrefillCudaGraphRunner.__new__(PrefillCudaGraphRunner)
         runner._is_full_backend = is_full_backend
+        pool = (
+            runner_module.LayerSplitDSATokenToKVPool.__new__(
+                runner_module.LayerSplitDSATokenToKVPool
+            )
+            if layer_split
+            else SimpleNamespace()
+        )
+        pool.layer_transfer_counter = counter
         runner.model_runner = SimpleNamespace(
-            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=counter),
+            token_to_kv_pool=pool,
             model=torch.nn.Module(),
         )
         return runner
@@ -912,6 +840,34 @@ class TestPrefillCudaGraphRunnerLayerLoads(CustomTestCase):
         waiter.start()
         waiter.join(timeout=5)
         self.assertFalse(waiter.is_alive())
+
+    def test_layer_split_breakable_replay_uses_counter_registered_after_capture(self):
+        runner = self._runner(None, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter = LayerWiseLoadCounter(num_layers=3)
+        counter.set_consumer(counter.update_producer())
+        runner.model_runner.token_to_kv_pool.layer_transfer_counter = counter
+        replayed = threading.Event()
+
+        def replay():
+            runner._wait_for_layer_loads()
+            replayed.set()
+
+        waiter = threading.Thread(target=replay, daemon=True)
+        waiter.start()
+        for layer in range(2):
+            counter.complete(0, layer)
+        self.assertFalse(replayed.wait(timeout=0.2))
+        counter.complete(0, 2)
+        waiter.join(timeout=5)
+        self.assertFalse(waiter.is_alive())
+        self.assertTrue(replayed.is_set())
+
+    def test_layer_split_breakable_replay_without_host_load_skips_wait(self):
+        counter = SimpleNamespace(consumer_index=-1, wait_until=MagicMock())
+        runner = self._runner(counter, is_full_backend=False, layer_split=True)
+        runner._wait_for_layer_loads()
+        counter.wait_until.assert_not_called()
 
     def test_breakable_replay_of_an_external_body_waits_for_every_layer(self):
         counter = LayerWiseLoadCounter(num_layers=3)

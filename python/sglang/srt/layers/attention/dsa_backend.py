@@ -368,6 +368,21 @@ def _restore_live_rows(output: torch.Tensor, plan: Optional[_RowPlan]) -> torch.
     return output
 
 
+def _in_place_attn_out(
+    attn_output: Optional[torch.Tensor], *, rows: int, heads: int, head_dim: int
+) -> Optional[torch.Tensor]:
+    """The caller's attention output buffer as the kernel's [rows, heads, head_dim] bf16 output, or None
+    when it does not match exactly (then the kernel allocates and the caller copies)."""
+    if (
+        attn_output is None
+        or attn_output.dtype != torch.bfloat16
+        or not attn_output.is_contiguous()
+        or attn_output.numel() != rows * heads * head_dim
+    ):
+        return None
+    return attn_output.view(rows, heads, head_dim)
+
+
 def _adjacent_absorbed_q(
     q_nope: torch.Tensor, q_rope: torch.Tensor
 ) -> Optional[torch.Tensor]:
@@ -1144,15 +1159,9 @@ class DeepseekSparseAttnBackend(
             self.aiter_dsa_metadata_kv_dtype = None
             self.aiter_dsa_kv_last_page_lens = None
             self.aiter_dsa_work_metadata = None
-            self.aiter_dsa_decode_metadata_owner = None
-            self.aiter_dsa_decode_kv_last_page_lens = None
-            self.aiter_dsa_decode_persistent_kwargs = None
             self.aiter_dsa_identity_scale = torch.ones(
                 (), dtype=torch.float32, device=self.device
             )
-            self.aiter_dsa_extend_metadata_owner = None
-            self.aiter_dsa_extend_kv_last_page_lens = None
-            self.aiter_dsa_extend_persistent_kwargs = None
 
             if (
                 self.dsa_prefill_impl == "aiter" or self.dsa_decode_impl == "aiter"
@@ -1292,6 +1301,7 @@ class DeepseekSparseAttnBackend(
             kv_cache_dtype=self.kv_cache_dtype,
             prefill_impl=self.dsa_prefill_impl,
             decode_impl=self.dsa_decode_impl,
+            index_kpool=self.dsa_index_kpool,
         )
 
         if uses_flashinfer_sparse_mla:
@@ -1464,67 +1474,6 @@ class DeepseekSparseAttnBackend(
             "reduce_final_map": self.aiter_dsa_reduce_final_map,
             "reduce_partial_map": self.aiter_dsa_reduce_partial_map,
         }
-
-    def _get_aiter_dsa_decode_metadata(
-        self,
-        metadata_owner: DSAMetadata,
-        page_table_1: torch.Tensor,
-        qo_indptr: torch.Tensor,
-        bs: int,
-        max_seqlen_q: int,
-        q_dtype: torch.dtype,
-        kv_dtype: torch.dtype,
-    ) -> Tuple[torch.Tensor, dict]:
-        if self.aiter_dsa_decode_metadata_owner is not metadata_owner:
-            non_minus1_counts = (page_table_1 != -1).sum(dim=1)
-            self.kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
-
-            prepared = self._prepare_aiter_dsa_decode_metadata(
-                qo_indptr,
-                self.kv_indptr,
-                bs,
-                max_seqlen_q,
-                q_dtype,
-                kv_dtype,
-            )
-            self.aiter_dsa_decode_kv_last_page_lens = prepared.pop("kv_last_page_lens")
-            self.aiter_dsa_decode_persistent_kwargs = prepared
-            self.aiter_dsa_decode_metadata_owner = metadata_owner
-
-        kv_last_page_lens = self.aiter_dsa_decode_kv_last_page_lens
-        persistent_kwargs = self.aiter_dsa_decode_persistent_kwargs
-        assert kv_last_page_lens is not None
-        assert persistent_kwargs is not None
-        return kv_last_page_lens, persistent_kwargs
-
-    def _get_aiter_dsa_extend_metadata(
-        self,
-        metadata_owner: DSAMetadata,
-        qo_indptr: torch.Tensor,
-        kv_indptr: torch.Tensor,
-        bs: int,
-        max_seqlen_q: int,
-        q_dtype: torch.dtype,
-        kv_dtype: torch.dtype,
-    ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        if self.aiter_dsa_extend_metadata_owner is not metadata_owner:
-            prepared = self._prepare_aiter_dsa_decode_metadata(
-                qo_indptr,
-                kv_indptr,
-                bs,
-                max_seqlen_q,
-                q_dtype,
-                kv_dtype,
-            )
-            self.aiter_dsa_extend_kv_last_page_lens = prepared.pop("kv_last_page_lens")
-            self.aiter_dsa_extend_persistent_kwargs = prepared
-            self.aiter_dsa_extend_metadata_owner = metadata_owner
-
-        kv_last_page_lens = self.aiter_dsa_extend_kv_last_page_lens
-        persistent_kwargs = self.aiter_dsa_extend_persistent_kwargs
-        assert kv_last_page_lens is not None
-        assert persistent_kwargs is not None
-        return kv_last_page_lens, persistent_kwargs
 
     def _pad_trtllm_sparse_page_table(
         self, page_table_1: torch.Tensor
@@ -4900,26 +4849,25 @@ class DeepseekSparseAttnBackend(
             )
 
         kv_indptr = self.kv_indptr
+
+        non_minus1_mask = page_table_1 != -1
+        non_minus1_counts = non_minus1_mask.sum(dim=1)
+        kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
+
         kv_indices = self.kv_indices
+        get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs)
 
         kv_last_page_lens = metadata.cu_seqlens_q
         if kv_cache.dtype == fp8_dtype:
-            kv_last_page_lens, aiter_persistent_kwargs = (
-                self._get_aiter_dsa_decode_metadata(
-                    metadata,
-                    page_table_1,
-                    metadata.cu_seqlens_q,
-                    bs,
-                    metadata.max_seq_len_q,
-                    q_kernel.dtype,
-                    kv_cache.dtype,
-                )
+            aiter_persistent_kwargs = self._prepare_aiter_dsa_decode_metadata(
+                metadata.cu_seqlens_q,
+                kv_indptr,
+                bs,
+                metadata.max_seq_len_q,
+                q_kernel.dtype,
+                kv_cache.dtype,
             )
-        else:
-            non_minus1_counts = (page_table_1 != -1).sum(dim=1)
-            kv_indptr[1 : bs + 1] = torch.cumsum(non_minus1_counts, dim=0)
-
-        get_valid_kv_indices(page_table_1, kv_indptr, kv_indices, bs)
+            kv_last_page_lens = aiter_persistent_kwargs.pop("kv_last_page_lens")
 
         mla_decode_fwd(
             q_kernel,
@@ -5008,17 +4956,15 @@ class DeepseekSparseAttnBackend(
         )
         kv_last_page_lens = cu_seqlens_q
         if kv_cache.dtype == fp8_dtype:
-            kv_last_page_lens, aiter_persistent_kwargs = (
-                self._get_aiter_dsa_extend_metadata(
-                    self.forward_metadata,
-                    cu_seqlens_q,
-                    kv_indptr,
-                    num_tokens,
-                    1,
-                    q_kernel.dtype,
-                    kv_cache.dtype,
-                )
+            aiter_persistent_kwargs = self._prepare_aiter_dsa_decode_metadata(
+                cu_seqlens_q,
+                kv_indptr,
+                num_tokens,
+                1,
+                q_kernel.dtype,
+                kv_cache.dtype,
             )
+            kv_last_page_lens = aiter_persistent_kwargs.pop("kv_last_page_lens")
 
         # TODO support more forward_mode
         mla_decode_fwd(
@@ -5361,10 +5307,27 @@ class DeepseekSparseAttnBackend(
                 )
             return _restore_live_rows(out, row_plan), lse
 
+        out_target = None
+        if (
+            is_prefill
+            and kernel_heads == layer.tp_q_head_num
+            and not (row_plan.q_pad_rows or row_plan.meta_pad_rows)
+        ):
+            out_target = _in_place_attn_out(
+                forward_batch._attn_output,
+                rows=batch_size,
+                heads=kernel_heads,
+                head_dim=self.kv_lora_rank,
+            )
         out = flashinfer.decode.trtllm_batch_decode_with_kv_cache_mla(
             query=q,
             block_tables=block_tables,
             seq_lens=seq_lens,
+            out=(
+                None
+                if out_target is None
+                else out_target.view(batch_size, 1, kernel_heads, self.kv_lora_rank)
+            ),
             **attention_kwargs,
         )
         if kernel_heads != layer.tp_q_head_num:
@@ -5697,9 +5660,6 @@ class DeepseekSparseAttnBackend(
         """Get the fill value for sequence length in CUDA graph."""
         return 1
 
-    def on_after_cuda_graph_warmup(self):
-        self.aiter_dsa_decode_metadata_owner = None
-
     def set_dsa_prefill_impl(self, forward_batch: Optional[ForwardBatch] = None):
         """
         Decide all attention prefill dispatch strategies for this batch.
@@ -5857,6 +5817,9 @@ class DeepseekSparseAttnMultiStepBackend:
     needs_cpu_seq_lens: bool = False
     # The runner's RunnerIds, as its per-step backends carry it.
     runner_ids = None
+    # The step backends alias one graph metadata object per batch size
+    # (_decide_shared_step_metadata); stays False for subclasses that bypass __init__.
+    _shares_step_metadata: bool = False
 
     def __init__(
         self,
@@ -5879,6 +5842,28 @@ class DeepseekSparseAttnMultiStepBackend:
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
                 )
             )
+        self._shares_step_metadata = self._decide_shared_step_metadata()
+
+    def _decide_shared_step_metadata(self) -> bool:
+        # Outside a chain draft, replay fills every step from one precomputed object.
+        # KPool fusion and custom kernel metadata keep their per-step paths.
+        first = self.attn_backends[0]
+        return (
+            len(self.attn_backends) >= 2
+            and not first.draft_decode_len
+            and not first.experimental_kpool_metadata_fusion
+            and not any(
+                backend.requires_eager_metadata for backend in self.attn_backends
+            )
+        )
+
+    def _share_step_metadata(self, bs: int) -> None:
+        first = self.attn_backends[0]
+        metadata = first.decode_cuda_graph_metadata[bs]
+        for backend in self.attn_backends[1:]:
+            backend.set_dsa_prefill_impl(forward_batch=None)
+            backend.decode_cuda_graph_metadata[bs] = metadata
+            backend.forward_metadata = metadata
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         for i in range(self.speculative_num_steps - 1):
@@ -5905,6 +5890,12 @@ class DeepseekSparseAttnMultiStepBackend:
                 forward_mode=ForwardMode.DECODE,
             )
         if in_capture:
+            if self._shares_step_metadata:
+                self.attn_backends[0].init_forward_metadata_out_graph(
+                    inner_fb, in_capture=True
+                )
+                self._share_step_metadata(forward_batch.batch_size)
+                return
             for i in range(self.speculative_num_steps - 1):
                 self.attn_backends[i].init_forward_metadata_out_graph(
                     inner_fb, in_capture=True
@@ -5944,6 +5935,14 @@ class DeepseekSparseAttnMultiStepBackend:
             seq_lens_cpu=forward_batch.seq_lens_cpu,
             forward_mode=ForwardMode.DECODE,
         )
+
+        if self._shares_step_metadata:
+            first = self.attn_backends[0]
+            first.init_forward_metadata_replay_cuda_graph_from_precomputed(
+                bs=bs, precomputed=precomputed, forward_mode=ForwardMode.DECODE
+            )
+            self._share_step_metadata(bs)
+            return
 
         if self.attn_backends[0].experimental_kpool_metadata_fusion:
             first = self.attn_backends[0]
@@ -6110,7 +6109,3 @@ class DeepseekSparseAttnMultiStepBackend:
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         for i in range(self.speculative_num_steps - 1):
             self.attn_backends[i].init_forward_metadata_in_graph(forward_batch)
-
-    def on_after_cuda_graph_warmup(self):
-        for backend in self.attn_backends:
-            backend.on_after_cuda_graph_warmup()

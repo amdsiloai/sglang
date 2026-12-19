@@ -71,7 +71,6 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
-from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -115,10 +114,11 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
+)
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_parallel,
     get_spec,
 )
@@ -908,39 +908,21 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
-    prefill_graph_enter_late_layer_tail = (
-        DeepseekV4AttnBackend.prefill_graph_enter_late_layer_tail
-    )
-    prefill_graph_exit_late_layer_tail = (
-        DeepseekV4AttnBackend.prefill_graph_exit_late_layer_tail
-    )
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
-
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
-    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
-        if self.disables_prefill_cuda_graph:
-            return False
-        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
-
-    @property
-    def disables_prefill_cuda_graph(self) -> bool:
-        return (
-            self.enable_hip_prefill_graph_tail
-            and self.enable_decoder_swa_bounded_replay
-            and get_parallel().attn_dp_size > 1
-        )
-
+    can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
     vote_prefill_cuda_graph = DeepseekV4AttnBackend.vote_prefill_cuda_graph
-    _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
+    # the late-layer tail block of the prefill graph: one request-cap capacity, sliced
+    # per captured shape, over persistent buffers the captured segments read by address
     _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail
     _prefill_graph_tail_capacity = DeepseekV4AttnBackend._prefill_graph_tail_capacity
     _prefill_graph_tail_block_rows = (
         DeepseekV4AttnBackend._prefill_graph_tail_block_rows
     )
     _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
-    _prefill_graph_tail_metadata = DeepseekV4AttnBackend._prefill_graph_tail_metadata
+    _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
     _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
     _low_ratio_compress = DeepseekV4AttnBackend._low_ratio_compress
     _low_ratio_compress_decode = DeepseekV4AttnBackend._low_ratio_compress_decode
@@ -1032,9 +1014,6 @@ class DeepseekV4HipRadixBackend(
         # The source layer whose KV write_tail_source_kv wrote for every row; cleared in
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
-        self.enable_hip_prefill_graph_tail = (
-            envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
-        )
         # Prefill CUDA graph tail: capacity, persistent row buffers, one metadata
         # per block size, and the clamped non-padded count the MoE reads in-graph.
         self._bcg_tail_capacity: Optional[int] = None
@@ -2273,32 +2252,12 @@ class DeepseekV4HipRadixBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self._refresh_fp4_prefill_workspace(forward_batch)
-        metadata = self.forward_metadata
-        if self._builds_low_ratio_extend_rows(
-            metadata=metadata, forward_batch=forward_batch
-        ):
-            metadata.low_ratio_req_indices = token_req_indices(
-                forward_batch, num_tokens=forward_batch.positions.shape[0]
-            )
-            metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
-        )
-
-    @staticmethod
-    def _builds_low_ratio_extend_rows(*, metadata, forward_batch: ForwardBatch) -> bool:
-        return (
-            isinstance(metadata, DSV4Metadata)
-            and bool(metadata.core_metadata.low_ratios)
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not dsa_use_prefill_cp(forward_batch)
-            # A captured graph would bind these rows by address.
-            and not get_is_capture_mode()
-            and not get_flags().dp.capturing_prefill_graph
         )
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
@@ -2550,6 +2509,8 @@ class DeepseekV4HipRadixBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         self.forward_metadata = tail_metadata
         window = self.token_to_kv_pool.request_window
         if window is not None:
@@ -2628,8 +2589,6 @@ class DeepseekV4HipRadixBackend(
         self, forward_batch: ForwardBatch
     ) -> DSV4Metadata:
         self._opus_prefill_state = None
-        # The tail's rows are batch-sized, so the captured segments cannot hold them.
-        self.tail_forward_metadata = None
         if not self.low_ratios:
             self.forward_metadata = self._build_forward_metadata(
                 forward_batch,
@@ -2691,7 +2650,6 @@ class DeepseekV4HipRadixBackend(
         static_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
         self._opus_prefill_state = None
-        self.tail_forward_metadata = None
         if not self.low_ratios:
             replay_batch = (
                 static_forward_batch

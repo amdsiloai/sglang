@@ -18,7 +18,6 @@ from sglang.srt.layers.quantization.dequantization import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import (
-    _aiter_situ_uses_a4w4,
     _aiter_situ_uses_gu_interleaved_weights,
 )
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
@@ -969,19 +968,18 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         layer.w2_weight = torch.nn.Parameter(qw2_weight, requires_grad=False)
 
-    def _shuffle_a16w4(self, layer: torch.nn.Module, gate_up: bool) -> None:
-        """Preshuffle for the A16W4 / A8W4 kernels: w13 gate/up-interleaved
-        when ``gate_up`` (A8W4), separated otherwise (A16W4).
+    def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
+        """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
 
         Scales stay 2-D; opus_moe rejects the 3-D form the a4w4 path keeps.
         """
         num_experts = layer.w13_weight_scale.shape[0]
 
-        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, gate_up)
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
         w13_weight_scale = shuffle_scale_a16w4(
             layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
             num_experts,
-            gate_up,
+            True,
         )
         layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
         w2_weight_scale = shuffle_scale_a16w4(
@@ -1037,19 +1035,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             assert layer.w13_weight_scale.dtype == torch.uint8
             assert layer.w2_weight_scale.dtype == torch.uint8
 
-        # AITER picks the SiTUv2 activation dtype at runtime. A8W4 reads the
-        # GU-interleaved layout and the A16W4 default the separated one, both
-        # with 2-D scales from _shuffle_a16w4. A4W4 takes the generic path
-        # below. The mxfp4 MoE method agrees.
+        # AITER picks the SiTUv2 activation dtype at runtime: A8W4 and the
+        # A16W4 default read the preshuffled GU-interleaved layout, only A4W4
+        # reads the separated layout below. The mxfp4 MoE method agrees.
         if (
             _is_shuffle_moe_mxfp4
             and not _is_gfx1250
             and layer.moe_runner_config.activation == "situ"
-            and not _aiter_situ_uses_a4w4()
+            and _aiter_situ_uses_gu_interleaved_weights()
         ):
-            self._shuffle_a16w4(
-                layer, gate_up=_aiter_situ_uses_gu_interleaved_weights()
-            )
+            self._shuffle_gu_interleaved(layer)
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     build_dispatcher_quant_config(
@@ -1291,6 +1286,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
+        from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
@@ -1352,7 +1348,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             precision_config=self.w2_precision_config,
         )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
-        # rows) without reducing over top_k, so do the reduction here.
+        # rows) without reducing over top_k, so reduce here, in one kernel that
+        # skips the other ranks' slots and writes x.dtype.
         out = out.view(num_tokens, top_k, -1)
-        out = out.masked_fill(~valid.view(num_tokens, top_k, 1), 0).sum(dim=1)
-        return StandardCombineInput(hidden_states=out.to(x.dtype))
+        out = reduce(
+            out,
+            dim=1,
+            mask=valid.view(num_tokens, top_k, 1).expand(out.shape),
+            y_dtype=x.dtype,
+        )[0]
+        return StandardCombineInput(hidden_states=out)

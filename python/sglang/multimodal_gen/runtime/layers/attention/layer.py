@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import functools
 import os
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from typing import Literal, Type
 
@@ -68,13 +68,11 @@ from sglang.multimodal_gen.runtime.layers.attention.turbo_layer import (
     async_a2a_communicate,
 )
 from sglang.multimodal_gen.runtime.layers.usp import (
-    _can_use_packed_qkv_a2a_4d,
     _ipc_input_a2a_qkv,
     _merge_attention_partials,
     _ring_attention_varlen,
     _usp_input_all_to_all,
     _usp_input_all_to_all_qkv,
-    _usp_input_all_to_all_qkv_behind_prefix,
     _usp_input_all_to_all_varlen,
     _usp_output_all_to_all,
     _usp_output_all_to_all_varlen,
@@ -112,13 +110,33 @@ _VARLEN_FA_ENABLED = os.environ.get("SGLANG_VARLEN_FA", "1") != "0"
 # and run dense attention on the padded layout.
 _SP_PAD_MASK_DISABLED = envs.SGLANG_DIFFUSION_DISABLE_SP_PAD_MASK
 
-# Dense backends the head-group pipeline runs against: each computes a head
-# independently, so a head group comes out as those heads do in the full call
-# (FlashAttention on Hopper, cuDNN SDPA on Blackwell).
+# Backends the head-group pipeline runs against: each computes a head
+# independently, so a head group comes out as those heads do in the full call.
+# Supported backends: FlashAttention (Hopper), cuDNN SDPA (Blackwell),
+# and SubBlock sparse attention.
 PIPELINED_ATTENTION_BACKENDS = (
     AttentionBackendEnum.FA,
     AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+    AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
 )
+
+
+def supports_pipelined_attention(
+    backend: AttentionBackendEnum, impl: AttentionImpl, device: torch.device
+) -> bool:
+    if backend not in PIPELINED_ATTENTION_BACKENDS:
+        return False
+    if backend is AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN:
+        # Prepared Sage opt-in quantizes before A2A in _minimax_h3_attention_core_impl.
+        if getattr(impl.schedule, "quantize_before_a2a", False):
+            return False
+        # SpargeAttention's SM90 Sage kernels launch on the default CUDA stream.
+        if (
+            impl.schedule.compute_mode == "sage_fp8"
+            and torch.cuda.get_device_capability(device) == (9, 0)
+        ):
+            return False
+    return True
 
 
 def _resolve_sp_attention_mode(
@@ -994,7 +1012,6 @@ class USPAttention(nn.Module):
         q_prefix: torch.Tensor | None = None,
         k_prefix: torch.Tensor | None = None,
         v_prefix: torch.Tensor | None = None,
-        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Forward pass for USPAttention.
@@ -1018,9 +1035,6 @@ class USPAttention(nn.Module):
                 Callers may pass ``build_varlen_mask_meta(attn_mask)`` or a
                 known contiguous padding gap. Masked query rows are zero-filled
                 on output (differs from SDPA semantics).
-            output: optional [B, S_local, H, D] view (heads contiguous in a row)
-                that the plain Ulysses path writes the result into; other
-                paths return their own tensor, so compare data pointers.
 
         Note: Replicated tensors are not supported in this implementation.
         When skip_sequence_parallel=True (set at construction time), all SP
@@ -1664,7 +1678,7 @@ class USPAttention(nn.Module):
         # Ulysses-style All-to-All to restore original sharding
         if sp_size > 1:
             # -> [B, S_local, H, D]
-            out = _usp_output_all_to_all(out, head_dim=2, out=output)
+            out = _usp_output_all_to_all(out, head_dim=2)
 
         return out
 
@@ -1720,7 +1734,6 @@ class USPAttention(nn.Module):
         q_prefix: torch.Tensor | None = None,
         k_prefix: torch.Tensor | None = None,
         v_prefix: torch.Tensor | None = None,
-        output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch, rows, heads = q.shape[:3]
         skip_sp = self.skip_sequence_parallel or skip_sequence_parallel_override
@@ -1731,17 +1744,7 @@ class USPAttention(nn.Module):
         if q_prefix is not None and attn_mask is not None:
             # The masked local path attends over the segmented prefix rows too.
             rows += q_prefix.shape[1]
-        shape = (batch, rows, heads, v.shape[-1])
-        # A caller buffer with the same layout receives the replayed output
-        # directly, so the caller can use it without an extra copy.
-        if (
-            output is not None
-            and tuple(output.shape) == shape
-            and output.dtype == q.dtype
-            and output.device == q.device
-        ):
-            return output
-        return q.new_empty(shape)
+        return q.new_empty((batch, rows, heads, v.shape[-1]))
 
     def _pipelined_ulysses(
         self,
@@ -1774,7 +1777,7 @@ class USPAttention(nn.Module):
             envs.SGLANG_DIFFUSION_FLASHINFER_ULYSSES
             or not q.is_cuda
             or groups in (0, 1)
-            or self.backend not in PIPELINED_ATTENTION_BACKENDS
+            or not supports_pipelined_attention(self.backend, self.attn_impl, q.device)
             or torch.compiler.is_compiling()
             or torch.cuda.is_current_stream_capturing()
         ):
@@ -2399,6 +2402,48 @@ class USPAttention(nn.Module):
                 scale=self.softmax_scale,
             ).transpose(1, 2)
 
+    def forward_ulysses_kv_prefix(
+        self,
+        q: torch.Tensor,
+        k_prefix: torch.Tensor,
+        v_prefix: torch.Tensor,
+        project_k: Callable[[], torch.Tensor],
+        project_v: Callable[[], torch.Tensor],
+        ctx_attn_metadata,
+    ) -> torch.Tensor:
+        """Overlap target projections and Ulysses exchanges for one cached sample."""
+        group = get_sp_group().ulysses_group
+        size = get_ulysses_parallel_world_size()
+        _, seq, heads, dim = q.shape
+        local_heads = heads // size
+        pending = []
+
+        def exchange(x, offset=0):
+            send = x.view(seq, size, local_heads, dim).transpose(0, 1).contiguous()
+            # For batch one, source rank order is already global sequence order.
+            # Receive the target rows directly after the replicated prefix.
+            out = x.new_empty((1, offset + size * seq, local_heads, dim))
+            work = torch.distributed.all_to_all_single(
+                out[:, offset:].view_as(send), send, group=group, async_op=True
+            )
+            # Keep each packed input live until the consumer stream has joined.
+            pending.append((work, send))
+            return out
+
+        prefix = k_prefix.shape[1]
+        q = exchange(q)
+        k = exchange(project_k(), prefix)
+        v = exchange(project_v(), prefix)
+
+        # Only write the disjoint prefix rows while the exchanges are in flight.
+        start = get_ulysses_parallel_rank() * local_heads
+        k[:, :prefix].copy_(k_prefix.narrow(2, start, local_heads))
+        v[:, :prefix].copy_(v_prefix.narrow(2, start, local_heads))
+        for work, _ in pending:
+            work.wait()
+        out = self.attn_impl.forward(q, k, v, ctx_attn_metadata)
+        return _usp_output_all_to_all(out, head_dim=2)
+
     def forward_with_replicated_kv_prefix(
         self,
         q: torch.Tensor,
@@ -2479,23 +2524,7 @@ class USPAttention(nn.Module):
             return self.attn_impl.forward(q_group, k_group, v_group, ctx_attn_metadata)
 
         def sequential():
-            packed_ok = _can_use_packed_qkv_a2a_4d(
-                q, k_shard, v_shard, get_ulysses_parallel_world_size()
-            )
-            if packed_ok and q.shape[0] == 1 and get_ring_parallel_world_size() == 1:
-                h_local = q.shape[2] // get_ulysses_parallel_world_size()
-                heads = slice(u_rank * h_local, (u_rank + 1) * h_local)
-                q_all, k_all, v_all = _usp_input_all_to_all_qkv_behind_prefix(
-                    q, k_shard, v_shard, k_rep[:, :, heads], v_rep[:, :, heads]
-                )
-                out = self.attn_impl.forward(q_all, k_all, v_all, ctx_attn_metadata)
-                return _usp_output_all_to_all(out, head_dim=2)
-            if packed_ok:
-                # One packed collective moves Q and the K/V suffix together.
-                q_gathered, k_gathered, v_gathered = _usp_input_all_to_all_qkv(
-                    q, k_shard, v_shard
-                )
-            elif (
+            if (
                 q.device.type == "cuda"
                 and get_ulysses_parallel_world_size() > 1
                 and not torch.compiler.is_compiling()

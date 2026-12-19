@@ -10,10 +10,8 @@ import torch.distributed as dist
 from torch.distributed.tensor.experimental._attention import _cp_options
 
 from sglang.kernels.ops.diffusion import (
-    can_use_pack_qkv_norm_rope,
     pack_qkv_destination_major,
     pack_qkv_destination_major_cpu,
-    pack_qkv_norm_rope_destination_major,
     usp_merge_heads,
 )
 from sglang.multimodal_gen.runtime.distributed.device_communicators import (
@@ -709,98 +707,6 @@ def _usp_input_all_to_all_qkv(
     return q.contiguous(), k.contiguous(), v.contiguous()
 
 
-def can_exchange_qkv_norm_rope(segments, rope: torch.Tensor) -> bool:
-    """Whether ``ulysses_exchange_qkv_norm_rope`` can serve these inputs."""
-    world_size = get_ulysses_parallel_world_size()
-    return world_size > 1 and can_use_pack_qkv_norm_rope(segments, rope, world_size)
-
-
-def ulysses_exchange_qkv_norm_rope(
-    segments,
-    rope: torch.Tensor,
-    eps: float,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Ulysses input exchange that applies Q/K RMSNorm + RoPE while packing.
-
-    ``segments`` and ``rope`` are as in ``pack_qkv_norm_rope_destination_major``
-    (batch 1, segments in token order). Returns ``[1, s_global, h_local, 128]``
-    Q/K/V like ``_usp_input_all_to_all_qkv`` on the normalized and rotated
-    inputs. Callers check the inputs with ``can_exchange_qkv_norm_rope`` first.
-    """
-    if not can_exchange_qkv_norm_rope(segments, rope):
-        raise ValueError("invalid input for ulysses_exchange_qkv_norm_rope")
-    world_size = get_ulysses_parallel_world_size()
-    first = segments[0][0]
-    rows, head_size = rope.shape[0], first.shape[-1]
-    h_local = first.shape[1] // world_size
-    packed = pack_qkv_norm_rope_destination_major(
-        segments,
-        rope,
-        eps,
-        world_size,
-        out=_a2a_staging_buffer(
-            "usp_packed_qkv_src",
-            (world_size, rows, h_local, 3 * head_size),
-            first.dtype,
-            first.device,
-        ),
-    )
-    packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
-    # Rank j's rows arrive at offset j * rows, so this view is sequence-major.
-    packed = packed.view(1, world_size * rows, h_local, 3 * head_size)
-    q, k, v = packed.split(head_size, dim=-1)
-    # Copy out before the staging buffer is recycled by the next collective.
-    return q.contiguous(), k.contiguous(), v.contiguous()
-
-
-def _usp_input_all_to_all_qkv_behind_prefix(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    k_prefix: torch.Tensor,
-    v_prefix: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Packed Ulysses input exchange that writes K/V right after a local prefix.
-
-    q/k/v: [1, s_local, h, d]; k_prefix/v_prefix: [1, p, h_local, d], already
-    sliced to this rank's heads. Returns q [1, s_global, h_local, d] and K/V
-    [1, p + s_global, h_local, d], equal to concatenating the prefix in front
-    of the gathered K/V. Callers check ``_can_use_packed_qkv_a2a_4d`` first.
-    """
-    world_size = get_ulysses_parallel_world_size()
-    _, s_local, h_global, d = q.shape
-    h_local = h_global // world_size
-    if current_platform.is_cpu():
-        pack_fn = pack_qkv_destination_major_cpu
-    else:
-        pack_fn = pack_qkv_destination_major
-
-    packed = pack_fn(
-        q.view(s_local, h_global, d),
-        k.view(s_local, h_global, d),
-        v.view(s_local, h_global, d),
-        world_size,
-        out=_a2a_staging_buffer(
-            "usp_packed_qkv_src",
-            (world_size, s_local, h_local, 3 * d),
-            q.dtype,
-            q.device,
-        ),
-    )
-    packed = _usp_all_to_all_single(packed, role="usp_packed_qkv_recv")
-    packed = packed.view(1, world_size * s_local, h_local, 3 * d)
-    q_out = packed[..., :d].contiguous()
-    prefix = k_prefix.shape[1]
-    kv_shape = (1, prefix + world_size * s_local, h_local, d)
-    k_out = q.new_empty(kv_shape)
-    v_out = q.new_empty(kv_shape)
-    k_out[:, :prefix].copy_(k_prefix)
-    v_out[:, :prefix].copy_(v_prefix)
-    k_out[:, prefix:].copy_(packed[..., d : 2 * d])
-    v_out[:, prefix:].copy_(packed[..., 2 * d :])
-    return q_out, k_out, v_out
-
-
 def _usp_input_all_to_all_varlen(
     x: torch.Tensor, seq_lens: list[int], head_dim: int = 1
 ) -> torch.Tensor:
@@ -891,9 +797,7 @@ def _usp_input_all_to_all_varlen(
     return x
 
 
-def _usp_output_all_to_all(
-    x: torch.Tensor, head_dim: int = 1, out: torch.Tensor | None = None
-) -> torch.Tensor:
+def _usp_output_all_to_all(x: torch.Tensor, head_dim: int = 1) -> torch.Tensor:
     """
     Perform Ulysses-style output all-to-all over the head dimension (inverse of input).
 
@@ -910,9 +814,6 @@ def _usp_output_all_to_all(
 
     Returns:
         Tensor with the same dim order as input, with heads gathered and sequence sharded.
-        With head_dim=2, ``out`` (a [b, s_local, h, d] view with heads contiguous in
-        a row) may receive the result; callers compare data pointers, since the
-        other exchange paths return their own tensor.
     """
     world_size = get_ulysses_parallel_world_size()
     if world_size <= 1:
@@ -960,7 +861,7 @@ def _usp_output_all_to_all(
         x = x.permute(2, 0, 3, 1, 4).contiguous().reshape(b, h_global, s_local, d)
     else:  # head_dim == 2
         # Shape transition: [world_size, s_local, b, h_local, d] -> [b, s_local, world_size, h_local, d]
-        x = usp_merge_heads(x, out=out).reshape(b, s_local, h_global, d)
+        x = usp_merge_heads(x).reshape(b, s_local, h_global, d)
 
     return x
 

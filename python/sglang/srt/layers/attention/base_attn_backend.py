@@ -183,10 +183,8 @@ class AttentionBackend(ABC):
         """Whether metadata preparation has host work required on every replay."""
         return False
 
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
+    def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
+        return self.requires_eager_metadata
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
@@ -279,9 +277,6 @@ class AttentionBackend(ABC):
 
     # True when prefill graph metadata can use ForwardBatch.max_seq_len_override.
     supports_prefill_cuda_graph_max_context_size: bool = False
-    # True when the backend refuses every prefill graph in this configuration:
-    # no prefill graph is captured, and every prefill step runs eagerly.
-    disables_prefill_cuda_graph: bool = False
     # Replayed context limit when the user sets none; None when nothing the backend
     # captures depends on the context length.
     prefill_cuda_graph_default_max_seq_len: Optional[int] = None
