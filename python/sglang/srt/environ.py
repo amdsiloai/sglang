@@ -3026,6 +3026,8 @@ class Envs:
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
+    # ROCm gfx950 only: fused Conv1D + QKV + gate producer for Qwen3.8 GDN prefill.
+    SGLANG_QWEN38_GDN_PREFILL_PROLOGUE_FUSION = EnvBool(False)
 
     # ===================================================================
     # Plugin system
