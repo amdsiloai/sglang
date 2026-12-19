@@ -267,6 +267,7 @@ class DatasetArgs(OptionGroup):
         "mmmu",
         "image",
         "video",
+        "audio",
         "mooncake",
         "longbench_v2",
         "speed-bench",
