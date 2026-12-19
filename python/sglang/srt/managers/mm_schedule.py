@@ -272,6 +272,20 @@ def _can_skip_pre_embed_feature_move(data_embedding_func: DataEmbeddingFunc) -> 
     }
 
 
+def _encoder_batches_on_hip(data_embedding_func: DataEmbeddingFunc) -> bool:
+    # A data-parallel encoder never runs the whole cross-request batch on one rank.
+    owner = getattr(data_embedding_func, "__self__", None)
+    if owner is None or getattr(data_embedding_func, "__name__", None) != (
+        "get_image_feature"
+    ):
+        return False
+    return (
+        owner.__class__.__name__
+        in {"Inkling2ForConditionalGeneration", "Inkling2LoopForConditionalGeneration"}
+        and owner.dp_vision_encode
+    )
+
+
 def _move_items_to_device(
     items: List[MultimodalDataItem],
     device: torch.device,
