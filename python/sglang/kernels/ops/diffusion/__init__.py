@@ -207,6 +207,8 @@ _EXPORTS: dict[str, str] = {
     "fused_inplace_helios_qk_rope": "rope.helios_qk_rope_jit",
     "apply_rotary_embedding": "rope.rotary_triton",
     "fused_complex_rope": "rope.complex_rope_triton",
+    "can_use_qknorm_complex_rope_strided": "rope.qknorm_complex_rope_strided_triton",
+    "qknorm_complex_rope_strided": "rope.qknorm_complex_rope_strided_triton",
     "can_use_gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
     "gated_residual_add": "norm.gated_residual_layernorm_modulate_triton",
     "gated_residual_layernorm_modulate": "norm.gated_residual_layernorm_modulate_triton",
@@ -590,6 +592,7 @@ for _op, _symbol in (
     ("helios_qk_rope", "fused_inplace_helios_qk_rope"),
 ):
     _register(_symbol, KernelBackend.JIT, spec.CUDA_ONLY, op=_op)
+_register("qknorm_complex_rope_strided", KernelBackend.TRITON, spec.HIP_ONLY)
 _register(
     "fused_complex_rope", KernelBackend.TRITON, spec.CUDA_OR_HIP, op="complex_rope"
 )

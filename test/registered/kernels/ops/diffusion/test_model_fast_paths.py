@@ -2120,7 +2120,7 @@ _QWEN21_ROCM_KERNELS = (
     "gated_residual_add",
     "gated_residual_layernorm_modulate",
     "fused_complex_rope",
-    "qknorm_complex_rope",
+    "qknorm_complex_rope_strided",
 )
 
 
