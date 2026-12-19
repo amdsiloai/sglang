@@ -55,7 +55,6 @@ from sglang.srt.eplb.expert_location_dispatch import (
 from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
-    hip_fused_moe_routing,
     is_moe_input_scattered_across_dp_ranks,
 )
 from sglang.srt.layers.moe.utils import (
@@ -75,6 +74,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_parallel,
     get_server_args,
+    process_model_config,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import (
@@ -323,6 +323,17 @@ class TopKConfig:
     _correction_bias_cache_key: Optional[Tuple] = field(
         default=None, init=False, repr=False, compare=False
     )
+    _sigmoid_pad_mask_eligible: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        self._sigmoid_pad_mask_eligible = (
+            _is_cuda
+            and not _use_aiter
+            and self.scoring_func == "sigmoid"
+            and _is_ergo_model()
+        )
 
     @property
     def num_shared_topk_slots(self) -> int:
@@ -430,6 +441,15 @@ class BypassedTopKOutput(NamedTuple):
                 "this MoE kernel routes directly from logits."
             )
         return self.raw_router_logits
+
+    @property
+    def needs_select_experts(self) -> bool:
+        """Whether routing straight from logits would skip select_experts work: the
+        placement remap, routed-expert capture, distribution recording or simulation."""
+        return (
+            self.expert_location_dispatch_info is not None
+            or select_experts_hooks_enabled(self.topk_config)
+        )
 
     def to_standard(self, layer_id: Optional[int] = None) -> StandardTopKOutput:
         """Materialize routing tensors. Used by MoE kernels that need explicit
@@ -1662,6 +1682,7 @@ def biased_topk_jit_kernel_impl(
     router_logits_partials: Optional[torch.Tensor] = None,
     num_shared_append: int = 0,
     dp_real_rows: Optional[torch.Tensor] = None,
+    mask_padded_rows: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """num_shared_append is only workable when router_logits_partials is not None
     and it is only used by rocm_router_gate"""
@@ -1723,7 +1744,11 @@ def biased_topk_jit_kernel_impl(
             apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             num_token_non_padded=(
                 num_token_non_padded
-                if _fused_gate_masks_padded_rows(scoring_func)
+                if (
+                    _fused_gate_masks_padded_rows(scoring_func)
+                    if mask_padded_rows is None
+                    else mask_padded_rows
+                )
                 else None
             ),
             # Optional FlashInfer routed-MoE packed ids, written in the same launch.
@@ -1894,6 +1919,50 @@ def _fused_gate_masks_padded_rows(scoring_func: str) -> bool:
     # Sigmoid is excluded: a padding count bypasses moe_fused_gate's radix fast
     # path, and HIP fills padded ids with 0, not -1.
     return _is_cuda and not _use_aiter and scoring_func == "sqrtsoftplus"
+
+
+def _is_ergo_model() -> bool:
+    try:
+        config = process_model_config()
+    except Exception:
+        return False
+    return getattr(getattr(config, "hf_config", None), "model_type", None) == "ergo"
+
+
+def _sigmoid_gate_masks_padded_rows(
+    topk_config: TopKConfig,
+    gating_output: torch.Tensor,
+    topk: int,
+    num_fused_shared_experts: int,
+    num_token_non_padded: Optional[torch.Tensor],
+) -> bool:
+    if (
+        not topk_config._sigmoid_pad_mask_eligible
+        or topk_config.scoring_func != "sigmoid"
+    ):
+        return False
+    if (
+        num_token_non_padded is None
+        or not num_token_non_padded.is_cuda
+        or num_token_non_padded.dtype != torch.int32
+        or num_token_non_padded.numel() != 1
+    ):
+        return False
+    from sglang.kernels.ops.moe import moe_route_warp
+
+    return (
+        gating_output.is_cuda
+        and gating_output.dim() == 2
+        and moe_route_warp.covered(
+            gating_output.dtype,
+            gating_output.shape[1],
+            topk,
+            topk_config.scoring_func,
+            num_fused_shared_experts,
+            1,
+            1,
+        )
+    )
 
 
 def _fused_gate_emits_packed_ids(
@@ -2073,10 +2142,7 @@ def biased_grouped_topk_gpu(
     routed_scaling_factor: Optional[float] = None,
     apply_routed_scaling_factor_on_output: Optional[bool] = False,
     dp_pad_rows: Optional[_DpPadRows] = None,
-    radix4_bias: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``radix4_bias``: ``correction_bias`` already in the gating dtype, so the
-    radix4 router does not cast it per call."""
     num_tokens = gating_output.shape[0]
     num_experts = gating_output.shape[1]
     experts_per_group = (
@@ -2245,33 +2311,27 @@ def biased_grouped_topk_gpu(
             f"Number of tokens mismatch: hidden_states.shape[0] = {hidden_states.shape[0]}, gating_output.shape[0] = {gating_output.shape[0]}"
         )
         scaling = routed_scaling_factor if routed_scaling_factor is not None else 1.0
-
-        if envs.SGLANG_K3_RADIX4_TOPK.get():
-            from sglang.kernels.ops.moe import moe_route_radix4
-
-            # radix4 routes in the gating dtype, while the aiter fallback below
-            # keeps an fp32 bias. A token's experts can therefore differ between
-            # batches on either side of the radix4 size limit.
-            if radix4_bias is None:
-                radix4_bias = correction_bias.to(dtype=gating_output.dtype)
-            # Gated on the routing shape. Kimi-K3 (896 experts, top-16,
-            # ungrouped) is the only config covered for now; anything else
-            # falls back to aiter.
-            if moe_route_radix4.available() and moe_route_radix4.covered(
-                gating_output, radix4_bias, topk, num_expert_group, topk_group
-            ):
-                return moe_route_radix4.route_radix4(
-                    gating_output, radix4_bias, topk, renormalize, scaling
-                )
-
-        # Don't re-downcast an fp32 bias for aiter: an offset bias loses too
-        # many levels in bf16 and reorders top-k.
+        # Preserve fp32 bias precision on both routers; dispatch must not change
+        # a token's routing when its batch crosses the radix4 size limit.
         if correction_bias.dtype == torch.float32:
             route_logits = gating_output.to(torch.float32)
             route_bias = correction_bias
         else:
             route_logits = gating_output
             route_bias = correction_bias.to(dtype=gating_output.dtype)
+
+        if envs.SGLANG_K3_RADIX4_TOPK.get():
+            from sglang.kernels.ops.moe import moe_route_radix4
+
+            # Gated on the routing shape. Kimi-K3 (896 experts, top-16,
+            # ungrouped) is the only config covered for now; anything else
+            # falls back to aiter.
+            if moe_route_radix4.available() and moe_route_radix4.covered(
+                route_logits, route_bias, topk, num_expert_group, topk_group
+            ):
+                return moe_route_radix4.route_radix4(
+                    route_logits, route_bias, topk, renormalize, scaling
+                )
 
         topk_weights = torch.empty((token, topk), dtype=torch.float32, device=device)
         topk_ids = torch.empty((token, topk), dtype=torch.int32, device=device)
@@ -2514,6 +2574,18 @@ def routing_simulation_enabled() -> bool:
     return (
         envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.get()
         or envs.SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS.get()
+    )
+
+
+def select_experts_hooks_enabled(topk_config: TopKConfig) -> bool:
+    """Whether select_experts' capture, recording or simulation hooks must run."""
+    return (
+        (
+            topk_config.allow_routed_experts_capture
+            and get_global_experts_capturer() is not None
+        )
+        or get_exec().moe.expert_distribution_recorder_mode is not None
+        or routing_simulation_enabled()
     )
 
 
@@ -3076,22 +3148,16 @@ def select_experts(
     # Only aiter_biased_grouped_topk wants the bias in the gating dtype. The JIT
     # router returns before it in biased_grouped_topk_gpu and upcasts the bias
     # in-register, so downcasting here would only buy it a per-call cast back.
-    # An fp32 bias stays fp32 for aiter; radix4 gets the cached gating-dtype copy.
-    radix4_bias = None
+    # An fp32 bias stays fp32: biased_grouped_topk_gpu then routes in fp32.
     if (
         _use_aiter
         and use_grouped_topk
         and correction_bias is not None
+        and correction_bias.dtype != torch.float32
         and not envs.SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK.get()
         and dynamic_expert_bias is None
     ):
-        if correction_bias.dtype != torch.float32:
-            correction_bias = topk_config.correction_bias_for_dtype(router_logits.dtype)
-        elif (
-            envs.SGLANG_K3_RADIX4_TOPK.get()
-            and correction_bias is topk_config.correction_bias
-        ):
-            radix4_bias = topk_config.correction_bias_for_dtype(router_logits.dtype)
+        correction_bias = topk_config.correction_bias_for_dtype(router_logits.dtype)
 
     fold_scale_after_routing = False
     num_routed_topk = top_k - num_shared_topk_slots
@@ -3150,7 +3216,6 @@ def select_experts(
                     and num_shared_topk_slots == 0
                 ),
             )
-            radix4_kwargs = {} if radix4_bias is None else dict(radix4_bias=radix4_bias)
             topk_weights, topk_ids = biased_grouped_topk(
                 hidden_states=hidden_states,
                 gating_output=router_logits,
@@ -3163,7 +3228,6 @@ def select_experts(
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
                 **({"dp_pad_rows": dp_pad_rows} if dp_pad_rows is not None else {}),
-                **radix4_kwargs,
             )
             padded_rows_masked = route_quant_handoff.take_padded_rows_masked()
     elif torch_native and custom_routing_function is None:
@@ -3213,56 +3277,33 @@ def select_experts(
                 ):
                     # the ROCm decode gate writes the aiter shared columns itself
                     _packed_kwargs["num_shared_append"] = num_shared_topk_slots
-            # SGLANG_OPT_HIP_FUSED_MOE_ROUTING: one kernel for top-k + shared slot + sort + MXFP8 quant
-            # above 256 rows; None falls back to the router below.
-            fused_routing = None
-            if hip_fused_moe_routing.enabled():
-                fused_routing = hip_fused_moe_routing.route_or_skip(
-                    hidden_states=hidden_states,
-                    router_logits=router_logits,
-                    correction_bias=correction_bias,
-                    renormalize=renormalize,
-                    routed_scaling_factor=routed_scaling_factor,
-                    shared_w=topk_config.fused_shared_experts_scaling_factor or 1.0,
-                    num_token_non_padded=num_token_non_padded,
-                    skip_reasons=(
-                        ("no aiter", not _use_aiter),
-                        ("scoring", scoring_func != "sqrtsoftplus"),
-                        ("shared slots", num_shared_topk_slots != 1),
-                        (
-                            "per-rank shared slots",
-                            has_per_rank_fused_shared_slots(num_shared_topk_slots),
-                        ),
-                        ("packed ids", packed_topk is not None),
-                        ("split-K partials", router_logits_partials is not None),
-                        ("routing overridden", routing_overridden),
-                        (
-                            "expert remapping",
-                            expert_location_dispatch_info is not None
-                            and is_expert_remapping_enabled(),
-                        ),
-                    ),
+            mask_padded_rows = _fused_gate_masks_padded_rows(scoring_func) or (
+                _biased_topk is biased_topk_jit_kernel_impl
+                and _sigmoid_gate_masks_padded_rows(
+                    topk_config,
+                    router_logits,
+                    top_k_for_gate,
+                    num_shared_topk_slots_for_gate,
+                    num_token_non_padded,
                 )
-            if fused_routing is None:
-                topk_weights, topk_ids = _biased_topk(
-                    hidden_states=hidden_states,
-                    gating_output=router_logits,
-                    correction_bias=correction_bias,
-                    topk=top_k_for_gate,
-                    renormalize=renormalize,
-                    scoring_func=scoring_func,
-                    num_fused_shared_experts=num_shared_topk_slots_for_gate,
-                    routed_scaling_factor=routed_scaling_factor,
-                    num_token_non_padded=num_token_non_padded,
-                    expert_location_dispatch_info=expert_location_dispatch_info,
-                    apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
-                    **_packed_kwargs,
-                )
-                padded_rows_masked = _fused_gate_masks_padded_rows(scoring_func)
-            else:
-                # [M, top_k]: the kernel writes the shared column too
-                topk_weights, topk_ids = fused_routing
-                padded_rows_masked = num_token_non_padded is not None
+            )
+            if _biased_topk is biased_topk_jit_kernel_impl:
+                _packed_kwargs["mask_padded_rows"] = mask_padded_rows
+            topk_weights, topk_ids = _biased_topk(
+                hidden_states=hidden_states,
+                gating_output=router_logits,
+                correction_bias=correction_bias,
+                topk=top_k_for_gate,
+                renormalize=renormalize,
+                scoring_func=scoring_func,
+                num_fused_shared_experts=num_shared_topk_slots_for_gate,
+                routed_scaling_factor=routed_scaling_factor,
+                num_token_non_padded=num_token_non_padded,
+                expert_location_dispatch_info=expert_location_dispatch_info,
+                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                **_packed_kwargs,
+            )
+            padded_rows_masked = mask_padded_rows
         elif (
             topk_config.runner_backend is not None
             and topk_config.runner_backend.is_flashinfer_trtllm_routed()

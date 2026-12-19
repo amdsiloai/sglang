@@ -25,8 +25,7 @@ class EngramLookup:
     REDUCE_SCATTER = "reduce_scatter"
     ALL_TO_ALL = "all_to_all"
     PEER_READ = "peer_read"
-    ALL_GATHER = "all_gather"
-    ALL = (AUTO, ALL_REDUCE, REDUCE_SCATTER, ALL_TO_ALL, PEER_READ, ALL_GATHER)
+    ALL = (AUTO, ALL_REDUCE, REDUCE_SCATTER, ALL_TO_ALL, PEER_READ)
     # Read as AUTO.
     COLLECTIVE = "collective"
 
@@ -86,6 +85,7 @@ class EngramConfig:
     group_size: int = 0
     group_store: str = ""
     pool: Optional[EngramPoolConfig] = None
+    host_uva: bool = False
 
     @classmethod
     def from_dict(cls, raw: Dict[str, Any]) -> "EngramConfig":
@@ -107,6 +107,15 @@ class EngramConfig:
                 f"--engram-config: invalid {', '.join(invalid)}; choices: {choices}"
             )
         config = cls(**raw, pool=pool)
+        if config.host_uva and (
+            config.placement != EngramPlacement.CPU
+            or config.replication != EngramReplication.NONE
+            or pool is not None
+        ):
+            raise ValueError(
+                "--engram-config: host_uva requires placement 'cpu', "
+                "replication 'none', and no pool"
+            )
         if pool is not None:
             if config.placement != EngramPlacement.CPU:
                 raise ValueError("--engram-config: pool requires NPU host offload")
@@ -137,11 +146,11 @@ class EngramConfig:
                 "replication 'group_shards' only."
             )
         if (
-            config.lookup in (EngramLookup.PEER_READ, EngramLookup.ALL_GATHER)
+            config.lookup == EngramLookup.PEER_READ
             and config.placement != EngramPlacement.GPU
         ):
             raise ValueError(
-                f"--engram-config: lookup {config.lookup!r} reads GPU shards; it needs "
+                "--engram-config: lookup 'peer_read' reads GPU shards; it needs "
                 "placement 'gpu'."
             )
         if (

@@ -8,12 +8,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import OpusPackedQ
 from sglang.kernels.ops.layernorm.mhc_post_split_h import mhc_post_split_h
-from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import (
-    Fp8GridActivation,
-    Mxfp8Activation,
-)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers import mori_gemm_ar
@@ -139,35 +134,6 @@ def rope_q_in_attention(num_tokens: int, forward_batch) -> bool:
     )
 
 
-def wq_b_packed_for_opus(attn, q, forward_batch, attn_backend) -> Optional[OpusPackedQ]:
-    """wq_b_unroped as the fp8 OPUS prefill kernel's query pair, written by wq_b's GEMM
-    itself, where this layer's attention runs that kernel; None elsewhere."""
-    from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
-        DeepseekV4HipRadixBackend,
-    )
-
-    rows = q.x if isinstance(q, Fp8GridActivation) else q
-    rows = rows.q if isinstance(rows, Mxfp8Activation) else rows
-    rows = rows[0] if isinstance(rows, tuple) else rows
-    if (
-        not isinstance(attn_backend, DeepseekV4HipRadixBackend)
-        or attn.use_mega_attention
-        or is_in_breakable_cuda_graph()
-        or not attn_backend.opus_fp8_takes_packed_q(
-            num_tokens=rows.shape[0],
-            num_heads=attn.n_local_heads,
-            layer_id=attn.layer_id,
-            forward_batch=forward_batch,
-            compress_ratio=attn.compress_ratio,
-        )
-    ):
-        return None
-    from sglang.srt.layers.quantization.fp8_hip import apply_dense_packed_q
-
-    packed = apply_dense_packed_q(method=attn.wq_b.quant_method, layer=attn.wq_b, x=q)
-    return None if packed is None else OpusPackedQ(*packed)
-
-
 def compute_q_b(
     attn,
     q_lora: torch.Tensor,
@@ -176,35 +142,20 @@ def compute_q_b(
     q_out: Optional[torch.Tensor],
     unified: bool,
     use_cp: bool,
-    forward_batch=None,
-    attn_backend=None,
+    forward_batch,
 ):
     """attn._compute_q_b(q_for_wqb, positions, q_out) as (q, the q_lora the indexer reads,
     whether the K norm-rope-store launch ropes q, the (freqs_real, positions) the attention
     ropes q with when neither did). The indexer takes the fused operand: its wq_b would
-    re-round onto the same grid. With forward_batch / attn_backend, q is an OpusPackedQ
-    where the layer's attention takes one (wq_b_packed_for_opus)."""
+    re-round onto the same grid."""
     fuse_q_rope = _is_gfx95_supported and fuses_q_rope_into_k_store(
         attn, q_out, unified=unified, use_cp=use_cp
     )
     if not fuse_q_rope:
         return attn._compute_q_b(q_for_wqb, positions, q_out), q_for_wqb, False, None
-    if forward_batch is not None:
-        packed_q = wq_b_packed_for_opus(
-            attn=attn,
-            q=q_for_wqb,
-            forward_batch=forward_batch,
-            attn_backend=attn_backend,
-        )
-        if packed_q is not None:
-            return packed_q, q_for_wqb, True, None
     q = wq_b_unroped(attn, q_for_wqb)
     # the mega attention kernel reads q directly, not through the backend
-    if (
-        forward_batch is not None
-        and not attn.use_mega_attention
-        and rope_q_in_attention(q.shape[0], forward_batch)
-    ):
+    if not attn.use_mega_attention and rope_q_in_attention(q.shape[0], forward_batch):
         freqs = (torch.view_as_real(attn.freqs_cis).flatten(-2), positions)
         return q, q_for_wqb, False, freqs
     return q, q_for_wqb, True, None
@@ -275,16 +226,12 @@ def fused_boundary_this_step(forward_batch) -> bool:
     """Whether this step's hc_boundary_fused layers take the fused mHC boundary.
 
     Mega-mHC runs the seam from forward_hc_pre_from_prev instead; running both would
-    apply the same post twice. _post_fusion takes Mega-mHC on prefill, and on the decode
-    and verify steps under SGLANG_OPT_DSV41_MEGA_MHC_DECODE (mhc.mega_mhc_on_decode);
-    every other step keeps the fused boundary. The steps the AMD monokernel serves run
-    its own forward and never reach this choice.
+    apply the same post twice. _post_fusion takes Mega-mHC on prefill only, so every
+    other step keeps the fused boundary.
     """
     if not envs.SGLANG_OPT_DSV41_MEGA_MHC_PREFILL.get():
         return True
-    if forward_batch.forward_mode.is_extend_without_speculative():
-        return False
-    return not envs.SGLANG_OPT_DSV41_MEGA_MHC_DECODE.get()
+    return not forward_batch.forward_mode.is_extend_without_speculative()
 
 
 def hc_post(cfg, x, residual, post, comb) -> Optional[torch.Tensor]:

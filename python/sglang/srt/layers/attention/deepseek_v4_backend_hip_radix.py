@@ -45,10 +45,7 @@ from sglang.kernels.ops.attention.dsv4.decode_attention_sm100 import (
     SOFTMAX_SCALE as SWAPAB_SOFTMAX_SCALE,
 )
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
-    DIM_ROPE,
     dequantize_k_cache_paged_dsv4,
-    fp8_dtype,
-    gather_dequant_requant_fp8_paged_dsv4,
 )
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
 from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
@@ -56,12 +53,8 @@ from sglang.kernels.ops.attention.dsv4.metadata_kernel import (
 )
 from sglang.kernels.ops.attention.dsv4.opus_sparse_prefill_hip import (
     Csr,
-    OpusPackedQ,
     combined_to_csr,
-    opus_fp8_available,
     opus_sparse_prefill,
-    opus_sparse_prefill_fp8,
-    quantize_q_opus_fp8,
 )
 from sglang.kernels.ops.attention.dsv4.q_rope_quant_hip import rope_q_inplace
 from sglang.kernels.ops.attention.dsv4.swapab_gluon_hip import swapab_attention
@@ -78,7 +71,6 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
-from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -90,7 +82,6 @@ from sglang.srt.layers.attention.dsv4.low_ratio_backend_hip import (
     LowRatioExtendSlots,
     build_low_ratio_decode_workspaces,
     build_low_ratio_extend_k_slots,
-    indexer_row_shard_pays,
     low_ratio_candidate_span,
     low_ratio_decode_rows_are_identity,
     low_ratio_identity_skip_enabled,
@@ -123,13 +114,11 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
-    is_in_breakable_cuda_graph,
+from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
+    rebind_eager_tail_moe_counts,
 )
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import (
     get_exec,
-    get_flags,
     get_parallel,
     get_spec,
 )
@@ -190,11 +179,8 @@ class _OpusPrefillState:
     cache: SparsePrefillChunkCache
     # the SWA rows every layer lays out alike
     swa_csr: Csr
-    # ratio -> (data_ptr of the compressed cache, its rows, and for the fp8 kernel
-    # their bf16 RoPE)
-    compressed_kv: Dict[int, Tuple[int, torch.Tensor, Optional[torch.Tensor]]] = field(
-        default_factory=dict
-    )
+    # ratio -> (data_ptr of the compressed cache, its bf16 rows)
+    compressed_kv: Dict[int, Tuple[int, torch.Tensor]] = field(default_factory=dict)
     # ratio -> CSR of the top-k into compressed_kv[ratio]; dropped when the indexer
     # rewrites that ratio's top-k
     topk_csr: Dict[int, Csr] = field(default_factory=dict)
@@ -775,7 +761,6 @@ class DSV4Metadata:
     BREAKABLE_CUDA_GRAPH_KEEP_FIELDS: ClassVar[Tuple[str, ...]] = (
         "q_pad_buffer",
         "q_pad_captured",
-        # set at capture; the live metadata a replay refreshes from never sets it
         "prefill_graph_tail",
     )
 
@@ -862,10 +847,6 @@ _GROUPED_ASM_GQA = 16
 _GROUPED_ASM_MIN_REQS = 16
 
 
-def _opus_fp8_prefill_enabled() -> bool:
-    return envs.SGLANG_OPT_HIP_OPUS_FP8_PREFILL.get() and opus_fp8_available()
-
-
 def _grouped_asm_enabled() -> bool:
     """
     Grouped target-verify decode through the asm kernel, off by default.
@@ -927,30 +908,11 @@ class DeepseekV4HipRadixBackend(
     forward_low_ratio_sources = DeepseekV4AttnBackend.forward_low_ratio_sources
     _forward_low_ratio_sources_cp = DeepseekV4AttnBackend._forward_low_ratio_sources_cp
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
-    prefill_graph_enter_late_layer_tail = (
-        DeepseekV4AttnBackend.prefill_graph_enter_late_layer_tail
-    )
-    prefill_graph_exit_late_layer_tail = (
-        DeepseekV4AttnBackend.prefill_graph_exit_late_layer_tail
-    )
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
-
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
-    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
-        if self.disables_prefill_cuda_graph:
-            return False
-        return DeepseekV4AttnBackend.can_run_prefill_cuda_graph(self, forward_batch)
-
-    @property
-    def disables_prefill_cuda_graph(self) -> bool:
-        return (
-            self.enable_hip_prefill_graph_tail
-            and self.enable_decoder_swa_bounded_replay
-            and get_parallel().attn_dp_size > 1
-        )
-
+    can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
     vote_prefill_cuda_graph = DeepseekV4AttnBackend.vote_prefill_cuda_graph
     # the late-layer tail block of the prefill graph: one request-cap capacity, sliced
     # per captured shape, over persistent buffers the captured segments read by address
@@ -961,13 +923,6 @@ class DeepseekV4HipRadixBackend(
     )
     _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
     _prefill_graph_seq_limit = DeepseekV4AttnBackend._prefill_graph_seq_limit
-    _prefill_graph_fits_late_tail = DeepseekV4AttnBackend._prefill_graph_fits_late_tail
-    _prefill_graph_tail_capacity = DeepseekV4AttnBackend._prefill_graph_tail_capacity
-    _prefill_graph_tail_block_rows = (
-        DeepseekV4AttnBackend._prefill_graph_tail_block_rows
-    )
-    _prefill_graph_tail_buffers = DeepseekV4AttnBackend._prefill_graph_tail_buffers
-    _prefill_graph_tail_metadata = DeepseekV4AttnBackend._prefill_graph_tail_metadata
     _low_ratio_in_prefill_graph = DeepseekV4AttnBackend._low_ratio_in_prefill_graph
     _low_ratio_compress = DeepseekV4AttnBackend._low_ratio_compress
     _low_ratio_compress_decode = DeepseekV4AttnBackend._low_ratio_compress_decode
@@ -975,7 +930,6 @@ class DeepseekV4HipRadixBackend(
     _low_ratio_pair_partners = DeepseekV4AttnBackend._low_ratio_pair_partners
     _low_ratio_write_group = DeepseekV4AttnBackend._low_ratio_write_group
     _low_ratio_compress_fused = DeepseekV4AttnBackend._low_ratio_compress_fused
-    _indexer_row_shard = DeepseekV4AttnBackend._indexer_row_shard
     # MIXED BCG replay regresses ROCm DSV4 DP-attention serving throughput.
     prefer_eager_mixed_prefill_under_dp_attention: bool = True
 
@@ -1060,9 +1014,6 @@ class DeepseekV4HipRadixBackend(
         # The source layer whose KV write_tail_source_kv wrote for every row; cleared in
         # exit_late_layer_tail.
         self.tail_source_kv_layer_id: Optional[int] = None
-        self.enable_hip_prefill_graph_tail = (
-            envs.SGLANG_OPT_HIP_PREFILL_GRAPH_EXACT_TAIL.get()
-        )
         # Prefill CUDA graph tail: capacity, persistent row buffers, one metadata
         # per block size, and the clamped non-padded count the MoE reads in-graph.
         self._bcg_tail_capacity: Optional[int] = None
@@ -1178,14 +1129,6 @@ class DeepseekV4HipRadixBackend(
         self.opus_compressed_workspaces = {
             ratio: SparsePrefillKVBuffer(self.device) for ratio in (1, 2)
         }
-        # the fp8 kernel's bf16 RoPE of those rows, for QK^T
-        self.opus_prefill_rope_workspace = SparsePrefillKVBuffer(
-            self.device, dim=DIM_ROPE
-        )
-        self.opus_compressed_rope_workspaces = {
-            ratio: SparsePrefillKVBuffer(self.device, dim=DIM_ROPE) for ratio in (1, 2)
-        }
-        self._opus_fp8_prefill = _opus_fp8_prefill_enabled()
         # Reset with the metadata: its inputs belong to one prefill forward.
         self._opus_prefill_state: Optional[_OpusPrefillState] = None
 
@@ -2309,32 +2252,12 @@ class DeepseekV4HipRadixBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self._refresh_fp4_prefill_workspace(forward_batch)
-        metadata = self.forward_metadata
-        if self._builds_low_ratio_extend_rows(
-            metadata=metadata, forward_batch=forward_batch
-        ):
-            metadata.low_ratio_req_indices = token_req_indices(
-                forward_batch, num_tokens=forward_batch.positions.shape[0]
-            )
-            metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
-        )
-
-    @staticmethod
-    def _builds_low_ratio_extend_rows(*, metadata, forward_batch: ForwardBatch) -> bool:
-        return (
-            isinstance(metadata, DSV4Metadata)
-            and bool(metadata.core_metadata.low_ratios)
-            and forward_batch.forward_mode.is_extend_without_speculative()
-            and not dsa_use_prefill_cp(forward_batch)
-            # A captured graph would bind these rows by address.
-            and not get_is_capture_mode()
-            and not get_flags().dp.capturing_prefill_graph
         )
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
@@ -2586,6 +2509,8 @@ class DeepseekV4HipRadixBackend(
                 )
                 forward_batch.global_num_token_non_padded = bound
                 forward_batch.num_token_non_padded = bound
+        elif tail.cp_metadata is None:
+            rebind_eager_tail_moe_counts(forward_batch, tail.extend_seq_lens_cpu)
         self.forward_metadata = tail_metadata
         window = self.token_to_kv_pool.request_window
         if window is not None:
@@ -2664,8 +2589,6 @@ class DeepseekV4HipRadixBackend(
         self, forward_batch: ForwardBatch
     ) -> DSV4Metadata:
         self._opus_prefill_state = None
-        # The tail's rows are batch-sized, so the captured segments cannot hold them.
-        self.tail_forward_metadata = None
         if not self.low_ratios:
             self.forward_metadata = self._build_forward_metadata(
                 forward_batch,
@@ -2714,8 +2637,7 @@ class DeepseekV4HipRadixBackend(
 
     def _prefill_graph_runs_tail(self, forward_batch: ForwardBatch) -> bool:
         return (
-            self.enable_hip_prefill_graph_tail
-            and self.enable_decoder_swa_bounded_replay
+            self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
         )
@@ -2728,7 +2650,6 @@ class DeepseekV4HipRadixBackend(
         static_forward_batch: Optional[ForwardBatch] = None,
     ) -> None:
         self._opus_prefill_state = None
-        self.tail_forward_metadata = None
         if not self.low_ratios:
             replay_batch = (
                 static_forward_batch
@@ -3468,48 +3389,16 @@ class DeepseekV4HipRadixBackend(
     def _opus_prefill_applies(
         self, q: torch.Tensor, forward_batch: ForwardBatch, compress_ratio: int
     ) -> bool:
-        return (
-            q.ndim == 3
-            and q.shape[-1] == 512
-            and q.dtype == torch.bfloat16
-            and self._opus_prefill_applies_to(q.shape[0], forward_batch, compress_ratio)
-        )
-
-    def opus_fp8_takes_packed_q(
-        self,
-        num_tokens: int,
-        num_heads: int,
-        layer_id: int,
-        forward_batch: ForwardBatch,
-        compress_ratio: int,
-    ) -> bool:
-        """Whether this layer's attention runs the fp8 OPUS prefill kernel for a bf16
-        [num_tokens, num_heads, 512] query, so the model may hand it the query as an
-        OpusPackedQ from its projection instead. Decided on the same inputs
-        _forward_attention decides on."""
-        from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
-            is_unified_kv_triton,
-        )
-
-        return (
-            isinstance(self.forward_metadata.core_attn_metadata, DSV4AttnMetadata)
-            and not is_unified_kv_triton()
-            and self._opus_prefill_applies_to(num_tokens, forward_batch, compress_ratio)
-            and self._opus_fp8_applies(
-                num_heads=num_heads, layer_id=layer_id, compress_ratio=compress_ratio
-            )
-        )
-
-    def _opus_prefill_applies_to(
-        self, num_tokens: int, forward_batch: ForwardBatch, compress_ratio: int
-    ) -> bool:
         if not envs.SGLANG_OPT_HIP_OPUS_SPARSE_PREFILL.get():
             return False
         if (
             compress_ratio not in (0, 1, 2)
             or self.is_draft_worker
             or not forward_batch.forward_mode.is_extend_without_speculative()
-            or num_tokens < _OPUS_PREFILL_MIN_TOKENS
+            or q.ndim != 3
+            or q.shape[0] < _OPUS_PREFILL_MIN_TOKENS
+            or q.shape[-1] != 512
+            or q.dtype != torch.bfloat16
             or not is_gfx95_supported()
             or self.token_to_kv_pool.request_window is not None
             or self.forward_metadata.late_layer_tail is not None
@@ -3523,7 +3412,7 @@ class DeepseekV4HipRadixBackend(
         seq_lens = forward_batch.seq_lens_cpu
         history_rows = len(seq_lens) * max(int(seq_lens.max()) // compress_ratio, 1)
         return history_rows <= min(
-            _OPUS_PREFILL_MAX_ROWS_PER_TOKEN[compress_ratio] * num_tokens,
+            _OPUS_PREFILL_MAX_ROWS_PER_TOKEN[compress_ratio] * q.shape[0],
             _OPUS_PREFILL_MAX_WORKSPACE_ROWS,
         )
 
@@ -3561,7 +3450,7 @@ class DeepseekV4HipRadixBackend(
 
     def _forward_prefill_opus(
         self,
-        q: Union[torch.Tensor, OpusPackedQ],
+        q: torch.Tensor,
         layer_id: int,
         compress_ratio: int,
         forward_batch: ForwardBatch,
@@ -3570,11 +3459,9 @@ class DeepseekV4HipRadixBackend(
         inv_rope: Optional[Tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
         """Sparse prefill through OPUS over the layer's SWA rows and, for ratios 1 / 2,
-        the compressed history its top-k selects. q is bf16, or already the fp8
-        kernel's pair (opus_fp8_takes_packed_q)."""
+        the compressed history its top-k selects."""
         pool = self.token_to_kv_pool
-        packed = isinstance(q, OpusPackedQ)
-        num_tokens, num_heads = (q.q_nope if packed else q).shape[:2]
+        num_tokens = q.shape[0]
         state = self._opus_prefill_state
         if state is None or state.cache.num_qo_tokens != num_tokens:
             cache = self._build_opus_prefill_cache(
@@ -3589,100 +3476,35 @@ class DeepseekV4HipRadixBackend(
             state = self._opus_prefill_state = _OpusPrefillState(cache, swa_csr)
         cache = state.cache
         num_swa_rows = cache.swa_token_ids.shape[0]
-        fp8 = packed or self._opus_fp8_applies(
-            num_heads=num_heads, layer_id=layer_id, compress_ratio=compress_ratio
-        )
-        swa_rows = self.opus_prefill_workspace.get(
-            num_swa_rows, dtype=fp8_dtype if fp8 else torch.bfloat16
-        )
-        swa_rope = (
-            self.opus_prefill_rope_workspace.get(num_swa_rows).view(num_swa_rows, -1)
-            if fp8
-            else None
-        )
-        self._gather_opus_rows(
-            k_cache=pool.get_swa_key_buffer_radix(layer_id),
-            token_ids=cache.swa_token_ids,
+        swa_rows = self.opus_prefill_workspace.get(num_swa_rows)
+        dequantize_k_cache_paged_dsv4(
+            pool.get_swa_key_buffer_radix(layer_id),
+            cache.swa_token_ids,
             page_size=cache.swa_page_size,
             out=swa_rows,
             layout=pool.get_swa_key_layout(),
-            fp8=fp8,
-            rope_out=swa_rope,
         )
         swa_kv = swa_rows.view(num_swa_rows, -1)
         if compress_ratio == 0:
-            kv, kv_rope, csr = swa_kv, swa_rope, state.swa_csr
-            extend_kv = extend_kv_rope = extend_csr = None
-        else:
-            kv, kv_rope, csr = self._opus_compressed_inputs(
-                state=state,
-                layer_id=layer_id,
-                compress_ratio=compress_ratio,
-                core_attn_metadata=core_attn_metadata,
-                fp8=fp8,
-            )
-            extend_kv, extend_kv_rope, extend_csr = swa_kv, swa_rope, state.swa_csr
-        if fp8:
-            q_nope, q_rope = (q.q_nope, q.q_rope) if packed else quantize_q_opus_fp8(q)
-            out = opus_sparse_prefill_fp8(
-                q_nope=q_nope,
-                q_rope=q_rope,
-                kv=kv,
-                kv_rope=kv_rope,
-                csr=csr,
-                attn_sink=attn_sink,
-                softmax_scale=self.softmax_scale,
-                extend_kv=extend_kv,
-                extend_kv_rope=extend_kv_rope,
-                extend_csr=extend_csr,
-            )
-        else:
             out = opus_sparse_prefill(
-                q=q,
-                kv=kv,
-                csr=csr,
-                attn_sink=attn_sink,
-                softmax_scale=self.softmax_scale,
-                extend_kv=extend_kv,
-                extend_csr=extend_csr,
+                q, swa_kv, state.swa_csr, attn_sink, self.softmax_scale
+            )
+        else:
+            compressed_kv, topk_csr = self._opus_compressed_inputs(
+                state, layer_id, compress_ratio, core_attn_metadata
+            )
+            out = opus_sparse_prefill(
+                q,
+                compressed_kv,
+                topk_csr,
+                attn_sink,
+                self.softmax_scale,
+                extend_kv=swa_kv,
+                extend_csr=state.swa_csr,
             )
         if inv_rope is not None:
             _apply_inverse_rope(out, inv_rope)
         return out
-
-    def _opus_fp8_applies(
-        self, num_heads: int, layer_id: int, compress_ratio: int
-    ) -> bool:
-        """Whether this OPUS layer runs the fp8 kernel: the V4 caches the fp8 gather
-        reads, and at most the 32 heads that kernel takes."""
-        if not self._opus_fp8_prefill or num_heads > 32:
-            return False
-        pool = self.token_to_kv_pool
-        if pool.get_swa_key_layout() is not KVLayout.V4:
-            return False
-        return compress_ratio == 0 or pool.get_extra_key_layout(layer_id) is KVLayout.V4
-
-    @staticmethod
-    def _gather_opus_rows(
-        k_cache: torch.Tensor,
-        token_ids: torch.Tensor,
-        page_size: int,
-        out: torch.Tensor,
-        layout: KVLayout,
-        fp8: bool,
-        rope_out: Optional[torch.Tensor] = None,
-    ) -> None:
-        """The cache rows OPUS reads, as unit-scale fp8 in aiter's DMA layout (448 NoPE
-        then 64 RoPE) for the fp8 kernel, with their bf16 RoPE into rope_out in the
-        same pass, else as bf16."""
-        if fp8:
-            gather_dequant_requant_fp8_paged_dsv4(
-                k_cache, token_ids, page_size=page_size, out=out, rope_out=rope_out
-            )
-        else:
-            dequantize_k_cache_paged_dsv4(
-                k_cache, token_ids, page_size=page_size, out=out, layout=layout
-            )
 
     def _opus_compressed_inputs(
         self,
@@ -3690,44 +3512,30 @@ class DeepseekV4HipRadixBackend(
         layer_id: int,
         compress_ratio: int,
         core_attn_metadata: DSV4AttnMetadata,
-        fp8: bool = False,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Csr]:
-        """The compressed history of the layer's kv_source (fp8 rows and their bf16
-        RoPE for the fp8 kernel, else bf16 rows and None) and the CSR of the ratio's
-        current top-k into it."""
+    ) -> Tuple[torch.Tensor, Csr]:
+        """The bf16 compressed history of the layer's kv_source and the CSR of the
+        ratio's current top-k into it."""
         pool = self.token_to_kv_pool
         cache = state.cache
         c_cache = pool.get_extra_key_buffer(layer_id)
-        dtype = fp8_dtype if fp8 else torch.bfloat16
         entry = state.compressed_kv.get(compress_ratio)
-        if entry is None or entry[0] != c_cache.data_ptr() or entry[1].dtype != dtype:
+        if entry is None or entry[0] != c_cache.data_ptr():
             c_page_size = pool.get_extra_key_page_size(layer_id)
             gather = cache.ensure_compressed(
                 compress_ratio, core_attn_metadata.page_table, c_page_size
             )
             num_rows = gather.flat_token_ids.shape[0]
-            rows = self.opus_compressed_workspaces[compress_ratio].get(
-                num_rows, dtype=dtype
-            )
-            rope = (
-                self.opus_compressed_rope_workspaces[compress_ratio]
-                .get(num_rows)
-                .view(num_rows, -1)
-                if fp8
-                else None
-            )
-            self._gather_opus_rows(
-                k_cache=c_cache,
-                token_ids=gather.flat_token_ids,
+            rows = self.opus_compressed_workspaces[compress_ratio].get(num_rows)
+            dequantize_k_cache_paged_dsv4(
+                c_cache,
+                gather.flat_token_ids,
                 page_size=c_page_size,
                 out=rows,
                 layout=pool.get_extra_key_layout(layer_id),
-                fp8=fp8,
-                rope_out=rope,
             )
-            entry = (c_cache.data_ptr(), rows.view(num_rows, -1), rope)
+            entry = (c_cache.data_ptr(), rows.view(num_rows, -1))
             state.compressed_kv[compress_ratio] = entry
-        _, compressed_kv, compressed_rope = entry
+        compressed_kv = entry[1]
         topk_csr = state.topk_csr.get(compress_ratio)
         if topk_csr is None:
             raw_indices = core_attn_metadata.sparse_raw_indices(compress_ratio)
@@ -3736,7 +3544,7 @@ class DeepseekV4HipRadixBackend(
             )
             topk_csr = combined_to_csr(indices, lens, 0, compressed_kv.shape[0])
             state.topk_csr[compress_ratio] = topk_csr
-        return compressed_kv, compressed_rope, topk_csr
+        return compressed_kv, topk_csr
 
     def _drop_opus_topk_csr(self, compress_ratio: int) -> None:
         if self._opus_prefill_state is not None:
@@ -3807,30 +3615,6 @@ class DeepseekV4HipRadixBackend(
                 "the unified_kv model path applies its inverse RoPE"
             )
             return o
-
-        if isinstance(q, OpusPackedQ):
-            # opus_fp8_takes_packed_q said yes for this layer; nothing else reads this q
-            assert (
-                isinstance(core_attn_metadata, DSV4AttnMetadata) and not save_kv_cache
-            )
-            assert self.opus_fp8_takes_packed_q(
-                num_tokens=q.q_nope.shape[0],
-                num_heads=q.q_nope.shape[1],
-                layer_id=layer_id,
-                forward_batch=forward_batch,
-                compress_ratio=compress_ratio,
-            ), (
-                "a packed OPUS query reached a layer that does not run the fp8 OPUS kernel"
-            )
-            return self._forward_prefill_opus(
-                q=q,
-                layer_id=layer_id,
-                compress_ratio=compress_ratio,
-                forward_batch=forward_batch,
-                core_attn_metadata=core_attn_metadata,
-                attn_sink=attn_sink,
-                inv_rope=inv_rope,
-            )
 
         if isinstance(core_attn_metadata, DSV4AttnMetadata):
             if save_kv_cache:
@@ -4031,27 +3815,7 @@ class DeepseekV4HipRadixBackend(
                 forward_batch.seq_lens_cpu is not None
                 and forward_batch.extend_seq_lens_cpu is not None
             ), "the HIP low-ratio prefill indexer needs the batch's CPU lengths"
-            # the eager breaks of a prefill graph keep every row on every rank
-            row_shard = (
-                None
-                if is_in_breakable_cuda_graph()
-                else self._indexer_row_shard(layer, num_rows=x.shape[0])
-            )
-            tail = self.forward_metadata.late_layer_tail
-            if row_shard is not None and not indexer_row_shard_pays(
-                ratio=layer.compress_ratio,
-                extend_lens=(
-                    tail.extend_seq_lens_cpu
-                    if tail is not None
-                    else forward_batch.extend_seq_lens_cpu
-                ),
-                seq_lens=forward_batch.seq_lens_cpu,
-                world=row_shard.world,
-            ):
-                row_shard = None
-            low_ratio_index_topk_hip_extend(
-                self, layer, x, q_lora, pos, forward_batch, row_shard=row_shard
-            )
+            low_ratio_index_topk_hip_extend(self, layer, x, q_lora, pos, forward_batch)
         else:
             raise NotImplementedError(
                 f"low-ratio indexer for {forward_batch.forward_mode} on HIP"

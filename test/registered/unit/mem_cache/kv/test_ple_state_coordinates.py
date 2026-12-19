@@ -5,25 +5,16 @@ from types import SimpleNamespace
 
 import torch
 from test_declared_parts import _build
-from torch.overrides import TorchFunctionMode
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
 from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
-from sglang.srt.mem_cache.kv.router import KVLayerRouter
-from sglang.srt.mem_cache.ple_state_pool import (
-    NGRAM_PART,
-    SHORT_CONV_PART,
-    NGramPool,
-    ShortConvPool,
-)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPLELayer,
     _commit_ple_batch,
-    _PLEBatch,
     _prepare_ple_batch,
 )
 from sglang.srt.runtime_context import reset_context
@@ -71,6 +62,7 @@ class TestPLEStateCoordinates(unittest.TestCase):
         backend.req_to_token_pool = req
         backend.state_pool = alloc.state.pool
         backend._state_ids = reader.state_ids(req.state_sub_pool)
+        backend._request_ids = reader.request_ids()
         fb = ForwardBatch(
             forward_mode=ForwardMode.DECODE,
             batch_size=1,
@@ -87,7 +79,7 @@ class TestPLEStateCoordinates(unittest.TestCase):
             backend._fused_state_indices_ok = False
             backend.replayssm_write_pos_list = None
             backend.replayssm_force_flush_list = None
-            backend.replayssm_ring_indices_list = None
+            backend.request_units_list = None
             backend.state_indices_list = [torch.zeros(1, dtype=torch.int32)]
             backend.query_start_loc_list = [torch.zeros(2, dtype=torch.int32)]
             backend.cached_cuda_graph_decode_query_start_loc = torch.arange(2)

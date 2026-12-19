@@ -4,7 +4,7 @@ import logging
 import os
 from enum import Enum
 from functools import cache
-from typing import Optional, Union
+from typing import Union
 
 import torch
 import torch.distributed as dist
@@ -16,14 +16,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_weak_contiguous,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
-from sglang.srt.environ import envs
-from sglang.srt.utils import (
-    is_cuda,
-    is_gfx95_supported,
-    is_hip,
-    print_warning_once,
-    temp_set_env,
-)
+from sglang.srt.utils import is_cuda, is_hip
 
 logger = logging.getLogger(__name__)
 
@@ -93,8 +86,6 @@ class QuickAllReduce:
         are in the same node.
         """
         self.disabled = True
-        self._flydsl_int4 = None
-        self.first_min_bytes = 0
         if not qr_rocm_arch_available():
             logger.debug(
                 "Custom quick allreduce is only supported on ROCm MI300 series."
@@ -175,9 +166,6 @@ class QuickAllReduce:
         self.init_quick_all_reduce()
 
     def init_quick_all_reduce(self):
-        # Read before any return below and before init_custom_qr, so a malformed
-        # value can neither leave the handle open nor turn QuickReduce off.
-        self.first_min_bytes = self._read_first_min_bytes()
         # On RocM, bfloat16 kernels are slower than fp16
         # due to slower match operations
         # If environment variable is set to 1, we convert input to fp16
@@ -185,15 +173,6 @@ class QuickAllReduce:
             os.environ.get("ROCM_QUICK_REDUCE_CAST_BF16_TO_FP16", 1)
         )
         regime_str = os.environ.get("ROCM_QUICK_REDUCE_QUANTIZATION", "NONE")
-        quick_reduce_enabled = (
-            regime_str in QuickReduceRegime.__members__ and regime_str != "NONE"
-        )
-        if self.rank == 0 and self.first_min_bytes > 0 and not quick_reduce_enabled:
-            logger.warning(
-                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES is set but QuickReduce is "
-                "not enabled (ROCM_QUICK_REDUCE_QUANTIZATION=%s), so it has no effect.",
-                regime_str,
-            )
         if regime_str not in QuickReduceRegime.__members__:
             logger.warning(
                 "Custom quick allreduce: "
@@ -219,106 +198,11 @@ class QuickAllReduce:
         qr_max_size = int(os.environ.get("ROCM_QUICK_REDUCE_MAX_SIZE_BYTES_MB", 0))
         if qr_max_size > 0:
             qr_max_size = qr_max_size * MB
-        if (
-            envs.SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE.get()
-            and self.qr_quant_level == QuickReduceRegime.INT4
-            and is_gfx95_supported()
-            and self._init_flydsl_int4(qr_max_size)
-        ):
-            return
         # A qr_max_size of 0 keeps the kernel default (2GB).
         self._ptr = ops.init_custom_qr(self.rank, self.world_size, qr_max_size)
         self.qr_max_size = qr_max_size if qr_max_size > 0 else ops.qr_max_size()
-        if self.rank == 0:
-            self._log_first_min_bytes()
         self.create_shared_buffer()
         self.disabled = False
-        logger.info(
-            "QuickReduce %s uses the HIP kernel (max %d MiB)",
-            self.qr_quant_level.name,
-            self.qr_max_size // MB,
-        )
-
-    def _init_flydsl_int4(self, qr_max_size: int) -> bool:
-        # aiter reads these at import and AITER_FLY_AR also switches its custom
-        # all-reduce, so set them only while the dispatcher is imported and built.
-        with temp_set_env(
-            AITER_QUICK_REDUCE_QUANTIZATION=self.qr_quant_level.name,
-            AITER_QUICK_REDUCE_CAST_BF16_TO_FP16=self.use_fp16_kernels,
-            AITER_QUICK_REDUCE_MAX_SIZE_BYTES_MB=qr_max_size // MB,
-            AITER_FLY_AR=1,
-        ):
-            # No ImportError fallback: GroupCoordinator logs the error and runs without QuickReduce.
-            from aiter.dist.device_communicators.quick_all_reduce import (
-                QuickAllReduce as AiterQuickAllReduce,
-            )
-
-            dispatcher = AiterQuickAllReduce(group=self.group, device=self.device)
-        if dispatcher.disabled:
-            dispatcher.close()
-            print_warning_once(
-                "SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE is set, but aiter's QuickAllReduce "
-                "dispatcher is disabled; QuickReduce INT4 uses the HIP kernel."
-            )
-            return False
-
-        self._flydsl_int4 = dispatcher
-        self.qr_max_size = dispatcher.qr_max_size
-        self.disabled = False
-        # aiter has no public flag for this; an aiter without the FlyDSL backend has no _fly_policy.
-        if getattr(dispatcher, "_fly_policy", None) is not None:
-            logger.info(
-                "QuickReduce INT4 uses aiter's FlyDSL kernels through its "
-                "QuickAllReduce dispatcher (max %d MiB)",
-                self.qr_max_size // MB,
-            )
-        else:
-            logger.warning(
-                "SGLANG_USE_AITER_FLYDSL_QUICK_REDUCE is set, but aiter built no FlyDSL "
-                "kernels; QuickReduce INT4 uses aiter's HIP INT4 kernel (max %d MiB)",
-                self.qr_max_size // MB,
-            )
-        return True
-
-    def _log_first_min_bytes(self):
-        if self.first_min_bytes > self.qr_max_size:
-            logger.warning(
-                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES (%d) is above the quick "
-                "all-reduce maximum size (%d), so it has no effect.",
-                self.first_min_bytes,
-                self.qr_max_size,
-            )
-        if self.first_min_bytes > 0 and self.qr_quant_level != QuickReduceRegime.INT4:
-            logger.warning(
-                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES was tuned with the INT4 codec; "
-                "with %s it replaces that codec's own minimum size and can be slower, "
-                "so measure the value for %s.",
-                self.qr_quant_level.name,
-                self.qr_quant_level.name,
-            )
-        if envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.is_set():
-            logger.info(
-                "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES=%r: quick all-reduce %s goes "
-                "ahead of the custom all-reduce from %d bytes at world size %d "
-                "(0 = never).",
-                envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get(),
-                self.qr_quant_level.name,
-                self.first_min_bytes,
-                self.world_size,
-            )
-
-    def _read_first_min_bytes(self) -> int:
-        value = envs.SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES.get()
-        try:
-            return parse_first_min_bytes(value=value, world_size=self.world_size)
-        except ValueError:
-            if self.rank == 0:
-                logger.warning(
-                    "SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES=%r is not an integer or "
-                    "a list of world_size:bytes pairs, so it is ignored.",
-                    value,
-                )
-            return 0
 
     def create_shared_buffer(self):
         """
@@ -331,17 +215,16 @@ class QuickAllReduce:
         dist.all_gather_object(handles, handle, group=self.group)
         ops.qr_open_handles(self._ptr, handles)
 
-    def should_quick_allreduce(self, inp: torch.Tensor, min_size: Optional[int] = None):
+    def should_quick_allreduce(self, inp: torch.Tensor):
         """
-        Check if quickreduce is available; ``min_size`` replaces the codec's
-        minimum size (``_QR_MIN_SIZE``).
+        Check if quickreduce is available
         """
         if self.disabled:
             return False
         if inp.dtype not in self._SUPPORTED_DTYPES:
             return False
         # the JIT build behind SGLANG_ROCM_QUICK_ALL_REDUCE_JIT reduces bf16 only
-        if self._flydsl_int4 is None and not ops.qr_supports(self._ptr, inp.dtype):
+        if not ops.qr_supports(self._ptr, inp.dtype):
             return False
         inp_size = inp.numel() * inp.element_size()
         # custom quick allreduce requires input byte size to be
@@ -350,25 +233,13 @@ class QuickAllReduce:
             return False
         if not is_weak_contiguous(inp):
             return False
-        if min_size is None:
-            min_size = self._min_size(inp.dtype)
-        if not min_size <= inp_size <= self.qr_max_size:
-            return False
-        return self._flydsl_int4 is None or self._flydsl_int4.should_quick_allreduce(
-            inp
-        )
-
-    def _min_size(self, dtype: torch.dtype) -> int:
+        dtype = inp.dtype
         if self.use_fp16_kernels:
             dtype = torch.float16
-        return self._QR_MIN_SIZE[(dtype, self.world_size)][self.qr_quant_level.value]
-
-    def should_quick_allreduce_first(self, inp: torch.Tensor) -> bool:
-        """Whether ``inp`` takes quick all-reduce ahead of the custom all-reduce:
-        it is at least SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES for this world
-        size (0 = never)."""
-        return self.first_min_bytes > 0 and self.should_quick_allreduce(
-            inp, min_size=self.first_min_bytes
+        return (
+            inp_size <= self.qr_max_size
+            and inp_size
+            >= self._QR_MIN_SIZE[(dtype, self.world_size)][self.qr_quant_level.value]
         )
 
     def quick_all_reduce(self, inp: torch.Tensor, *, out: torch.Tensor = None):
@@ -377,18 +248,12 @@ class QuickAllReduce:
         # as QR uses static IPC buffer.
         if out is None:
             out = torch.empty_like(inp)
-        if self._flydsl_int4 is not None:
-            return self._flydsl_int4.quick_all_reduce(inp, out=out)
         ops.qr_all_reduce(
             self._ptr, inp, out, self.qr_quant_level.value, self.use_fp16_kernels
         )
         return out
 
     def close(self):
-        if self._flydsl_int4 is not None:
-            self._flydsl_int4.close()
-            self._flydsl_int4 = None
-            self.disabled = True
         if not self.disabled and getattr(self, "_ptr", None):
             if ops is not None:
                 ops.qr_destroy(self._ptr)
@@ -397,20 +262,3 @@ class QuickAllReduce:
 
     def __del__(self):
         self.close()
-
-
-def parse_first_min_bytes(value: str, world_size: int) -> int:
-    """Read SGLANG_ROCM_QUICK_REDUCE_FIRST_MIN_BYTES for ``world_size``: one
-    integer for every world size, or ``world_size:bytes`` pairs such as
-    ``4:2097152,8:6291456``, where a world size that is not listed gets 0.
-    Raises ``ValueError`` if any pair is malformed, also one for another world
-    size."""
-    if ":" not in value:
-        return int(value)
-    min_bytes = 0
-    for pair in value.split(","):
-        size, _, pair_bytes = pair.partition(":")
-        pair_min_bytes = int(pair_bytes)
-        if int(size) == world_size:
-            min_bytes = pair_min_bytes
-    return min_bytes

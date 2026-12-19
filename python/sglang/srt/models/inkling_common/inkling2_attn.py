@@ -250,10 +250,6 @@ class Inkling2Attention(nn.Module):
             prefix=add_prefix("wo_ud", prefix),
         )
         self.rel_logits_proj = RelLogitsProj(self.d_rel, self.rel_extent)
-        # ROCm gfx950 prefill: rel_logits_proj.proj transposed, filled after loading
-        self.ua_proj_t = None
-        # set once ua_proj_t is filled: a direct weight update would leave it stale
-        self._direct_weight_update_error = None
         self.q_l2_clip = QKL2Clip(
             self.head_dim,
             config.qk_l2_clip_threshold,
@@ -508,6 +504,9 @@ class Inkling2Attention(nn.Module):
                 )
                 if verify
                 else None
+            ),
+            verify_window_rows=(
+                self.k_sconv.verify_scratch_rows(forward_batch) if verify else None
             ),
             kv_pool=kv_pool,
         )

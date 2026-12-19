@@ -2,6 +2,7 @@
 
 import math
 import os
+import re
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial
@@ -16,7 +17,12 @@ import triton.language as tl
 from torch import nn
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
-from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
+from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.configs.qwen4_exp import (
+    QWEN4_MODEL_TYPES,
+    Qwen4ExpConfig,
+    Qwen4ExpTextConfig,
+)
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
@@ -42,7 +48,11 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.hyperconnection import GatedResidual, HyperConnectionConfig
+from sglang.srt.layers.hyperconnection import (
+    GatedResidual,
+    GroupedGemmaRMSNorm,
+    HyperConnectionConfig,
+)
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
     SumGroup,
@@ -103,13 +113,13 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5ForCausalLM,
     Qwen3_5GatedDeltaNet,
     Qwen3_5LinearDecoderLayer,
-    _fp8_tuple_input,
     _qwen3_5_is_moe,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
+    get_model,
     get_parallel,
     linear_attn_parallel_group,
 )
@@ -545,43 +555,13 @@ def _ple_track_targets(
     return dst, aligned[:rows].clamp(min=0).minimum(batch.lengths)
 
 
-# The PLE short conv is depthwise and dilated. PyTorch does not send dilated grouped
-# convs to MIOpen, so ROCm runs PyTorch's native depthwise kernel, which rejects
-# inputs and outputs with 2**31 - 1 or more elements.
-_SHORT_CONV_MAX_NUMEL = torch.iinfo(torch.int32).max
-
-
-def _short_conv1d(conv_input: torch.Tensor, weight: torch.Tensor, dilation: int):
-    """Depthwise conv of [rows, channels, halo + width] into [rows, channels, width].
-
-    A prefill batch pads every request to the longest one, so the input can exceed
-    the element limit; rows and output columns are independent, so it is split.
-    """
-    rows, channels, in_width = conv_input.shape
-
-    def conv(x: torch.Tensor) -> torch.Tensor:
-        return F.conv1d(x, weight, bias=None, dilation=dilation, groups=channels)
-
-    if conv_input.numel() < _SHORT_CONV_MAX_NUMEL:
-        return conv(conv_input)
-    halo = (weight.shape[-1] - 1) * dilation
-    width = in_width - halo
-    limit = _SHORT_CONV_MAX_NUMEL - 1
-    cols = min(width, limit // channels - halo)
-    rows_per_call = limit // (channels * (cols + halo))
-    output = conv_input.new_empty((rows, channels, width))
-    for row in range(0, rows, rows_per_call):
-        for col in range(0, width, cols):
-            output[row : row + rows_per_call, :, col : col + cols] = conv(
-                conv_input[row : row + rows_per_call, :, col : col + cols + halo]
-            )
-    return output
-
-
-def _pad_token_rows(x: torch.Tensor, total_tokens: int) -> torch.Tensor:
+def _pad_token_rows(
+    x: torch.Tensor, total_tokens: int, pad_value: int | torch.Tensor = 0
+) -> torch.Tensor:
     if x.shape[0] == total_tokens:
         return x
-    out = x.new_zeros((total_tokens, *x.shape[1:]))
+    out = x.new_empty((total_tokens, *x.shape[1:]))
+    out[x.shape[0] :] = pad_value
     out[: x.shape[0]] = x
     return out
 
@@ -599,7 +579,7 @@ def _use_qwen4_varlen_prefill(
 ) -> bool:
     if (
         not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-        or not (is_cuda() or is_hip())
+        or not is_cuda()
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -754,6 +734,12 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
+            engram_options = {}
+            if get_memory().enable_hi_engram:
+                engram_options = dict(
+                    engram_head_bounds=(*head_offsets, total_vocab_size),
+                    engram_namespace=ngram_prefix,
+                )
             ngram_embedding = embedding_cls(
                 padded_vocab_size,
                 self.head_dim_per_ngram,
@@ -764,6 +750,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ),
                 output_dtype=torch.bfloat16,
                 use_attn_tp_group=self.use_attn_tp_ngram,
+                **engram_options,
             )
         # weight_scale stays a real device tensor.
         ngram_embedding.register_buffer(
@@ -843,7 +830,11 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if not self.gather_dp_tokens:
             return ngram_ids, semantic_tokens
 
-        padded_ngram_ids = _pad_token_rows(ngram_ids, physical_tokens)
+        # Idle DP ranks still join the global lookup. Padding must name a valid
+        # row in every head; zero is outside all but the first head.
+        padded_ngram_ids = _pad_token_rows(
+            ngram_ids, physical_tokens, pad_value=self.ngram_heads_offsets
+        )
         global_tokens = forward_batch.global_dp_buffer_len
         if global_tokens is None:
             raise RuntimeError(
@@ -1406,7 +1397,7 @@ class Qwen4ExpPLELayer(nn.Module):
         padded_seq[batch.req_indices, batch.token_offsets] = x
         conv_input = torch.cat([state, padded_seq.transpose(1, 2)], dim=-1)
         # Decode/verify use the graph-capturable NPU kernel. Its output is
-        # already [B, W, C]; ordinary prefill uses the chunked native convolution.
+        # already [B, W, C]; ordinary prefill retains native convolution.
         if _is_npu and (batch.mode.is_target_verify() or batch.mode.is_decode()):
             conv_output = ple_short_conv(
                 conv_input,
@@ -1414,10 +1405,12 @@ class Qwen4ExpPLELayer(nn.Module):
                 self.short_conv_dilation,
             )
         else:
-            conv_output = _short_conv1d(
+            conv_output = F.conv1d(
                 conv_input,
                 self.conv1d.weight.to(dtype=x.dtype),
-                self.short_conv_dilation,
+                bias=None,
+                dilation=self.short_conv_dilation,
+                groups=self.conv_channels,
             ).transpose(1, 2)
 
         if batch.mode.is_target_verify():
@@ -1720,48 +1713,47 @@ class _MixStreams:
     """The layer stack's terminal read: the gated mix down to one stream. The
     stack ends on the mix, with no final norm after it."""
 
-    def __init__(self, hyper_connection_mixer, prepared=None):
+    def __init__(self, hyper_connection_mixer, prepared_norm=None):
         self.hyper_connection_mixer = hyper_connection_mixer
-        self.prepared = prepared
+        self.prepared_norm = prepared_norm
 
     def __call__(self, hidden_states):
-        read = _prepared_read(self.prepared, hidden_states)
-        if read is not None:
-            return read[0]
         return self.hyper_connection_mixer.mix(
-            hidden_states, prepared_norm=_prepared_norm(self.prepared)
+            hidden_states, prepared_norm=self.prepared_norm
         )[0]
 
 
 @dataclass
-class _SeamRead:
-    """A read the HC seam already ran inside the write-back that produced its
-    residual (``residuals[0]``): its output and residuals, as ``mix`` returns them."""
-
-    mixed: torch.Tensor
-    residuals: tuple
-
-
-def _prepared_read(prepared, residual):
-    """The prepared read of ``residual``, or None."""
-    if isinstance(prepared, _SeamRead) and prepared.residuals[0] is residual:
-        return prepared.mixed, prepared.residuals
-    return None
-
-
-def _prepared_norm(prepared):
-    return None if isinstance(prepared, _SeamRead) else prepared
-
-
-@dataclass
 class _HCNorms:
-    """What a layer invocation prepares for the next HC read: its norm or, where
-    the seam runs, the read itself. Never carried across PLE or PP."""
+    """Prepared norms for one layer invocation; never carried across PLE or PP."""
 
-    attn_input: Optional[Union[torch.Tensor, _SeamRead]]
-    next_hc: Optional[GatedResidual]
+    attn_input: Optional[torch.Tensor]
+    next_norm: Optional[GroupedGemmaRMSNorm]
     ffn_input: Optional[torch.Tensor] = None
-    output: Optional[Union[torch.Tensor, _SeamRead]] = None
+    output: Optional[torch.Tensor] = None
+
+
+def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
+    if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
+        return False
+    if _is_cuda:
+        return torch.cuda.get_device_capability(x.device) >= (8, 9)
+    return is_gfx95_supported()
+
+
+def _kv_fp4_round_trip(x: torch.Tensor, head_dim: int) -> torch.Tensor:
+    if not _fused_kv_fp4_supported(x, head_dim):
+        return fake_quant_compressed_kv(x)
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    return rope_tail_fake_quant_fp4(
+        x.view(x.shape[0], x.shape[1] // head_dim, head_dim),
+        None,
+        0,
+        compressed_kv=True,
+    ).view(x.shape)
 
 
 def _has_ple(layer_id, config) -> bool:
@@ -1915,7 +1907,6 @@ class Qwen4ExpLayerExtensionMixin:
                 ffn_mix=self._ffn_mix,
                 attn_combine=self._attn_combine,
                 ffn_combine=self._ffn_combine,
-                ffn_combine_mix=self.mlp_hyper_connection.seam_combine_mix,
                 # The PLE embedding is computed for every row.
                 attn_reads_every_row=_has_ple(layer_id, config),
             ).residual_ops(),
@@ -1925,8 +1916,8 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, prepared, next_hc):
-        norms = _HCNorms(prepared, next_hc)
+    def hc_norms(self, prepared_norm, next_norm):
+        norms = _HCNorms(prepared_norm, next_norm)
         # A prepared norm can only follow its residual without row movement.
         self._hc_norms = (
             norms
@@ -1956,17 +1947,12 @@ class Qwen4ExpLayerExtensionMixin:
         own contribution to the streams and joins them before the read."""
         if self.ple is not None:
             residual = self._add_ple_embedding(residual)
-        prepared = (
+        prepared_norm = (
             self._hc_norms.attn_input
             if self._hc_norms is not None and self.ple is None
             else None
         )
-        read = _prepared_read(prepared, residual)
-        if read is not None:
-            return read
-        return self.attn_hyper_connection.mix(
-            residual, prepared_norm=_prepared_norm(prepared)
-        )
+        return self.attn_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _attn_combine(self, hidden_states, residuals):
         if self._hc_norms is None:
@@ -1983,17 +1969,11 @@ class Qwen4ExpLayerExtensionMixin:
         return self.mlp_hyper_connection.mix(residual, prepared_norm=prepared_norm)
 
     def _ffn_combine(self, hidden_states, residuals):
-        next_hc = self._hc_norms.next_hc if self._hc_norms is not None else None
-        if next_hc is None:
+        if self._hc_norms is None:
             return self.mlp_hyper_connection.combine(hidden_states, residuals)
-        # The next read's seam folds this write-back in: one call for both.
-        read = next_hc.seam_combine_mix(hidden_states, residuals)
-        if read is not None:
-            self._hc_norms.output = _SeamRead(*read)
-            return read[1][0]
         hidden_states, self._hc_norms.output = (
             self.mlp_hyper_connection.combine_and_normalize(
-                hidden_states, residuals, next_hc.hc_norm
+                hidden_states, residuals, self._hc_norms.next_norm
             )
         )
         return hidden_states
@@ -2024,16 +2004,18 @@ class Qwen4ExpLayerExtensionMixin:
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         ple_batch: Optional[Union[_PLEBatch, _BreakablePLEBatch]],
+        captured: Optional[AuxHiddenStateList] = None,
     ) -> torch.Tensor:
         # The read runs inside prepare and reaches the PLE batch through the
         # layer for the duration of that call.
-        if self.ple is None:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
         self._ple_forward_batch, self._ple_batch = forward_batch, ple_batch
         try:
-            return self.attn_boundary.prepare(hidden_states, forward_batch)
+            hidden_states = self.attn_boundary.prepare(hidden_states, forward_batch)
         finally:
             self._ple_forward_batch = self._ple_batch = None
+        if captured is not None:
+            captured.capture(hidden_states)
+        return hidden_states
 
     def _run_ffn_stage(
         self, hidden_states: torch.Tensor, forward_batch: ForwardBatch
@@ -2122,7 +2104,10 @@ class Qwen4ExpLinearDecoderLayer(
         forward_batch = kwargs.get("forward_batch", None)
 
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2165,6 +2150,10 @@ class Qwen4ExpAttentionDecoderLayer(
         from sglang.srt.layers.attention.qsa.glue import build_qsa_indexer
 
         self.is_qsa = is_qwen_qsa(config)
+        self.kv_fp4_quant = (
+            config.source_model_type in QWEN4_MODEL_TYPES
+            and get_model().kv_cache_dtype != "fp4_e4m3_block16"
+        )
         # The prefill graphs' top-k bridges, newest first. Buckets share the newest.
         self._qsa_prefill_topk_bridges: list = []
         if self.is_qsa:
@@ -2280,6 +2269,9 @@ class Qwen4ExpAttentionDecoderLayer(
             hidden_states=hidden_states,
             forward_batch=forward_batch,
         )
+        if self.kv_fp4_quant:
+            k = _kv_fp4_round_trip(k, self.head_dim)
+            v = _kv_fp4_round_trip(v, self.head_dim)
 
         if overlap_indexer:
             with torch.cuda.stream(self.alt_stream):
@@ -2302,11 +2294,12 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
+        if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
+            attention_kwargs["output_gate"] = gate
+            gate = None
         attn_output = self.attn(q, k, v, forward_batch, **attention_kwargs)
         if gate is not None:
-            if _fp8_tuple_input(self.o_proj, attn_output.shape[0], attn_output.dtype):
-                attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
-            elif attn_output.is_cuda:
+            if attn_output.is_cuda:
                 # The strided 3D gate view feeds the kernel directly, so the
                 # gate reshape copy disappears along with the sigmoid + mul.
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
@@ -2324,7 +2317,10 @@ class Qwen4ExpAttentionDecoderLayer(
         **kwargs: Any,
     ):
         hidden_states = self._prepare_attn_stage(
-            hidden_states, forward_batch, kwargs.get("ple_batch")
+            hidden_states,
+            forward_batch,
+            kwargs.get("ple_batch"),
+            kwargs.get("captured_last_layer_outputs"),
         )
 
         if not forward_batch.forward_mode.is_idle():
@@ -2359,6 +2355,15 @@ ALL_DECODER_LAYER_TYPES = {
 
 class Qwen4ExpModel(Qwen3_5ForCausalLM):
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
+    capture_final_mix = False
+
+    def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
+        num_layers = self.config.num_hidden_layers
+        self.capture_final_mix = num_layers in layers_to_capture
+        super().set_dflash_layers_to_capture(
+            [layer_id for layer_id in layers_to_capture if layer_id != num_layers]
+        )
+        self.layers_to_capture = layers_to_capture
 
     def _build_embed_tokens(self, config: Qwen4ExpTextConfig) -> nn.Module:
         if not self.pp_group.is_first_rank:
@@ -2467,7 +2472,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 ngram_eos_token_id=self.ple_ngram_eos_token_id,
             )
         aux_hidden_states = AuxHiddenStateList()
-        prepared = None
+        prepared_norm = None
         try:
             for i in range(self.start_layer, self.end_layer):
                 layer = self.layers[i]
@@ -2480,16 +2485,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                             next_ple.start_prefetch(
                                 batch=ple_batch, forward_batch=forward_batch
                             )
-                next_hc = None
+                next_norm = None
                 if i + 1 < self.end_layer:
                     next_layer = self.layers[i + 1]
                     if next_layer.ple is None:
-                        next_hc = next_layer.attn_hyper_connection
+                        next_norm = next_layer.attn_hyper_connection.hc_norm
                 elif self.pp_group.is_last_rank:
-                    next_hc = self.hyper_connection_mixer
+                    next_norm = self.hyper_connection_mixer.hc_norm
                 with (
                     get_global_expert_distribution_recorder().with_current_layer(i),
-                    layer.hc_norms(prepared, next_hc) as norms,
+                    layer.hc_norms(prepared_norm, next_norm) as norms,
                 ):
                     hidden_states = layer(
                         positions=positions,
@@ -2503,7 +2508,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                         ),
                     )
 
-                prepared = norms.output
+                prepared_norm = norms.output
         except Exception:
             # Callers may catch a failed forward and reuse the model.
             for i in range(self.start_layer, self.end_layer):
@@ -2529,8 +2534,10 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         hidden_states = residual_batch.final_norm(
             hidden_states,
             forward_batch,
-            _MixStreams(self.hyper_connection_mixer, prepared),
+            _MixStreams(self.hyper_connection_mixer, prepared_norm),
         )
+        if self.capture_final_mix:
+            aux_hidden_states.capture(hidden_states)
         if shards_rows:
             hidden_states = cp_gather_after_forward(hidden_states, forward_batch)
             # Only hidden-state capture reads the streams; gather them for it.
@@ -2540,12 +2547,9 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                 if capture is not None and capture.need_capture()
                 else None
             )
-        if not forward_batch.forward_mode.is_idle():
-            return hidden_states, hc_hidden_states
-
-        if len(aux_hidden_states) == 0:
-            return hidden_states
-        return hidden_states, aux_hidden_states
+        if forward_batch.forward_mode.is_idle():
+            hc_hidden_states = None
+        return hidden_states, hc_hidden_states, aux_hidden_states
 
 
 class Qwen4ExpVLModel(Qwen4ExpModel):
@@ -2600,20 +2604,49 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         )
         if isinstance(model_output, PPProxyTensors):
             return model_output
-        if isinstance(model_output, tuple):
-            hidden_states, self.last_hc_hidden_states = model_output
-            self.last_hc_hidden_states = self._captured_hc_hidden_states(
-                self.last_hc_hidden_states,
+        hidden_states, hc_hidden_states, aux_hidden_states = model_output
+        if hc_hidden_states is not None:
+            hc_hidden_states = self._captured_hc_hidden_states(
+                hc_hidden_states,
                 input_ids,
                 forward_batch,
             )
-            return hidden_states
-        return model_output
+        self.last_hc_hidden_states = hc_hidden_states
+        if self.layers_to_capture:
+            return hidden_states, aux_hidden_states
+        return hidden_states
+
+
+def _expert_mapping_matcher(expert_params_mapping):
+    """The entries of ``expert_params_mapping`` whose weight name occurs in a
+    checkpoint name, in mapping order: what a scan of the whole mapping visits,
+    without testing every expert of every projection for each name."""
+    by_weight_name = {}
+    for index, mapping in enumerate(expert_params_mapping):
+        by_weight_name.setdefault(mapping[1], (index, mapping))
+    projections = sorted({name.split(".")[2] for name in by_weight_name})
+    if not projections:
+        return lambda name: ()
+    # Lookahead so overlapping occurrences are found, as substring tests would.
+    pattern = re.compile(
+        r"(?=(experts\.\d+\.(?:" + "|".join(map(re.escape, projections)) + r")\.))"
+    )
+
+    def match(name: str):
+        hits = {
+            by_weight_name[found]
+            for found in pattern.findall(name)
+            if found in by_weight_name
+        }
+        return [mapping for _, mapping in sorted(hits)]
+
+    return match
 
 
 class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
+    capture_hc_with_aux = False
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
@@ -2624,6 +2657,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             prepare(model_runner)
 
     shared_experts_appended_by_layer = True
+
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or "mtp" in name
 
     @staticmethod
     def shared_experts_fusion_disable_reason(hf_config, quant_config):
@@ -2678,7 +2715,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
         hc_hidden_states = self.model.last_hc_hidden_states
         if hc_hidden_states is not None and isinstance(output, LogitsProcessorOutput):
-            output.hidden_states = hc_hidden_states
+            if not self.capture_aux_hidden_states:
+                output.hidden_states = hc_hidden_states
+            elif self.capture_hc_with_aux and output.hidden_states is not None:
+                output.hidden_states = torch.cat(
+                    (output.hidden_states, hc_hidden_states), dim=-1
+                )
         return output
 
     def _load_qwen4_exp_ple_buffer(
@@ -2747,6 +2789,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
             ("experts.w2_weight", "experts.down_proj", 0, "w2"),
         ]
+        match_expert_params = _expert_mapping_matcher(expert_params_mapping)
         ignore_suffixes = (
             ".bias",
             "_bias",
@@ -2786,8 +2829,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         def copy_ple_rows_to_tp_embedding(
             emb, loaded_weight: torch.Tensor, row_start: int, row_end: int
         ) -> None:
-            tp_start = emb.shard_indices.org_vocab_start_index
-            tp_end = emb.shard_indices.org_vocab_end_index
+            tp_start = getattr(
+                emb, "storage_row_start", emb.shard_indices.org_vocab_start_index
+            )
+            tp_end = getattr(
+                emb, "storage_row_end", emb.shard_indices.org_vocab_end_index
+            )
             ov_start = max(row_start, tp_start)
             ov_end = min(row_end, tp_end)
             if ov_start < ov_end:
@@ -2892,9 +2939,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         skipped_visual_count = 0
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name and self.language_model_only:
                 skipped_visual_count += 1
@@ -2978,7 +3023,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 current_expert_params_mapping = (
                     fused_expert_params_mapping
                     if is_fused_expert
-                    else expert_params_mapping
+                    else match_expert_params(name)
                 )
                 for mapping in current_expert_params_mapping:
                     param_name, weight_name, expert_id, shard_id = mapping
@@ -3076,7 +3121,6 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return loaded_params
 
     def precompile_kernels_after_loading(self) -> None:
-        super().precompile_kernels_after_loading()
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
 
         if precompile_splitk_tactics():

@@ -653,22 +653,46 @@ def _sparse_mla_fwd_split_dim_kernel(
         kbase = kv_ptr + page[:, None] * DIM
 
         kv0 = _load_kv_group(
-            kbase, valid, 0, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+            kbase,
+            valid,
+            0,
+            D_V,
+            KV_SCALED,
+            KV_MXFP4=KV_MXFP4,
+            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
         ).to(input_type)
         if NUM_GROUPS >= 2:
             kv1 = _load_kv_group(
-                kbase, valid, 1, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kbase,
+                valid,
+                1,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         if NUM_GROUPS >= 3:
             kv2 = _load_kv_group(
-                kbase, valid, 2, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kbase,
+                valid,
+                2,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         if NUM_GROUPS >= 4:
             kv3 = _load_kv_group(
-                kbase, valid, 3, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kbase,
+                valid,
+                3,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         kv_tail = _load_kv_tail(
-            kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4
+            kbase, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
         ).to(input_type)
 
         qk = tl.dot(q0, tl.trans(kv0))
@@ -1006,22 +1030,46 @@ def _sparse_mla_fused_kernel(
 
         kv_base = kv_ptr + page[:, None] * KV_DIM
         kv0 = _load_kv_group(
-            kv_base, valid, 0, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+            kv_base,
+            valid,
+            0,
+            D_V,
+            KV_SCALED,
+            KV_MXFP4=KV_MXFP4,
+            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
         ).to(input_type)
         if NUM_GROUPS >= 2:
             kv1 = _load_kv_group(
-                kv_base, valid, 1, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kv_base,
+                valid,
+                1,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         if NUM_GROUPS >= 3:
             kv2 = _load_kv_group(
-                kv_base, valid, 2, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kv_base,
+                valid,
+                2,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         if NUM_GROUPS >= 4:
             kv3 = _load_kv_group(
-                kv_base, valid, 3, D_V, KV_SCALED, KV_MXFP4, MXFP4_HW_UNPACK
+                kv_base,
+                valid,
+                3,
+                D_V,
+                KV_SCALED,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
             ).to(input_type)
         kv_tail = _load_kv_tail(
-            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4
+            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4=KV_MXFP4
         ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
@@ -1283,10 +1331,10 @@ def _sparse_mla_split_k_kernel(
             0,
             D_V,
             KV_SCALED,
-            KV_MXFP4,
-            MXFP4_HW_UNPACK,
-            GW,
-            KV_CACHE_MOD,
+            KV_MXFP4=KV_MXFP4,
+            MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
+            GW=GW,
+            CACHE_MOD=KV_CACHE_MOD,
         ).to(input_type)
         if NUM_GROUPS >= 2:
             kv1 = _load_kv_group(
@@ -1295,10 +1343,10 @@ def _sparse_mla_split_k_kernel(
                 1,
                 D_V,
                 KV_SCALED,
-                KV_MXFP4,
-                MXFP4_HW_UNPACK,
-                GW,
-                KV_CACHE_MOD,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
+                GW=GW,
+                CACHE_MOD=KV_CACHE_MOD,
             ).to(input_type)
         if NUM_GROUPS >= 3:
             kv2 = _load_kv_group(
@@ -1307,10 +1355,10 @@ def _sparse_mla_split_k_kernel(
                 2,
                 D_V,
                 KV_SCALED,
-                KV_MXFP4,
-                MXFP4_HW_UNPACK,
-                GW,
-                KV_CACHE_MOD,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
+                GW=GW,
+                CACHE_MOD=KV_CACHE_MOD,
             ).to(input_type)
         if NUM_GROUPS >= 4:
             kv3 = _load_kv_group(
@@ -1319,13 +1367,20 @@ def _sparse_mla_split_k_kernel(
                 3,
                 D_V,
                 KV_SCALED,
-                KV_MXFP4,
-                MXFP4_HW_UNPACK,
-                GW,
-                KV_CACHE_MOD,
+                KV_MXFP4=KV_MXFP4,
+                MXFP4_HW_UNPACK=MXFP4_HW_UNPACK,
+                GW=GW,
+                CACHE_MOD=KV_CACHE_MOD,
             ).to(input_type)
         kv_tail = _load_kv_tail(
-            kv_base, valid, D_V, D_TAIL, NUM_GROUPS, KV_SCALED, KV_MXFP4, KV_CACHE_MOD
+            kv_base,
+            valid,
+            D_V,
+            D_TAIL,
+            NUM_GROUPS,
+            KV_SCALED,
+            KV_MXFP4=KV_MXFP4,
+            CACHE_MOD=KV_CACHE_MOD,
         ).to(input_type)
 
         scores = tl.dot(q0, tl.trans(kv0))
@@ -2048,8 +2103,8 @@ def triton_sparse_mla_fwd(
                 q_nope, q_rope, kv, indices, sm_scale, d_v, return_lse=return_lse
             )
         print_info_once(
-            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows, at most 16 "
-            "heads and a KV pool within 31-bit offsets; long prefill stays on Triton"
+            "gfx950 sparse MLA prefill takes only 656-byte fp8_ds_mla rows and at "
+            "most 16 heads; long prefill stays on Triton"
         )
     if base_ctas > num_cu:
         # The single-pass kernel needs H <= 16 or a power of two (DCP decode

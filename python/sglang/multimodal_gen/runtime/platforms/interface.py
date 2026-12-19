@@ -44,7 +44,6 @@ class AttentionBackendEnum(enum.Enum):
     AITER = enum.auto()
     AITER_SAGE = enum.auto()
     AITER_QUANT = enum.auto()
-    AITER_SOL = enum.auto()
     SLA_ATTN = enum.auto()
     SAGE_SLA_ATTN = enum.auto()
     LASER_ATTN = enum.auto()
@@ -78,7 +77,6 @@ class AttentionBackendEnum(enum.Enum):
             AttentionBackendEnum.RAIN_FUSION_ATTN,
             AttentionBackendEnum.ASCEND_SPARSE_ATTN,
             AttentionBackendEnum.SOL_ATTN,
-            AttentionBackendEnum.AITER_SOL,
             AttentionBackendEnum.SUBBLOCK_SPARSE_ATTN,
             AttentionBackendEnum.CUBE_SPARSE_ATTN,
         }
@@ -482,6 +480,12 @@ class Platform:
         Return the available memory in GiB.
         """
         raise NotImplementedError
+
+    @classmethod
+    def get_available_gpu_memory_without_context(cls, device_id: int = 0) -> float:
+        """Return the available memory in GiB, read without creating a device
+        context where the platform can; otherwise as get_available_gpu_memory."""
+        return cls.get_available_gpu_memory(device_id=device_id, empty_cache=False)
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:

@@ -106,6 +106,25 @@ def make_relabeled_decode_batch(seq_lens, num_tokens, track_mask=None):
 
 
 class TestMambaPrefillTrackMetadata(unittest.TestCase):
+    def test_torch_short_conv_graph_padding_uses_private_sink(self):
+        from sglang.srt.layers.attention.linear.short_conv_backend import (
+            ShortConvAttnBackend,
+        )
+
+        backend = object.__new__(ShortConvAttnBackend)
+        backend._torch_indexing = True
+        backend._cache_indices_buf = torch.empty(4, dtype=torch.long)
+        indices = torch.tensor([3, 2, 1, -1], dtype=torch.int32)
+        backend.forward_metadata = SimpleNamespace(mamba_cache_indices=indices)
+        batch = SimpleNamespace(forward_mode=ForwardMode.DECODE)
+        with patch.object(MambaAttnBackendBase, "init_forward_metadata_out_graph"):
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertEqual(backend._cache_indices.tolist(), [3, 2, 1, 0])
+            self.assertEqual(indices.tolist(), [3, 2, 1, -1])
+            batch.forward_mode = ForwardMode.TARGET_VERIFY
+            backend.init_forward_metadata_out_graph(batch)
+            self.assertEqual(backend._cache_indices.tolist(), [3, 2, 1, -1])
+
     def test_short_conv_cpu_capture_without_cuda_tracking_buffer(self):
         """CPU capture must initialize conv metadata without CUDA-only tracking."""
         from sglang.srt.layers.attention.linear.short_conv_backend import (
@@ -202,56 +221,6 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                             else:
                                 torch.testing.assert_close(result, reference)
 
-    def test_verify_and_incomplete_mirrors_use_existing_planner(self):
-        batch = make_batch([64], [0], [64], [True], True)
-        eligible = MambaAttnBackendBase._has_cpu_prefill_track_metadata
-        self.assertTrue(eligible(batch))
-        batch.forward_mode = ForwardMode.TARGET_VERIFY
-        self.assertFalse(eligible(batch))
-        batch.forward_mode = ForwardMode.EXTEND
-        batch.mamba_track_seqlens_cpu = None
-        self.assertFalse(eligible(batch))
-        batch.mamba_track_seqlens_cpu = [64, 0]
-        self.assertFalse(eligible(batch))
-
-    def test_logical_token_extent_avoids_scalar_reads_with_valid_cpu_lengths(self):
-        backend = make_metadata_backend()
-        original_int = torch.Tensor.__int__
-        for lengths, starts, cpu_lengths, tbo_range, expected, scalar_reads in (
-            ([3, 5], [0, 3], [3, 5], None, 8, 0),
-            ([3, 5, 0], [0, 3, 8], [3, 5, 0], None, 8, 0),
-            ([3, 5], [4, 7], None, None, 12, 1),
-            ([3, 5], [4, 7], [8], None, 12, 1),
-            ([3, 5], [4, 7], [3, 5], (4, 12), 12, 1),
-        ):
-            with self.subTest(cpu_lengths=cpu_lengths, tbo_range=tbo_range):
-                batch = make_forward_batch(lengths, starts, cpu_lengths)
-                batch.tbo_parent_token_range = tbo_range
-                reads = []
-
-                def read_scalar(tensor):
-                    if scalar_reads == 0:
-                        raise AssertionError(
-                            "Valid CPU lengths must avoid scalar reads"
-                        )
-                    reads.append(tensor.clone())
-                    return original_int(tensor)
-
-                with patch.object(torch.Tensor, "__int__", read_scalar):
-                    metadata = backend._forward_metadata(batch)
-                self.assertEqual(metadata.logical_num_tokens, expected)
-                self.assertEqual(len(reads), scalar_reads)
-                self.assertEqual(metadata.query_start_loc[-1].item(), expected)
-                # The host copy of the offsets exists exactly when the lengths
-                # are trusted, and then equals query_start_loc.
-                if scalar_reads == 0:
-                    host = metadata.query_start_loc_cpu
-                    self.assertEqual(host.device.type, "cpu")
-                    self.assertEqual(host.dtype, metadata.query_start_loc.dtype)
-                    self.assertTrue(torch.equal(host, metadata.query_start_loc.cpu()))
-                else:
-                    self.assertIsNone(metadata.query_start_loc_cpu)
-
     def test_verify_decode_and_idle_ignore_stale_cpu_token_lengths(self):
         backend = make_metadata_backend()
         for mode, lengths, expected_starts in (
@@ -272,7 +241,6 @@ class TestMambaPrefillTrackMetadata(unittest.TestCase):
                 ):
                     metadata = backend._forward_metadata(batch)
                 self.assertIsNone(metadata.logical_num_tokens)
-                self.assertIsNone(metadata.query_start_loc_cpu)
                 torch.testing.assert_close(
                     metadata.query_start_loc,
                     torch.tensor(expected_starts, dtype=torch.int32),

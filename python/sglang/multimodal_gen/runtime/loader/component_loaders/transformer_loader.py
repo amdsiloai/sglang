@@ -14,7 +14,6 @@ from sglang.multimodal_gen.runtime.layers.attention.selector import (
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.layers.linear import transpose_linear_weights
 from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
     comfy_legacy_fp8_weights,
 )
@@ -45,7 +44,6 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
-from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
 )
@@ -168,13 +166,6 @@ def _warn_if_expected_param_dtype_missing(
             param_dtypes,
             expected_dtype,
         )
-
-
-def _gemm_prefers_transposed_linear_weights(model: torch.nn.Module) -> bool:
-    if not (isinstance(model, BaseDiT) and current_platform.is_rocm()):
-        return False
-    arch = current_platform.get_gcn_arch_name().split(":")[0]
-    return arch in model._transposed_linear_weight_archs
 
 
 def _server_args_for_transformer_component(
@@ -617,10 +608,16 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
                 component_name,
             )
 
-        # every rank loads this DiT whole from the same safetensors files
+        # every rank loads this DiT whole from the same safetensors files; a direct-GPU
+        # load uses the group only to split reads with parallel_safetensors
         replicated_group = (
             None
-            if use_fsdp or quant_spec.gguf_file is not None or direct_gpu_weight_loading
+            if use_fsdp
+            or quant_spec.gguf_file is not None
+            or (
+                direct_gpu_weight_loading
+                and not envs.SGLANG_DIFFUSION_PARALLEL_SAFETENSORS
+            )
             else replicated_load_group(
                 component_server_args, weight_load_plan.checkpoint_load_device
             )
@@ -673,20 +670,4 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
 
         if component_server_args.pp_size > 1 and not hasattr(model, "_pp_owned"):
             raise ValueError(f"{type(model).__name__} does not support --pp-size > 1")
-
-        # Weights that move between devices or are sharded keep the checkpoint layout.
-        if (
-            not component_starts_on_cpu
-            and not use_fsdp
-            and _gemm_prefers_transposed_linear_weights(model)
-        ):
-            count = transpose_linear_weights(model)
-            # Release the [out, in] copies so later allocations do not split around them.
-            torch.get_device_module().empty_cache()
-            logger.info(
-                "%s: stored the weights of %d linears as [in, out]",
-                component_name,
-                count,
-            )
-
         return model

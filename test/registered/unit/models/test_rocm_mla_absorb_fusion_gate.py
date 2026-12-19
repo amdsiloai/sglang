@@ -39,7 +39,6 @@ def _attn(**overrides):
         dcp_size=1,
         kv_b_proj=SimpleNamespace(set_lora=False),
         _skip_rope_for_dsa_tilelang_fused=lambda: True,
-        _skip_rope_for_dsa_aiter_fused_prep=lambda: False,
     )
     for k, v in overrides.items():
         setattr(attn, k, v)
@@ -54,62 +53,6 @@ class TestFusedAbsorbGate(CustomTestCase):
         forward_mla_rocm._use_aiter_gfx95 = True
         self.addCleanup(setattr, forward_mla_rocm, "_use_aiter_gfx95", self._saved)
 
-    def test_native_mxfp4_uses_its_pool_writer(self):
-        from sglang.srt.models.deepseek_common.attention_forward_methods import (
-            forward_mha_rocm,
-        )
-        from sglang.srt.runtime_context import get_context
-
-        attn = _attn(
-            kv_cache_dtype="mxfp4_ds_mla", attn_mha=SimpleNamespace(layer_id=0)
-        )
-        gate = forward_mla_rocm.DeepseekMLARocmForwardMixin._skip_rope_for_dsa_tilelang_fused
-        with get_context().override_server_args(
-            dsa_decode_backend="triton", dsa_prefill_backend="triton"
-        ):
-            self.assertFalse(gate(attn))
-            self.assertTrue(gate(_attn(kv_cache_dtype="fp8_e4m3")))
-
-        # Without AITER, prefix-free dense prefill must still write the separate
-        # BF16 tensors through store_mla, not store a combined raw row.
-        kv = torch.zeros(1, 512, dtype=torch.bfloat16)
-        rope = torch.zeros(1, 1, 64, dtype=torch.bfloat16)
-        batch = SimpleNamespace(
-            out_cache_loc=torch.tensor([3]), out_cache_loc_is_physical=False
-        )
-        with (
-            mock.patch.object(forward_mha_rocm, "_use_mla_kv_rows", False),
-            mock.patch.object(forward_mha_rocm, "get_kv_layers") as layers,
-        ):
-            forward_mha_rocm.DeepseekMHARocmForwardMixin._set_mla_kv_buffer_rocm(
-                attn, None, kv, rope, batch
-            )
-        layers.return_value.layer.assert_called_once_with(0)
-        view = layers.return_value.layer.return_value
-        view.store.assert_not_called()
-        view.store_mla.assert_called_once()
-        _, _, latent, tail = view.store_mla.call_args.args
-        torch.testing.assert_close(latent, kv.unsqueeze(1))
-        self.assertIs(tail, rope)
-
-        # Negative control: non-MXFP4 dtype still uses the combined-row store path.
-        fp8_attn = _attn(
-            kv_cache_dtype="fp8_e4m3",
-            kv_lora_rank=512,
-            attn_mha=SimpleNamespace(layer_id=0),
-        )
-        raw = torch.zeros(1, 1, 576, dtype=torch.bfloat16)
-        with (
-            mock.patch.object(forward_mha_rocm, "_use_mla_kv_rows", False),
-            mock.patch.object(forward_mha_rocm, "get_kv_layers") as fp8_layers,
-        ):
-            forward_mha_rocm.DeepseekMHARocmForwardMixin._set_mla_kv_buffer_rocm(
-                fp8_attn, raw, kv, rope, batch
-            )
-        fp8_view = fp8_layers.return_value.layer.return_value
-        fp8_view.store.assert_called_once()
-        fp8_view.store_mla.assert_not_called()
-
     def test_dcp_turns_it_off(self):
         """DCP decode all-gathers q_nope_out, which this path never produces.
 
@@ -117,93 +60,6 @@ class TestFusedAbsorbGate(CustomTestCase):
         all_gather_q_for_mla_decode dereferences it.
         """
         self.assertFalse(_CAN_FUSE(_attn(dcp_size=2)))
-
-    def test_aiter_uses_rope_cache_fusion_without_absorb_fusion(self):
-        backend = SimpleNamespace(
-            current_attention_backend="dsa",
-        )
-        backend._skip_rope_for_dsa_aiter_fused_prep = forward_mla_rocm.DeepseekMLARocmForwardMixin._skip_rope_for_dsa_aiter_fused_prep.__get__(
-            backend
-        )
-        saved = forward_mla_rocm.get_exec
-        forward_mla_rocm.get_exec = lambda: SimpleNamespace(
-            kernel=SimpleNamespace(dsa_decode_backend="aiter")
-        )
-        self.addCleanup(setattr, forward_mla_rocm, "get_exec", saved)
-
-        self.assertTrue(backend._skip_rope_for_dsa_aiter_fused_prep())
-        self.assertFalse(
-            _CAN_FUSE(
-                _attn(
-                    _skip_rope_for_dsa_tilelang_fused=lambda: False,
-                    _skip_rope_for_dsa_aiter_fused_prep=lambda: True,
-                )
-            )
-        )
-
-    def test_aiter_dsa_fused_prep_emits_fp8_q(self):
-        attn = SimpleNamespace(
-            kv_cache_dtype="fp8_e4m3",
-            current_attention_backend="dsa",
-            attn_mqa=SimpleNamespace(layer_id=0, k_scale=torch.ones(())),
-            rotary_emb=SimpleNamespace(
-                cos_cache=object(),
-                sin_cache=object(),
-                is_neox_style=False,
-            ),
-        )
-        kv_pool = SimpleNamespace(
-            layer_router=SimpleNamespace(
-                read=lambda layer_id: SimpleNamespace(key=lambda: torch.empty(1))
-            )
-        )
-        fused_op = mock.Mock(
-            return_value=(
-                torch.empty(1),
-                torch.empty(1),
-                torch.empty(1),
-                torch.empty(1),
-            )
-        )
-
-        with (
-            mock.patch.object(
-                forward_mla_rocm,
-                "_use_gfx1250_fused_mla_rope",
-                False,
-                create=True,
-            ),
-            mock.patch.object(
-                forward_mla_rocm,
-                "get_exec",
-                return_value=SimpleNamespace(
-                    kernel=SimpleNamespace(dsa_decode_backend="aiter")
-                ),
-            ),
-            mock.patch.object(
-                forward_mla_rocm,
-                "get_token_to_kv_pool",
-                return_value=kv_pool,
-            ),
-            mock.patch.object(
-                forward_mla_rocm,
-                "fused_qk_rope_cat_and_cache_mla",
-                fused_op,
-            ),
-        ):
-            forward_mla_rocm._fused_rope_cat_and_cache(
-                attn,
-                q_nope_out=torch.empty(1, 16, 512, dtype=torch.bfloat16),
-                q_pe=torch.empty(1, 16, 64, dtype=torch.bfloat16),
-                k_nope=torch.empty(1, 512, dtype=torch.bfloat16),
-                k_pe=torch.empty(1, 64, dtype=torch.bfloat16),
-                positions=torch.zeros(1, dtype=torch.int64),
-                out_cache_loc=torch.zeros(1, dtype=torch.int32),
-            )
-
-        self.assertEqual(
-            fused_op.call_args.kwargs["q_out_dtype"], forward_mla_rocm.fp8_dtype
-        )
 
 
 _ROPE_HEAD_DIM = 64

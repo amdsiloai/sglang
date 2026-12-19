@@ -39,158 +39,79 @@ mask, so this kernel is valid only for linear draft chains
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.numerics import mul_rn_f32
 from sglang.kernels.ops.attention.fla.utils import is_tf32_supported
 from sglang.srt.utils import is_gfx95_supported
 
 _IS_GFX95 = is_gfx95_supported()
-# gfx950 launch thresholds, in programs, for K = V = 128, a ring of 16 (and 4
-# draft tokens for the verify), a BF16 checkpoint and low-part rings; measured
-# on MI355X (256 CUs) at 4 to 16 key and 12 to 64 value heads.
-# - Main's verify launches fit one wave per SIMD, 1024 programs at a time. Past
-#   that the verify takes q/k from gdn_replayssm_qk_prep_kernel, which leaves
-#   it room for three.
-# - With track rows the commit folds all layers in one program per (request,
-#   value head), one program per CU at a time, from 6 per CU. With fewer, the
-#   CUs left idle in the last round of these long programs can cost more than
-#   the loop saves.
-_VERIFY_RESIDENT_PROGRAMS = 1024
-_LAYER_LOOP_MIN_PROGRAMS = 1536
 
 
-@triton.jit
-def _qk_rnorm(
-    q,
-    k,
-    bos,
-    o_s_safe,
-    mask_s,
-    i_h,
-    stride_q_t: tl.constexpr,
-    stride_k_t: tl.constexpr,
-    K: tl.constexpr,
-    BS: tl.constexpr,
-    NK: tl.constexpr,
-    BKT: tl.constexpr,
-):
-    """Reciprocal L2 norms of the window's q and k rows, zero on padding rows."""
-    qnorm_acc = tl.zeros([BS], dtype=tl.float32)
-    knorm_acc = tl.zeros([BS], dtype=tl.float32)
-    for kk in range(NK):
-        o_kt = kk * BKT + tl.arange(0, BKT)
-        mask_kt = o_kt < K
-        ld = mask_s[:, None] & mask_kt[None, :]
-        qn = tl.load(
-            q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
-            mask=ld,
-            other=0.0,
-        ).to(tl.float32)
-        knn = tl.load(
-            k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
-            mask=ld,
-            other=0.0,
-        ).to(tl.float32)
-        qnorm_acc += tl.sum(qn * qn, axis=1)
-        knorm_acc += tl.sum(knn * knn, axis=1)
-    q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
-    k_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(knorm_acc + 1e-6), 0.0)
-    return q_rnorm, k_rnorm
+# The bit-identical tiled compact commit, for the shapes it supports.
+_TILED_COMMIT_BV = 32
+_TILED_COMMIT_HEADS_PER_PROGRAM = 4
+_TILED_COMMIT_STAGES = 2
+_TILED_COMMIT_WARPS = 1
+# Checked and timed with this ring only; the single-warp program spills larger rings.
+_TILED_COMMIT_RING = 16
+# Each single-warp program folds its heads in series; with fewer programs per SM than
+# this (small batches, few heads per rank) the stock commit is faster. The stock kernel
+# built with the track snapshot is heavier, so with track rows the bound is lower.
+_TILED_COMMIT_MIN_PROGRAMS_PER_SM = 16
+_TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK = 4
 
 
-@triton.jit
-def _qk_tiles(
-    q,
-    k,
-    bos,
-    o_s_safe,
-    i_h,
-    o_kt,
-    mask_kt,
-    q_rnorm,
-    k_rnorm,
-    scale,
-    stride_q_t: tl.constexpr,
-    stride_k_t: tl.constexpr,
-    K: tl.constexpr,
-    STORE_DTYPE: tl.constexpr,
-    RESIDUAL_DTYPE: tl.constexpr,
-):
-    """One K tile of the window: raw k, normalized and scaled q, normalized k,
-    and k split into a STORE_DTYPE high part and a RESIDUAL_DTYPE low part."""
-    # NOTE: do NOT mask the token (o_s) dimension on these loads. With the
-    # o_s_safe clamp the padding-row addresses are in-bounds (they read
-    # token `bos`), and `q_rnorm`/`k_rnorm` are already 0 on padding rows,
-    # so the multiply below zeroes them. Masking the token
-    # dimension here instead leaves the tl.dot shared-memory staging of the
-    # padding rows uninitialised -- on this Triton/MMA path that stale
-    # staging leaks into the *valid* output columns (manifests at
-    # spec_len=2). Loading the full (token-unmasked) tile keeps staging
-    # fully written; the result is numerically identical.
-    q_tile = tl.load(
-        q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
-        mask=mask_kt[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    k_raw_tile = tl.load(
-        k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
-        mask=mask_kt[None, :],
-        other=0.0,
-    ).to(tl.float32)
-    q_precise = q_tile * (q_rnorm * scale)[:, None]
-    k_precise = k_raw_tile * k_rnorm[:, None]
-    k_store_tile = k_precise.to(STORE_DTYPE)
-    k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(RESIDUAL_DTYPE)
-    return k_raw_tile, q_precise, k_precise, k_store_tile, k_residual_tile
+@functools.lru_cache(maxsize=8)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-@triton.jit
-def _qk_products(
-    kk_mat,
-    kq_mat,
-    q_tile,
-    k_tile,
-    k_residual_tile,
-    RESIDUAL: tl.constexpr,
-    DOT_PRECISION: tl.constexpr,
-):
-    """Add one K tile of ``k @ k^T`` and ``k @ q^T``, with the k low-part terms."""
-    qT = tl.trans(q_tile)
-    kT = tl.trans(k_tile)
-    kk_mat += tl.dot(k_tile, kT, input_precision=DOT_PRECISION)
-    kq_mat += tl.dot(k_tile, qT, input_precision=DOT_PRECISION)
-    if RESIDUAL:
-        k_residual_T = tl.trans(k_residual_tile)
-        kk_mat += tl.dot(k_tile, k_residual_T, input_precision=DOT_PRECISION)
-        kk_mat += tl.dot(k_residual_tile, kT, input_precision=DOT_PRECISION)
-        kk_mat += tl.dot(k_residual_tile, k_residual_T, input_precision=DOT_PRECISION)
-        kq_mat += tl.dot(k_residual_tile, qT, input_precision=DOT_PRECISION)
-    return kk_mat, kq_mat
-
-# Under SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD a 16-bit checkpoint folds lazily only
-# in verify batches of at least this many request states (requests x value
-# heads) per layer; a smaller batch's commit folds every row, with all of its
-# pending ring history. The lazy fold trades a longer history read in the verify
-# for fewer folds, whose cost scales with the states. On MI355X at
-# Qwen3.8-Flash-Next's GDN shape and mean accept lengths 1.7-3.3 it is faster
-# at every measured batch from 34 requests x 48 value heads (TP1) and 68 x 24
-# (TP2), and slower at 48 x 24 and, at mean accept lengths 2.3 and 3.3, 32 x 48
-# (benchmark/kernels/attention/bench_gdn_replayssm_lazy_fold.py).
-REPLAYSSM_LAZY_FOLD_MIN_STATES = 34 * 48
+@functools.lru_cache(maxsize=8)
+def _bitwise_checked_arch(device_index: int) -> bool:
+    # Checked bit for bit against the stock commit on SM 10.x only; tl.dot lowers per arch.
+    return torch.cuda.get_device_capability(device_index)[0] == 10
 
 
-def replayssm_lazy_fold_pays(num_requests: int, num_value_heads: int) -> bool:
-    """Whether a verify batch is large enough for a 16-bit checkpoint's lazy
-    fold (``REPLAYSSM_LAZY_FOLD_MIN_STATES``)."""
-    return num_requests * num_value_heads >= REPLAYSSM_LAZY_FOLD_MIN_STATES
+def _use_tiled_commit(
+    checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
+) -> bool:
+    min_programs_per_sm = (
+        _TILED_COMMIT_MIN_PROGRAMS_PER_SM_TRACK
+        if has_track
+        else _TILED_COMMIT_MIN_PROGRAMS_PER_SM
+    )
+    return (
+        # FP32 state keeps the stock commit (the tiled fold differs there by an ULP).
+        checkpoint_state.dtype in (torch.bfloat16, torch.float16)
+        and d_cache.is_cuda
+        and torch.version.hip is None
+        and _bitwise_checked_arch(d_cache.device.index)
+        # The stock no-track fold is an FMA only through Triton's FP fusion.
+        and triton.knobs.language.default_fp_fusion
+        and d_cache.shape[-2] == _TILED_COMMIT_RING
+        and d_cache.dtype in (torch.bfloat16, torch.float16)
+        and k_cache.dtype == d_cache.dtype
+        and K >= 16
+        and K == triton.next_power_of_2(K)
+        and V % _TILED_COMMIT_BV == 0
+        and HV % H == 0
+        and HV % _TILED_COMMIT_HEADS_PER_PROGRAM == 0
+        and (V // _TILED_COMMIT_BV)
+        * B
+        * (checkpoint_state.shape[0] * HV // _TILED_COMMIT_HEADS_PER_PROGRAM)
+        >= min_programs_per_sm * _sm_count(d_cache.device.index)
+    )
 
 
 @triton.jit
 def gdn_replayssm_spec_circular_kernel(
-    q,  # [total_tokens, H, K]; QK_PREP: the prep kernel's [B, H, 3, BS, K] tiles
-    k,  # [total_tokens, H, K]; QK_PREP: its [B, H, 2, BS, BS] fp32 products
+    q,  # [total_tokens, H, K]
+    k,  # [total_tokens, H, K]
     v,  # [total_tokens, HV, V]
     a,  # [total_tokens, HV]
     b,  # [total_tokens, HV]
@@ -252,21 +173,7 @@ def gdn_replayssm_spec_circular_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
-    # Read the q/k tiles and products from gdn_replayssm_qk_prep_kernel
-    # instead of recomputing them in every (V tile, value head) program.
-    QK_PREP: tl.constexpr = False,
-    COMPENSATED_HISTORY: tl.constexpr = False,
 ):
-    tl.static_assert(
-        not QK_PREP
-        or (
-            USE_QK_L2NORM_IN_KERNEL
-            and STORE_K_RESIDUAL
-            and not STORE_EXACT_RAW
-            and not STATE_FP32
-        ),
-        "QK_PREP needs in-kernel q/k L2 norm, low-part rings and a 16-bit checkpoint",
-    )
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
     i_hv = tl.program_id(2)
@@ -350,13 +257,27 @@ def gdn_replayssm_spec_circular_kernel(
     G_s = tl.cumsum(g_s, axis=0)
     expG_s = tl.exp(G_s)
 
-    if QK_PREP:
-        # Rows of this (request, key head) in the prep kernel's tiles.
-        p_qk = q + ((i_n * H + i_h) * 3 * BS + o_s[:, None]) * K
-    elif USE_QK_L2NORM_IN_KERNEL:
-        q_rnorm, k_rnorm = _qk_rnorm(
-            q, k, bos, o_s_safe, mask_s, i_h, stride_q_t, stride_k_t, K, BS, NK, BKT
-        )
+    if USE_QK_L2NORM_IN_KERNEL:
+        qnorm_acc = tl.zeros([BS], dtype=tl.float32)
+        knorm_acc = tl.zeros([BS], dtype=tl.float32)
+        for kk in range(NK):
+            o_kt = kk * BKT + tl.arange(0, BKT)
+            mask_kt = o_kt < K
+            ld = mask_s[:, None] & mask_kt[None, :]
+            qn = tl.load(
+                q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+                mask=ld,
+                other=0.0,
+            ).to(tl.float32)
+            knn = tl.load(
+                k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+                mask=ld,
+                other=0.0,
+            ).to(tl.float32)
+            qnorm_acc += tl.sum(qn * qn, axis=1)
+            knorm_acc += tl.sum(knn * knn, axis=1)
+        q_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(qnorm_acc + 1e-6), 0.0)
+        k_rnorm = tl.where(mask_s, 1.0 / tl.sqrt(knorm_acc + 1e-6), 0.0)
     else:
         q_rnorm = tl.where(mask_s, 1.0, 0.0)
         k_rnorm = tl.where(mask_s, 1.0, 0.0)
@@ -377,39 +298,39 @@ def gdn_replayssm_spec_circular_kernel(
     for kk in range(NK):
         o_kt = kk * BKT + tl.arange(0, BKT)
         mask_kt = o_kt < K
-        if QK_PREP:
-            p_t = p_qk + o_kt[None, :]
-            q_tile = tl.load(p_t, mask=mask_kt[None, :], other=0.0)
-            k_tile = tl.load(p_t + BS * K, mask=mask_kt[None, :], other=0.0)
-            k_residual_tile = tl.load(
-                p_t + 2 * BS * K, mask=mask_kt[None, :], other=0.0
-            )
-            k_store_tile = k_tile
+        # NOTE: do NOT mask the token (o_s) dimension on these loads. With the
+        # o_s_safe clamp the padding-row addresses are in-bounds (they read
+        # token `bos`), and `q_rnorm`/`k_rnorm` are already 0 on padding rows
+        # (line above), so the multiply below zeroes them. Masking the token
+        # dimension here instead leaves the tl.dot shared-memory staging of the
+        # padding rows uninitialised -- on this Triton/MMA path that stale
+        # staging leaks into the *valid* output columns (manifests at
+        # spec_len=2). Loading the full (token-unmasked) tile keeps staging
+        # fully written; the result is numerically identical.
+        q_tile = tl.load(
+            q + (bos + o_s_safe[:, None]) * stride_q_t + i_h * K + o_kt[None, :],
+            mask=mask_kt[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        k_tile = tl.load(
+            k + (bos + o_s_safe[:, None]) * stride_k_t + i_h * K + o_kt[None, :],
+            mask=mask_kt[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        k_raw_tile = k_tile
+        q_precise = q_tile * (q_rnorm * scale)[:, None]
+        k_precise = k_tile * k_rnorm[:, None]
+        k_store_tile = k_precise.to(k_cache.dtype.element_ty)
+        k_residual_tile = (k_precise - k_store_tile.to(tl.float32)).to(
+            k.dtype.element_ty
+        )
+        if STATE_FP32:
+            # Do not lower the fp32-checkpoint output path to activation dtype.
+            q_tile = q_precise
+            k_tile = k_precise
         else:
-            k_raw_tile, q_precise, k_precise, k_store_tile, k_residual_tile = _qk_tiles(
-                q,
-                k,
-                bos,
-                o_s_safe,
-                i_h,
-                o_kt,
-                mask_kt,
-                q_rnorm,
-                k_rnorm,
-                scale,
-                stride_q_t,
-                stride_k_t,
-                K,
-                k_cache.dtype.element_ty,
-                k.dtype.element_ty,
-            )
-            if STATE_FP32:
-                # Do not lower the fp32-checkpoint output path to activation dtype.
-                q_tile = q_precise
-                k_tile = k_precise
-            else:
-                q_tile = q_precise.to(q.dtype.element_ty)
-                k_tile = k_store_tile
+            q_tile = q_precise.to(q.dtype.element_ty)
+            k_tile = k_store_tile
 
         p_h0 = (
             h0
@@ -420,20 +341,18 @@ def gdn_replayssm_spec_circular_kernel(
         )
         sc_tile = tl.load(p_h0, mask=mask_v[:, None] & mask_kt[None, :], other=0.0)
 
-        if not QK_PREP:
-            kk_mat, kq_mat = _qk_products(
-                kk_mat,
-                kq_mat,
-                q_tile,
-                k_tile,
-                k_residual_tile,
-                STORE_K_RESIDUAL and not STATE_FP32,
-                DOT_PRECISION,
-            )
         qT = tl.trans(q_tile)
         kT = tl.trans(k_tile)
+        kk_mat += tl.dot(k_tile, kT, input_precision=DOT_PRECISION)
+        kq_mat += tl.dot(k_tile, qT, input_precision=DOT_PRECISION)
         if STORE_K_RESIDUAL and not STATE_FP32:
             k_residual_T = tl.trans(k_residual_tile)
+            kk_mat += tl.dot(k_tile, k_residual_T, input_precision=DOT_PRECISION)
+            kk_mat += tl.dot(k_residual_tile, kT, input_precision=DOT_PRECISION)
+            kk_mat += tl.dot(
+                k_residual_tile, k_residual_T, input_precision=DOT_PRECISION
+            )
+            kq_mat += tl.dot(k_residual_tile, qT, input_precision=DOT_PRECISION)
 
         # Checkpoint projection. On flush steps the exact-fold kernel (launched
         # first) has already folded the committed history into h0, so this is
@@ -466,20 +385,6 @@ def gdn_replayssm_spec_circular_kernel(
                     khist_tile = khist_tile.to(k_cache.dtype.element_ty)
                 scores_q += tl.dot(khist_tile, qT, input_precision=DOT_PRECISION)
                 scores_k += tl.dot(khist_tile, kT, input_precision=DOT_PRECISION)
-                if COMPENSATED_HISTORY:
-                    # The ring keys' low parts, and this window's key residual,
-                    # as the commit and the in-window products use them.
-                    khist_lo = tl.load(
-                        rawk_cache
-                        + replay_idx * stride_rawk_slot
-                        + (i_h * MAX_CACHE_LEN + phys_c[:, None]) * K
-                        + o_kt[None, :],
-                        mask=cache_valid[:, None] & mask_kt[None, :],
-                        other=0.0,
-                    )
-                    scores_q += tl.dot(khist_lo, qT)
-                    scores_k += tl.dot(khist_lo, kT)
-                    scores_k += tl.dot(khist_tile, tl.trans(k_residual_tile))
 
         if write_k:
             spec_kt_mask = (
@@ -537,15 +442,6 @@ def gdn_replayssm_spec_circular_kernel(
             b_d_all = tl.load(
                 p_d_main, mask=mask_v[:, None] & cache_valid[None, :], other=0.0
             ).to(tl.float32)
-            if COMPENSATED_HISTORY:
-                b_d_all += tl.load(
-                    rawv_cache
-                    + replay_idx * stride_rawv_slot
-                    + (i_hv * MAX_CACHE_LEN + phys_c[None, :]) * V
-                    + o_v[:, None],
-                    mask=mask_v[:, None] & cache_valid[None, :],
-                    other=0.0,
-                ).to(tl.float32)
             b_d_scaled_fp32 = b_d_all * b_replay_decay[None, :]
             if STATE_FP32:
                 # Preserve the pre-existing fp32-checkpoint path: these dots
@@ -553,33 +449,16 @@ def gdn_replayssm_spec_circular_kernel(
                 b_d_scaled = b_d_scaled_fp32
             else:
                 b_d_scaled = b_d_scaled_fp32.to(d_cache.dtype.element_ty)
-            if COMPENSATED_HISTORY:
-                # Split both operands into 16-bit high and low parts, so the
-                # history adds no rounding a fold of the same ring would not.
-                d_lo = (b_d_scaled_fp32 - b_d_scaled.to(tl.float32)).to(
-                    b_d_scaled.dtype
-                )
-                sq_hi = scores_q.to(b_d_scaled.dtype)
-                sq_lo = (scores_q - sq_hi.to(tl.float32)).to(b_d_scaled.dtype)
-                sk_hi = scores_k.to(b_d_scaled.dtype)
-                sk_lo = (scores_k - sk_hi.to(tl.float32)).to(b_d_scaled.dtype)
-                hw_q = b_total_decay * hw_q + tl.dot(b_d_scaled, sq_hi)
-                hw_q += tl.dot(b_d_scaled, sq_lo)
-                hw_q += tl.dot(d_lo, sq_hi)
-                hw_k = b_total_decay * hw_k + tl.dot(b_d_scaled, sk_hi)
-                hw_k += tl.dot(b_d_scaled, sk_lo)
-                hw_k += tl.dot(d_lo, sk_hi)
-            else:
-                hw_q = b_total_decay * hw_q + tl.dot(
-                    b_d_scaled,
-                    scores_q.to(b_d_scaled.dtype),
-                    input_precision=DOT_PRECISION,
-                )
-                hw_k = b_total_decay * hw_k + tl.dot(
-                    b_d_scaled,
-                    scores_k.to(b_d_scaled.dtype),
-                    input_precision=DOT_PRECISION,
-                )
+            hw_q = b_total_decay * hw_q + tl.dot(
+                b_d_scaled,
+                scores_q.to(b_d_scaled.dtype),
+                input_precision=DOT_PRECISION,
+            )
+            hw_k = b_total_decay * hw_k + tl.dot(
+                b_d_scaled,
+                scores_k.to(b_d_scaled.dtype),
+                input_precision=DOT_PRECISION,
+            )
 
     # ------------------------------------------------------------------
     # strictly-lower A and T = (I + A)^{-1}.
@@ -589,10 +468,6 @@ def gdn_replayssm_spec_circular_kernel(
     # around a product would split its fused multiply-add, so the updates use
     # tl.fma and the T reduction masks an operand instead.
     # ------------------------------------------------------------------
-    if QK_PREP:
-        p_m = k + ((i_n * H + i_h) * 2 * BS + o_s[:, None]) * BS + o_s[None, :]
-        kk_mat = tl.load(p_m)
-        kq_mat = tl.load(p_m + BS * BS)
     lower = (o_s[:, None] > o_s[None, :]) & mask_s[:, None] & mask_s[None, :]
     diff_ij = G_s[:, None] - G_s[None, :]
     A_mat = tl.where(lower, beta_s[:, None] * tl.exp(diff_ij) * kk_mat, 0.0)
@@ -685,89 +560,6 @@ def gdn_replayssm_spec_circular_kernel(
                 + phys_spec
             )
             tl.store(p_cur_beta, beta_s, mask=spec_store_mask)
-
-
-@triton.jit
-def gdn_replayssm_qk_prep_kernel(
-    q,  # [total_tokens, H, K]
-    k,  # [total_tokens, H, K]
-    qk_tiles,  # [B, H, 3, BS, K]
-    qk_dots,  # [B, H, 2, BS, BS] fp32
-    query_start_loc,
-    ssm_state_indices,
-    scale,
-    stride_q_t: tl.constexpr,
-    stride_k_t: tl.constexpr,
-    stride_qsl: tl.constexpr,
-    stride_indices: tl.constexpr,
-    H: tl.constexpr,
-    K: tl.constexpr,
-    BS: tl.constexpr,
-    NK: tl.constexpr,
-    BKT: tl.constexpr,
-    NULL_BLOCK_ID: tl.constexpr,
-    DOT_PRECISION: tl.constexpr,
-):
-    """The verify kernel's q/k work once per (request, key head).
-
-    For a 16-bit checkpoint with low-part rings, the q/k part of
-    ``gdn_replayssm_spec_circular_kernel`` does not depend on the V tile or the
-    value head, so every (V tile, value head) program of a key head repeated
-    it. This kernel runs it once with the same arithmetic: the L2 norms, the
-    normalized q, k and k low-part tiles, and ``k @ k^T`` and ``k @ q^T`` with
-    the low-part terms. The verify kernel reads them with ``QK_PREP``. q, k and
-    the tiles share one 16-bit dtype.
-    """
-    i_n = tl.program_id(0)
-    i_h = tl.program_id(1)
-    o_s = tl.arange(0, BS)
-
-    state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
-    if state_idx <= NULL_BLOCK_ID:
-        return
-    bos = tl.load(query_start_loc + i_n * stride_qsl).to(tl.int64)
-    eos = tl.load(query_start_loc + (i_n + 1) * stride_qsl).to(tl.int64)
-    mask_s = o_s < eos - bos
-    o_s_safe = tl.where(mask_s, o_s, 0)
-
-    q_rnorm, k_rnorm = _qk_rnorm(
-        q, k, bos, o_s_safe, mask_s, i_h, stride_q_t, stride_k_t, K, BS, NK, BKT
-    )
-    kk_mat = tl.zeros([BS, BS], dtype=tl.float32)
-    kq_mat = tl.zeros([BS, BS], dtype=tl.float32)
-    p_qk = qk_tiles + ((i_n * H + i_h) * 3 * BS + o_s[:, None]) * K
-    for kk in range(NK):
-        o_kt = kk * BKT + tl.arange(0, BKT)
-        mask_kt = o_kt < K
-        _, q_precise, _, k_tile, k_residual_tile = _qk_tiles(
-            q,
-            k,
-            bos,
-            o_s_safe,
-            i_h,
-            o_kt,
-            mask_kt,
-            q_rnorm,
-            k_rnorm,
-            scale,
-            stride_q_t,
-            stride_k_t,
-            K,
-            qk_tiles.dtype.element_ty,
-            qk_tiles.dtype.element_ty,
-        )
-        q_tile = q_precise.to(qk_tiles.dtype.element_ty)
-        kk_mat, kq_mat = _qk_products(
-            kk_mat, kq_mat, q_tile, k_tile, k_residual_tile, True, DOT_PRECISION
-        )
-        p_t = p_qk + o_kt[None, :]
-        tl.store(p_t, q_tile, mask=mask_kt[None, :])
-        tl.store(p_t + BS * K, k_tile, mask=mask_kt[None, :])
-        tl.store(p_t + 2 * BS * K, k_residual_tile, mask=mask_kt[None, :])
-
-    p_m = qk_dots + ((i_n * H + i_h) * 2 * BS + o_s[:, None]) * BS + o_s[None, :]
-    tl.store(p_m, kk_mat)
-    tl.store(p_m + BS * BS, kq_mat)
 
 
 @triton.jit
@@ -937,24 +729,13 @@ def gdn_replayssm_compact_commit_kernel(
     STRIDE_WP: tl.constexpr = 1,
     STRIDE_CB: tl.constexpr = 1,
     STRIDE_FL: tl.constexpr = 1,
-    LAYER_LOOP: tl.constexpr = False,
-    NUM_LAYERS: tl.constexpr = 1,
 ):
-    """Materialize the checkpoint directly from compact ReplaySSM D/K/G.
-
-    One program per (V tile, request, value head x layer), or with
-    ``LAYER_LOOP`` per (V tile, request, value head) for all ``NUM_LAYERS``
-    layers, which reads the request's indices and cursors once.
-    """
+    """Materialize the checkpoint directly from compact ReplaySSM D/K/G."""
     i_v = tl.program_id(0)
     i_n = tl.program_id(1)
-    if LAYER_LOOP:
-        i_layer = 0
-        i_hv = tl.program_id(2)
-    else:
-        i_hvl = tl.program_id(2)
-        i_layer = (i_hvl // HV).to(tl.int64)
-        i_hv = i_hvl % HV
+    i_hvl = tl.program_id(2)
+    i_layer = (i_hvl // HV).to(tl.int64)
+    i_hv = i_hvl % HV
     i_h = i_hv // (HV // H)
 
     state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
@@ -992,120 +773,329 @@ def gdn_replayssm_compact_commit_kernel(
     o_v = i_v * BV + tl.arange(0, BV)
     mask_v = o_v < V
 
-    for _ in tl.range(0, NUM_LAYERS, num_stages=2):
-        p_h0 = (
-            h0
-            + state_idx * stride_state_slot
-            + i_hv * V * K
-            + o_v[None, :] * K
-            + o_k[:, None]
-        )
-        old_state = tl.load(p_h0, mask=mask_v[None, :], other=0.0).to(tl.float32)
-        keys = tl.load(
-            k_cache
-            + replay_idx * stride_k_slot
+    p_h0 = (
+        h0
+        + state_idx * stride_state_slot
+        + i_hv * V * K
+        + o_v[None, :] * K
+        + o_k[:, None]
+    )
+    old_state = tl.load(p_h0, mask=mask_v[None, :], other=0.0).to(tl.float32)
+    keys = tl.load(
+        k_cache
+        + replay_idx * stride_k_slot
+        + (i_h * MAX_CACHE_LEN + phys[:, None]) * K
+        + o_k[None, :],
+        mask=history_mask[:, None],
+        other=0.0,
+    )
+    if HAS_RESIDUAL:
+        key_residual = tl.load(
+            k_residual_cache
+            + replay_idx * stride_k_residual_slot
             + (i_h * MAX_CACHE_LEN + phys[:, None]) * K
             + o_k[None, :],
             mask=history_mask[:, None],
             other=0.0,
         )
-        if HAS_RESIDUAL:
-            key_residual = tl.load(
-                k_residual_cache
-                + replay_idx * stride_k_residual_slot
-                + (i_h * MAX_CACHE_LEN + phys[:, None]) * K
-                + o_k[None, :],
-                mask=history_mask[:, None],
-                other=0.0,
-            )
-        updates = tl.load(
-            d_cache
-            + replay_idx * stride_d_slot
+    updates = tl.load(
+        d_cache
+        + replay_idx * stride_d_slot
+        + (i_hv * MAX_CACHE_LEN + phys[:, None]) * V
+        + o_v[None, :],
+        mask=history_mask[:, None] & mask_v[None, :],
+        other=0.0,
+    ).to(tl.float32)
+    if HAS_RESIDUAL:
+        updates += tl.load(
+            d_residual_cache
+            + replay_idx * stride_d_residual_slot
             + (i_hv * MAX_CACHE_LEN + phys[:, None]) * V
             + o_v[None, :],
             mask=history_mask[:, None] & mask_v[None, :],
             other=0.0,
         ).to(tl.float32)
-        if HAS_RESIDUAL:
-            updates += tl.load(
-                d_residual_cache
-                + replay_idx * stride_d_residual_slot
-                + (i_hv * MAX_CACHE_LEN + phys[:, None]) * V
-                + o_v[None, :],
-                mask=history_mask[:, None] & mask_v[None, :],
-                other=0.0,
-            ).to(tl.float32)
-        gates = tl.load(
-            g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys,
-            mask=history_mask,
-            other=0.0,
-        ).to(tl.float32)
+    gates = tl.load(
+        g_cache + replay_idx * stride_g_slot + i_hv * MAX_CACHE_LEN + phys,
+        mask=history_mask,
+        other=0.0,
+    ).to(tl.float32)
 
-        if fold_active:
-            active_prefix = tl.cumsum(gates, axis=0)
-            active_total = tl.sum(gates, axis=0)
-            active_decay = tl.where(
-                history_mask, tl.exp(active_total - active_prefix), 0.0
-            )
-            active_updates = updates * active_decay[:, None]
-            active_hi = active_updates.to(k_cache.dtype.element_ty)
-            active_lo = (active_updates - active_hi.to(tl.float32)).to(
+    if fold_active:
+        active_prefix = tl.cumsum(gates, axis=0)
+        active_total = tl.sum(gates, axis=0)
+        active_decay = tl.where(history_mask, tl.exp(active_total - active_prefix), 0.0)
+        active_updates = updates * active_decay[:, None]
+        active_hi = active_updates.to(k_cache.dtype.element_ty)
+        active_lo = (active_updates - active_hi.to(tl.float32)).to(
+            k_cache.dtype.element_ty
+        )
+        active_delta = tl.dot(tl.trans(keys), active_hi)
+        active_delta += tl.dot(tl.trans(keys), active_lo)
+        if HAS_RESIDUAL:
+            active_delta += tl.dot(tl.trans(key_residual), active_hi)
+            active_delta += tl.dot(tl.trans(key_residual), active_lo)
+        tl.store(
+            p_h0,
+            (old_state * tl.exp(active_total) + active_delta).to(p_h0.dtype.element_ty),
+            mask=mask_v[None, :],
+        )
+
+    if HAS_TRACK:
+        if has_track:
+            track_mask = o_t < track_len
+            track_g = tl.where(track_mask, gates, 0.0)
+            track_prefix = tl.cumsum(track_g, axis=0)
+            track_total = tl.sum(track_g, axis=0)
+            track_decay = tl.where(track_mask, tl.exp(track_total - track_prefix), 0.0)
+            track_keys = tl.where(track_mask[:, None], keys, 0.0)
+            track_updates = tl.where(track_mask[:, None], updates, 0.0)
+            track_updates *= track_decay[:, None]
+            track_hi = track_updates.to(k_cache.dtype.element_ty)
+            track_lo = (track_updates - track_hi.to(tl.float32)).to(
                 k_cache.dtype.element_ty
             )
-            active_delta = tl.dot(tl.trans(keys), active_hi)
-            active_delta += tl.dot(tl.trans(keys), active_lo)
+            track_delta = tl.dot(tl.trans(track_keys), track_hi)
+            track_delta += tl.dot(tl.trans(track_keys), track_lo)
             if HAS_RESIDUAL:
-                active_delta += tl.dot(tl.trans(key_residual), active_hi)
-                active_delta += tl.dot(tl.trans(key_residual), active_lo)
+                track_key_residual = tl.where(track_mask[:, None], key_residual, 0.0)
+                track_delta += tl.dot(tl.trans(track_key_residual), track_hi)
+                track_delta += tl.dot(tl.trans(track_key_residual), track_lo)
             tl.store(
-                p_h0,
-                (old_state * tl.exp(active_total) + active_delta).to(
-                    p_h0.dtype.element_ty
-                ),
+                h0
+                + track_idx * stride_state_slot
+                + i_hv * V * K
+                + o_v[None, :] * K
+                + o_k[:, None],
+                (old_state * tl.exp(track_total) + track_delta).to(h0.dtype.element_ty),
                 mask=mask_v[None, :],
             )
 
-        if HAS_TRACK:
-            if has_track:
-                track_mask = o_t < track_len
-                track_g = tl.where(track_mask, gates, 0.0)
-                track_prefix = tl.cumsum(track_g, axis=0)
-                track_total = tl.sum(track_g, axis=0)
-                track_decay = tl.where(
-                    track_mask, tl.exp(track_total - track_prefix), 0.0
+
+@triton.jit
+def _compact_commit_tile(
+    old_state,  # [BV, K] checkpoint tile (h0 dtype)
+    dst,  # [BV, K] destination pointers
+    gates,  # [MAX_CACHE_LEN] fp32 ring gates in logical order
+    o_t,
+    n_active,
+    phys,
+    k_base,
+    k_residual_base,
+    d_base,
+    d_residual_base,
+    o_k,
+    o_v,
+    mask_v,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    SEPARATE_MUL: tl.constexpr,
+):
+    """Fold the first ``n_active`` ring records into one checkpoint tile with the
+    stock compact-commit math (same dots, order, decay and rounding)."""
+    ring = o_t < n_active
+    keys = tl.load(
+        k_base + phys[:, None] * K + o_k[None, :], mask=ring[:, None], other=0.0
+    )
+    if HAS_RESIDUAL:
+        key_residual = tl.load(
+            k_residual_base + phys[:, None] * K + o_k[None, :],
+            mask=ring[:, None],
+            other=0.0,
+        )
+    upd_mask = ring[:, None] & mask_v[None, :]
+    updates = tl.load(
+        d_base + phys[:, None] * V + o_v[None, :], mask=upd_mask, other=0.0
+    ).to(tl.float32)
+    if HAS_RESIDUAL:
+        updates += tl.load(
+            d_residual_base + phys[:, None] * V + o_v[None, :],
+            mask=upd_mask,
+            other=0.0,
+        ).to(tl.float32)
+    active_g = tl.where(ring, gates, 0.0)
+    active_prefix = tl.cumsum(active_g, axis=0)
+    active_total = tl.sum(active_g, axis=0)
+    active_decay = tl.where(ring, tl.exp(active_total - active_prefix), 0.0)
+    active_updates = updates * active_decay[:, None]
+    active_hi = active_updates.to(keys.dtype)
+    active_lo = (active_updates - active_hi.to(tl.float32)).to(keys.dtype)
+    # [BV, K] = D^T K: the stock dots with the operands swapped (same products, same
+    # k16 accumulation order), so the tile comes out in the checkpoint's row layout.
+    active_delta = tl.dot(tl.trans(active_hi), keys)
+    active_delta += tl.dot(tl.trans(active_lo), keys)
+    if HAS_RESIDUAL:
+        active_delta += tl.dot(tl.trans(active_hi), key_residual)
+        active_delta += tl.dot(tl.trans(active_lo), key_residual)
+    # As in the stock kernel: HAS_TRACK rounds the product separately; no-track
+    # contracts the fold's product/add.
+    if SEPARATE_MUL:
+        combined = (
+            mul_rn_f32(
+                old_state.to(tl.float32),
+                tl.zeros_like(active_delta) + tl.exp(active_total),
+            )
+            + active_delta
+        )
+    else:
+        combined = tl.fma(old_state.to(tl.float32), tl.exp(active_total), active_delta)
+    tl.store(dst, combined.to(dst.dtype.element_ty), mask=mask_v[:, None])
+
+
+@triton.jit
+def gdn_replayssm_compact_commit_tiled_kernel(
+    h0,
+    d_cache,
+    k_cache,
+    g_cache,
+    d_residual_cache,
+    k_residual_cache,
+    ssm_state_indices,
+    replay_indices,
+    write_pos,
+    cache_base,
+    is_flush_flags,
+    accept_lens,
+    mamba_track_indices,
+    mamba_steps_to_track,
+    stride_state_slot: tl.constexpr,
+    stride_d_slot: tl.constexpr,
+    stride_k_slot: tl.constexpr,
+    stride_g_slot: tl.constexpr,
+    stride_d_residual_slot: tl.constexpr,
+    stride_k_residual_slot: tl.constexpr,
+    stride_state_layer: tl.constexpr,
+    stride_d_layer: tl.constexpr,
+    stride_k_layer: tl.constexpr,
+    stride_g_layer: tl.constexpr,
+    stride_d_residual_layer: tl.constexpr,
+    stride_k_residual_layer: tl.constexpr,
+    stride_indices: tl.constexpr,
+    stride_replay_indices: tl.constexpr,
+    stride_accept: tl.constexpr,
+    stride_track: tl.constexpr,
+    stride_steps: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BV: tl.constexpr,
+    HEADS_PER_PROGRAM: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    MAX_CACHE_LEN: tl.constexpr,
+    NULL_BLOCK_ID: tl.constexpr,
+    HAS_TRACK: tl.constexpr,
+    HAS_RESIDUAL: tl.constexpr,
+    # Element strides between the replay rows of each cursor, as in the stock kernel.
+    STRIDE_WP: tl.constexpr = 1,
+    STRIDE_CB: tl.constexpr = 1,
+    STRIDE_FL: tl.constexpr = 1,
+):
+    """Bit-identical ``gdn_replayssm_compact_commit_kernel``: one program per (V tile,
+    request, layer x HEADS_PER_PROGRAM heads), reading only the active ring prefix."""
+    i_v = tl.program_id(0)
+    i_n = tl.program_id(1)
+    i_g = tl.program_id(2)
+    i_layer = (i_g // (HV // HEADS_PER_PROGRAM)).to(tl.int64)
+    hv0 = (i_g % (HV // HEADS_PER_PROGRAM)) * HEADS_PER_PROGRAM
+
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices).to(tl.int64)
+    replay_idx = tl.load(replay_indices + i_n * stride_replay_indices).to(tl.int64)
+    if state_idx <= NULL_BLOCK_ID:
+        return
+    n_history = tl.load(write_pos + replay_idx * STRIDE_WP).to(tl.int32)
+    fold_active = tl.load(is_flush_flags + replay_idx * STRIDE_FL) != 0
+    if HAS_TRACK:
+        track_idx = tl.load(mamba_track_indices + i_n * stride_track).to(tl.int64)
+        track_step = tl.load(mamba_steps_to_track + i_n * stride_steps).to(tl.int32)
+        has_track = (track_idx > NULL_BLOCK_ID) & (track_step >= 0)
+        n_accepted = tl.load(accept_lens + i_n * stride_accept).to(tl.int32)
+        track_len = n_history - n_accepted + track_step + 1
+    else:
+        track_idx = NULL_BLOCK_ID
+        has_track = False
+        track_len = 0
+    if (not fold_active) and (not has_track):
+        return
+
+    h0 += i_layer * stride_state_layer
+    state_base = h0 + state_idx * stride_state_slot
+    d_cache += i_layer * stride_d_layer + replay_idx * stride_d_slot
+    k_cache += i_layer * stride_k_layer + replay_idx * stride_k_slot
+    g_cache += i_layer * stride_g_layer + replay_idx * stride_g_slot
+    d_residual_cache += (
+        i_layer * stride_d_residual_layer + replay_idx * stride_d_residual_slot
+    )
+    k_residual_cache += (
+        i_layer * stride_k_residual_layer + replay_idx * stride_k_residual_slot
+    )
+    base = tl.load(cache_base + replay_idx * STRIDE_CB).to(tl.int32)
+    o_t = tl.arange(0, MAX_CACHE_LEN)
+    phys = (base + o_t) & (MAX_CACHE_LEN - 1)
+    o_k = tl.arange(0, K)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_v = o_v < V
+    tile = o_v[:, None] * K + o_k[None, :]
+
+    if HAS_TRACK:
+        if has_track:
+            track_base = h0 + track_idx * stride_state_slot
+            for j in range(HEADS_PER_PROGRAM):
+                i_hv = hv0 + j
+                i_h = i_hv // (HV // H)
+                gates = tl.load(g_cache + i_hv * MAX_CACHE_LEN + phys).to(tl.float32)
+                old_state = tl.load(
+                    state_base + i_hv * V * K + tile, mask=mask_v[:, None], other=0.0
                 )
-                track_keys = tl.where(track_mask[:, None], keys, 0.0)
-                track_updates = tl.where(track_mask[:, None], updates, 0.0)
-                track_updates *= track_decay[:, None]
-                track_hi = track_updates.to(k_cache.dtype.element_ty)
-                track_lo = (track_updates - track_hi.to(tl.float32)).to(
-                    k_cache.dtype.element_ty
+                _compact_commit_tile(
+                    old_state,
+                    track_base + i_hv * V * K + tile,
+                    gates,
+                    o_t,
+                    track_len,
+                    phys,
+                    k_cache + i_h * MAX_CACHE_LEN * K,
+                    k_residual_cache + i_h * MAX_CACHE_LEN * K,
+                    d_cache + i_hv * MAX_CACHE_LEN * V,
+                    d_residual_cache + i_hv * MAX_CACHE_LEN * V,
+                    o_k,
+                    o_v,
+                    mask_v,
+                    K,
+                    V,
+                    HAS_RESIDUAL,
+                    True,
                 )
-                track_delta = tl.dot(tl.trans(track_keys), track_hi)
-                track_delta += tl.dot(tl.trans(track_keys), track_lo)
-                if HAS_RESIDUAL:
-                    track_key_residual = tl.where(
-                        track_mask[:, None], key_residual, 0.0
-                    )
-                    track_delta += tl.dot(tl.trans(track_key_residual), track_hi)
-                    track_delta += tl.dot(tl.trans(track_key_residual), track_lo)
-                tl.store(
-                    h0
-                    + track_idx * stride_state_slot
-                    + i_hv * V * K
-                    + o_v[None, :] * K
-                    + o_k[:, None],
-                    (old_state * tl.exp(track_total) + track_delta).to(
-                        h0.dtype.element_ty
-                    ),
-                    mask=mask_v[None, :],
-                )
-        h0 += stride_state_layer
-        d_cache += stride_d_layer
-        k_cache += stride_k_layer
-        g_cache += stride_g_layer
-        d_residual_cache += stride_d_residual_layer
-        k_residual_cache += stride_k_residual_layer
+    if fold_active:
+        # Software-pipelined over the program's heads: the next head's checkpoint
+        # tile and ring records load while this one folds.
+        for j in tl.range(0, HEADS_PER_PROGRAM, num_stages=NUM_STAGES):
+            i_hv = hv0 + j
+            i_h = i_hv // (HV // H)
+            gates = tl.load(g_cache + i_hv * MAX_CACHE_LEN + phys).to(tl.float32)
+            old_state = tl.load(
+                state_base + i_hv * V * K + tile, mask=mask_v[:, None], other=0.0
+            )
+            _compact_commit_tile(
+                old_state,
+                state_base + i_hv * V * K + tile,
+                gates,
+                o_t,
+                n_history,
+                phys,
+                k_cache + i_h * MAX_CACHE_LEN * K,
+                k_residual_cache + i_h * MAX_CACHE_LEN * K,
+                d_cache + i_hv * MAX_CACHE_LEN * V,
+                d_residual_cache + i_hv * MAX_CACHE_LEN * V,
+                o_k,
+                o_v,
+                mask_v,
+                K,
+                V,
+                HAS_RESIDUAL,
+                HAS_TRACK,
+            )
 
 
 @triton.jit
@@ -1276,8 +1266,6 @@ def _launch_gdn_spec(
     bs_min,
     null_block_id,
     dot_precision,
-    qk_prep=False,
-    compensated_history=False,
 ):
     num_slots, HV, V, K = checkpoint_state.shape
     H = k.shape[1]
@@ -1308,37 +1296,10 @@ def _launch_gdn_spec(
     rawk_buf = rawk_cache if rawk_cache is not None else k_cache
     beta_buf = beta_cache if beta_cache is not None else g_cache
 
-    if qk_prep:
-        qk_tiles = q.new_empty((B, H, 3, BS, K))
-        qk_dots = torch.empty((B, H, 2, BS, BS), dtype=torch.float32, device=q.device)
-        gdn_replayssm_qk_prep_kernel[(B, H)](
-            q,
-            k,
-            qk_tiles,
-            qk_dots,
-            query_start_loc,
-            ssm_state_indices,
-            scale,
-            q.stride(0),
-            k.stride(0),
-            query_start_loc.stride(0),
-            ssm_state_indices.stride(0),
-            H=H,
-            K=K,
-            BS=BS,
-            NK=nk,
-            BKT=BKT,
-            NULL_BLOCK_ID=null_block_id,
-            DOT_PRECISION=dot_precision,
-            num_warps=1,
-            num_stages=1,
-        )
-
     grid = (triton.cdiv(V, BV), B, HV)
     gdn_replayssm_spec_circular_kernel[grid](
-        # With QK_PREP the verify reads the prep kernel's buffers in place of q, k.
-        qk_tiles if qk_prep else q,
-        qk_dots if qk_prep else k,
+        q,
+        k,
         v,
         a,
         b,
@@ -1400,10 +1361,6 @@ def _launch_gdn_spec(
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
-        QK_PREP=qk_prep,
-        COMPENSATED_HISTORY=compensated_history
-        and store_residual
-        and checkpoint_state.dtype != torch.float32,
     )
 
 
@@ -1510,7 +1467,6 @@ def gdn_replayssm_spec_decode(
     launch_mode: str = "both",
     # Triton only accepts TF32 input precision on Ampere-or-newer NVIDIA GPUs.
     dot_precision: str = "tf32" if is_tf32_supported else "ieee",
-    compensated_history: bool = False,
 ):
     """GDN cached speculative-decode on a CIRCULAR ring cache (split-qkv varlen).
 
@@ -1524,44 +1480,21 @@ def gdn_replayssm_spec_decode(
          checkpoint (statically empty history).
     The circular history and cursors are request-keyed by ``replay_indices``;
     the checkpoint remains keyed by physical ``ssm_state_indices``.
-    ``compensated_history``: for rings that keep accepted history across
-    commits, a 16-bit checkpoint's verify reads that history with the rings'
-    low parts and splits its products into high and low parts; no effect on
-    an fp32 checkpoint or without the low-part rings.
     """
     if scale is None:
         scale = checkpoint_state.shape[-1] ** -0.5
     batch_size = query_start_loc.shape[0] - 1
-    # At the Qwen3.5 MTP shape on gfx950, one pipeline stage is faster at every
-    # batch size, and one wide V tile avoids duplicating q/k and gate work across
-    # two programs once the grid has enough (request, value head) programs.
-    mtp_shape = (
+    # At the Qwen3.5 MTP shape, one wide V tile avoids duplicating q/k and gate
+    # work across two programs on gfx950.
+    if (
         _IS_GFX95
+        and batch_size >= 32
         and max_cache_len == 16
         and max_spec_len == 4
         and q.shape[-1] == 128
         and v.shape[-1] == 128
-    )
-    if mtp_shape:
-        num_stages = 1
-        if batch_size * v.shape[-2] >= 768:
-            block_v = 128
-    # With a BF16 checkpoint and low-part rings, normalize q/k and form their
-    # products once per (request, key head) instead of once per (V tile,
-    # value head) when the launch above has more programs than run at once.
-    qk_prep = (
-        mtp_shape
-        and triton.cdiv(v.shape[-1], block_v) * batch_size * v.shape[-2]
-        > _VERIFY_RESIDENT_PROGRAMS
-        and checkpoint_state.dtype == torch.bfloat16
-        and q.dtype == k.dtype == k_cache.dtype == torch.bfloat16
-        and rawv_cache is not None
-        and rawk_cache is not None
-        and beta_cache is None
-        and use_qk_l2norm_in_kernel
-    )
-    if qk_prep:
-        block_v, num_stages = 64, 1
+    ):
+        block_v, num_stages = 128, 1
     if is_flush.dtype != torch.int8:
         is_flush = is_flush.to(torch.int8)
 
@@ -1621,8 +1554,6 @@ def gdn_replayssm_spec_decode(
             bs_min,
             null_block_id,
             dot_precision,
-            qk_prep=qk_prep,
-            compensated_history=compensated_history,
         )
     if launch_mode in ("both", "flush"):
         _launch_gdn_spec(
@@ -1742,23 +1673,12 @@ def commit_gdn_replayssm_circular(
     has_residual = d_residual_cache is not None and k_residual_cache is not None
     d_residual_buf = d_residual_cache if has_residual else d_cache
     k_residual_buf = k_residual_cache if has_residual else k_cache
+    BV = min(triton.next_power_of_2(V), 64)
     has_track = mamba_track_indices is not None and mamba_steps_to_track is not None
-    # One program folds every layer of its (V tile, request, value head). Built
-    # with track rows, the per-layer kernel fits half as many waves.
-    layer_loop = (
-        _IS_GFX95
-        and B * HV >= _LAYER_LOOP_MIN_PROGRAMS
-        and has_track
-        and checkpoint_state.dtype == torch.bfloat16
-        and has_residual
-        and max_cache_len == 16
-        and K == 128
-        and V == 128
+    # The tiled commit takes the shapes it supports, given enough programs per SM.
+    tiled = _use_tiled_commit(
+        checkpoint_state, d_cache, k_cache, H, HV, V, K, B, has_track
     )
-    if layer_loop:
-        BV, num_warps, grid_z = 128, 8, HV
-    else:
-        BV, num_warps, grid_z = min(triton.next_power_of_2(V), 64), 4, HV * num_layers
     if has_track:
         track_indices = mamba_track_indices
         track_steps = mamba_steps_to_track
@@ -1769,8 +1689,22 @@ def commit_gdn_replayssm_circular(
         track_steps = accept_lens
         stride_track = 0
         stride_steps = 0
-    grid = (triton.cdiv(V, BV), B, grid_z)
-    gdn_replayssm_compact_commit_kernel[grid](
+    if tiled:
+        grid = (
+            V // _TILED_COMMIT_BV,
+            B,
+            HV * num_layers // _TILED_COMMIT_HEADS_PER_PROGRAM,
+        )
+        kernel = gdn_replayssm_compact_commit_tiled_kernel
+        extra = dict(
+            HEADS_PER_PROGRAM=_TILED_COMMIT_HEADS_PER_PROGRAM,
+            NUM_STAGES=_TILED_COMMIT_STAGES,
+        )
+    else:
+        grid = (triton.cdiv(V, BV), B, HV * num_layers)
+        kernel = gdn_replayssm_compact_commit_kernel
+        extra = {}
+    kernel[grid](
         checkpoint_state,
         d_cache,
         k_cache,
@@ -1806,18 +1740,17 @@ def commit_gdn_replayssm_circular(
         HV=HV,
         K=K,
         V=V,
-        BV=BV,
+        BV=_TILED_COMMIT_BV if tiled else BV,
         MAX_CACHE_LEN=max_cache_len,
         NULL_BLOCK_ID=null_block_id,
         HAS_TRACK=has_track,
         HAS_RESIDUAL=has_residual,
-        num_warps=num_warps,
-        num_stages=2,
+        num_warps=_TILED_COMMIT_WARPS if tiled else 4,
+        num_stages=1 if tiled else 2,
         STRIDE_WP=write_pos.stride(0),
         STRIDE_CB=cache_base.stride(0),
         STRIDE_FL=is_flush.stride(0),
-        LAYER_LOOP=layer_loop,
-        NUM_LAYERS=num_layers if layer_loop else 1,
+        **extra,
     )
     block = triton.next_power_of_2(max(1, B))
     _finish_gdn_replayssm_circular_fold_kernel[(1,)](
@@ -1854,6 +1787,7 @@ def commit_gdn_replayssm_after_verify(
     mamba_steps_to_track: torch.Tensor | None = None,
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
+    conv_raw_indices: bool = False,
 ) -> None:
     """Commit one verify step of the compact GDN ring.
 
@@ -1908,6 +1842,7 @@ def commit_gdn_replayssm_after_verify(
             state_batch_indices,
             last_correct_step_indices,
             src_indices_raw,
+            raw_indices=conv_raw_indices,
         )
         if mamba_track_indices is not None:
             fused_conv_window_scatter_with_mask(
@@ -1916,4 +1851,5 @@ def commit_gdn_replayssm_after_verify(
                 mamba_track_indices,
                 mamba_steps_to_track,
                 src_indices_raw,
+                raw_indices=conv_raw_indices,
             )

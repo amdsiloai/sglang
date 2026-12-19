@@ -101,6 +101,11 @@ class MoeA2ABackend(Enum):
     def is_flashinfer_megamoe(self):
         return self == MoeA2ABackend.FLASHINFER_MEGAMOE
 
+    def runs_persistent_kernel(self) -> bool:
+        # The MoE kernel keeps its whole grid resident and syncs across ranks in
+        # kernel, so it must not overlap a collective issued on another stream.
+        return self.is_megamoe() or self.is_flashinfer_megamoe()
+
     def is_customized(self):
         return self == MoeA2ABackend.CUSTOMIZED
 
@@ -112,6 +117,17 @@ class MoeA2ABackend(Enum):
             or self.is_mooncake()
             or self.is_mori()
             or self.is_pplx()
+        )
+
+    def is_ep_a2a(self) -> bool:
+        return self in (
+            MoeA2ABackend.MEGAMOE,
+            MoeA2ABackend.FLASHINFER_MEGAMOE,
+            MoeA2ABackend.DEEPEP,
+            MoeA2ABackend.ASCEND_OPS,
+            MoeA2ABackend.MOONCAKE,
+            MoeA2ABackend.ASCEND_FUSEEP,
+            MoeA2ABackend.MORI,
         )
 
     def supports_aiter(self) -> bool:
@@ -242,6 +258,9 @@ class _MoeRunnerBackendPredicates:
     def is_flashinfer_megamoe(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MEGAMOE.value
 
+    def is_flashinfer_prims_ts(self):
+        return self.value == MoeRunnerBackend.FLASHINFER_PRIMS_TS.value
+
     def is_flashinfer_mxfp4(self):
         return self.value == MoeRunnerBackend.FLASHINFER_MXFP4.value
 
@@ -295,6 +314,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_MXFP4 = "flashinfer_mxfp4"
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
+    FLASHINFER_PRIMS_TS = "flashinfer_prims_ts"
     CUTLASS = "cutlass"
     MARLIN = "marlin"
     HUMMING = "humming"
@@ -1243,9 +1263,7 @@ def get_moe_padding_size(is_aiter_moe):
         return TRITON_PADDING_SIZE if envs.SGLANG_MOE_PADDING.get() else 0
 
 
-def get_moe_weight_sizes(
-    inter_dim, is_concat, is_packed, is_aiter_moe, aiter_padding_size=None
-):
+def get_moe_weight_sizes(inter_dim, is_concat, is_packed, is_aiter_moe):
     """
     Calculate dimensions for MoE weight tensors.
 
@@ -1254,19 +1272,13 @@ def get_moe_weight_sizes(
         is_concat: If True, fusions W1 (gate) and W3 (up) projections.
         is_packed: If True, uses 4-bit quantization (two FP4 elements per byte).
         is_aiter_moe: If True, applies Aiter-specific kernel padding alignment.
-        aiter_padding_size: The Aiter alignment of w2_down_dim, in parameter
-            dtype units; AITER_PADDING_SIZE if None.
     """
     # w2_down_dim is the packing rank, but w13_up_dim not (of matrix to matmul)
     w13_up_dim = 2 * inter_dim if is_concat else inter_dim
     w2_down_dim = inter_dim // 2 if is_packed else inter_dim
 
     if is_aiter_moe:
-        padding_size = (
-            get_moe_padding_size(True)
-            if aiter_padding_size is None
-            else aiter_padding_size
-        )
+        padding_size = get_moe_padding_size(True)
         align_aiter = lambda n: ((n + padding_size - 1) // padding_size) * padding_size
         is_padded = (w2_down_dim % padding_size) > 0
         if is_padded:

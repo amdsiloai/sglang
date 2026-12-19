@@ -5,13 +5,8 @@ import torch
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
-from sglang.srt.utils import is_cpu, is_hip, is_npu, is_xpu, print_warning_once
+from sglang.srt.utils import is_cpu, is_npu, is_xpu
 from sglang.srt.utils.custom_op import register_custom_op
-
-_is_hip = is_hip()
-
-if _is_hip:
-    from sglang.kernels.ops.attention import gdn_packed_decode_aiter_hip
 
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk import chunk_gated_delta_rule
@@ -84,12 +79,13 @@ _gdn_packed_decode_op = register_custom_op(
 class TritonGDNKernel(LinearAttnKernelBase):
     """Triton-based kernel for GDN (Gated Delta Network) linear attention."""
 
+    supports_request_scratch = True
+
     supports_packed_decode: bool = not is_cpu() and not is_npu()
     supports_strided_target_verify_qkv: bool = True
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
     # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
     supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
-    supports_fused_raw_qk_prefill: bool = True
     # The chunk kernel steps slots by the pool's stride(0) in int64.
     extend_honors_slot_pitch: bool = True
 
@@ -173,37 +169,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
             )
             return out.transpose(0, 1)
 
-        if _is_hip and gdn_packed_decode_aiter_hip.available(mixed_qkv.device):
-            if gdn_packed_decode_aiter_hip.covered(
-                mixed_qkv,
-                a,
-                b,
-                A_log,
-                dt_bias,
-                scale,
-                ssm_states,
-                cache_indices,
-                num_v_heads,
-                head_v_dim,
-            ):
-                return gdn_packed_decode_aiter_hip.run(
-                    mixed_qkv=mixed_qkv,
-                    a=a,
-                    b=b,
-                    A_log=A_log,
-                    dt_bias=dt_bias,
-                    ssm_states=ssm_states,
-                    cache_indices=cache_indices,
-                    num_v_heads=num_v_heads,
-                    head_v_dim=head_v_dim,
-                ).transpose(0, 1)
-            print_warning_once(
-                "AITER FlyDSL GDN decode does not cover this launch "
-                f"(qkv width {mixed_qkv.shape[-1]} {mixed_qkv.dtype}, state "
-                f"{ssm_states.dtype}, dt_bias {dt_bias.dtype}, indices "
-                f"{cache_indices.dtype}); decode runs the Triton packed kernel"
-            )
-
         packed_decode = (
             _gdn_packed_decode_op
             if torch.compiler.is_compiling()
@@ -277,9 +242,7 @@ class TritonGDNKernel(LinearAttnKernelBase):
         recurrent_state = ssm_states
         recurrent_state_indices_args = {"initial_state_indices": cache_indices}
         inplace_update_args = {"inplace_update": inplace_update}
-        # The FLA chunk kernel writes into the caller's buffer (e.g. the static
-        # output of a breakable prefill CUDA graph) instead of a new tensor.
-        output_args = {"output": kwargs.get("output")}
+        output_args = {}
         if (out is None) != (output_indices is None):
             raise ValueError("out and output_indices must be supplied together")
         if out is not None:
@@ -301,16 +264,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
                 "chunk_indices": kwargs["chunk_indices"],
                 "chunk_offsets": kwargs["chunk_offsets"],
             }
-        # The offsets on the host spare the chunk kernel reading them back.
-        host_args = {"cu_seqlens_cpu": kwargs.get("query_start_loc_cpu")}
         if is_cpu():
             if not inplace_update:
                 raise NotImplementedError(
                     "GDN multi-item scoring is not supported by the CPU chunk kernel"
                 )
             inplace_update_args = {}
-            output_args = {}
-            host_args = {}
         elif is_npu():
             if not inplace_update:
                 raise NotImplementedError(
@@ -321,8 +280,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
             # The external NPU kernel does not expose the optional write-back
             # control. Its existing behavior is equivalent to True.
             inplace_update_args = {}
-            output_args = {}
-            host_args = {}
 
         return chunk_gated_delta_rule(
             q=q,
@@ -333,15 +290,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
             initial_state=recurrent_state,
             cu_seqlens=query_start_loc,
             head_first=False,
-            # The fused Qwen3.8 prologue hands over q and k already normalized.
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel
-            and not kwargs.get("qk_normalized", False),
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
             **recurrent_state_indices_args,
             **inplace_update_args,
             **track_args,
             **graph_table_args,
             **output_args,
-            **host_args,
         )
 
     def target_verify(

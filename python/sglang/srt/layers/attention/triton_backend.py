@@ -39,6 +39,7 @@ from sglang.srt.layers.dcp import (
     get_dcp_lens,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -308,6 +309,14 @@ class TritonAttnBackend(AttentionBackend):
             self.use_mla,
             self.use_verify_splitkv,
         )
+        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
+        # SWA verify kernel + one-launch verify metadata.
+        self._use_dflash_draft_verify = (
+            _is_hip
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dflash_family()
+            and not self.use_mla
+        )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
             use_gfx115_kernels()
@@ -424,7 +433,6 @@ class TritonAttnBackend(AttentionBackend):
 
         # ROCm Inkling2: cdiv(kv_len, N) decode splits per request
         self.decode_split_min_tokens = 0
-        self.int32_qo_indptr = False
         if _is_hip:
             _hip.init_inkling2_state(self, model_runner, max_bs)
 
@@ -461,7 +469,7 @@ class TritonAttnBackend(AttentionBackend):
         if not self.skip_prefill:
             self.qo_indptr = torch.zeros(
                 (max_bs + 1,),
-                dtype=torch.int32 if dllm_fa4 or self.int32_qo_indptr else torch.int64,
+                dtype=torch.int32 if dllm_fa4 else torch.int64,
                 device=model_runner.device,
             )
 
@@ -711,12 +719,9 @@ class TritonAttnBackend(AttentionBackend):
         with_offsets: bool,
         graph: bool = False,
         aligned: bool = False,
-        host_bound: bool = False,
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
-        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail.
-        ``host_bound`` sizes each eager rail from ``bs * window`` rather than a
-        device-to-host read of its indptr."""
+        CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -733,7 +738,6 @@ class TritonAttnBackend(AttentionBackend):
                     self.cuda_graph_window_kv_indices[name] if graph else None
                 ),
                 kind=name,
-                max_window_tokens=bs * window if host_bound else None,
             )
             if not with_offsets:
                 kv_offsets = None
@@ -858,6 +862,49 @@ class TritonAttnBackend(AttentionBackend):
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
+        windows = self.window_lengths
+        if (
+            self._use_dflash_draft_verify
+            and not self.verify_reads_window_kv_only
+            and (spec_info is None or spec_info.custom_mask is None)
+            and not self.runner_ids.reads_are_translated
+            and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
+            and set(windows) <= {IdSpaceKind.FULL.value}
+            and self.dcp_size == 1
+            and seq_lens.shape[0] == bs
+            and bs <= 1024
+        ):
+            from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
+                fill_draft_verify_metadata,
+            )
+
+            name = IdSpaceKind.FULL.value
+            swa = name in windows
+            fill_draft_verify_metadata(
+                bs=bs,
+                seq_lens=seq_lens,
+                req_pool_indices=req_pool_indices,
+                req_to_token=self.req_to_token,
+                num_tokens_per_req=num_tokens_per_req,
+                qo_indptr=self.qo_indptr,
+                kv_indptr=self.kv_indptr,
+                kv_indices=self.cuda_graph_kv_indices,
+                mask_indptr=self.mask_indptr,
+                window_size=windows[name] if swa else None,
+                window_kv_indptr=self.window_kv_indptr[name] if swa else None,
+                window_kv_indices=(
+                    self.cuda_graph_window_kv_indices[name] if swa else None
+                ),
+                window_kv_offsets=(
+                    self.cuda_graph_window_kv_offsets[name] if swa else None
+                ),
+            )
+            return (
+                self.qo_indptr[: bs + 1],
+                self.kv_indptr[: bs + 1],
+                None,
+                self.mask_indptr[: bs + 1],
+            )
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
             0,
@@ -1245,7 +1292,6 @@ class TritonAttnBackend(AttentionBackend):
                 forward_batch.seq_lens,
                 forward_batch.req_pool_indices,
                 with_offsets=True,
-                host_bound=True,
             )
 
             custom_mask = spec_info.custom_mask
@@ -1908,15 +1954,12 @@ class TritonAttnBackend(AttentionBackend):
         rel_bias_scale_after_add=False,
         pack_gqa=None,
         gate_sink=None,
-        ua_rel_proj=None,
     ):
         """gate_sink=(gate, sinks): Inkling2's o * sigmoid(gate) * sigmoid(lse - sink),
         applied in the relative-bias split-KV reduction; the output is then in q's
-        dtype. ua_rel_proj: ROCm prefill on the UA fork, whose kernel computes the bias from
-        rel_bias = r (tokens, heads, d_rel) and this projection, transposed to (extent, d_rel)
-        and contiguous."""
+        dtype."""
         if _is_hip:
-            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink, ua_rel_proj)
+            _hip.check_extend(self, rel_bias, sinks, layer, gate_sink)
         score_mod, aux_tensors = rel_bias_score_mod(rel_bias, score_mod, aux_tensors)
         if (
             k is not None
@@ -2100,6 +2143,56 @@ class TritonAttnBackend(AttentionBackend):
             k_descale = 1.0
             v_descale = 1.0
 
+        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
+        # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
+        if (
+            self._use_dflash_draft_verify
+            and k is not None
+            and v is not None
+            and score_mod is None
+            and aux_tensors is None
+            and k_descale == 1.0
+            and v_descale == 1.0
+            and self.forward_metadata.custom_mask is None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.kernels.ops.attention import dflash_draft_swa_verify as _dsv
+
+            q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+            v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            if _dsv.can_handle(
+                q3,
+                k3,
+                v3,
+                k_buf,
+                v_buf,
+                self.forward_metadata.qo_indptr,
+                self.forward_metadata.max_extend_len,
+                causal=causal,
+                sinks=sinks,
+                logit_cap=logits_soft_cap,
+                xai_temperature_len=layer.xai_temperature_len,
+                score_mod=score_mod,
+            ):
+                _dsv.draft_swa_verify_fwd(
+                    q3,
+                    k3,
+                    v3,
+                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    k_buf,
+                    v_buf,
+                    self.forward_metadata.qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    self.forward_metadata.max_extend_len,
+                    layer.scaling,
+                    sliding_window_size,
+                )
+                return o
+
         if (
             self.use_verify_gfx115
             and forward_batch.forward_mode.is_target_verify()
@@ -2190,8 +2283,6 @@ class TritonAttnBackend(AttentionBackend):
                 sliding_window_size,
                 causal,
                 gate_sink=gate_sink,
-                ua_rel_proj=ua_rel_proj,
-                forward_batch=forward_batch,
             )
             return (o, lse) if return_lse else o
 
@@ -3185,18 +3276,13 @@ def update_sliding_window_buffer(
     token_to_kv_pool=None,
     window_kv_indices=None,
     kind=None,
-    max_window_tokens=None,
 ):
     """Fill window KV buffers for sliding-window attention.
 
     Pass ``window_kv_indices`` to write into a pre-allocated buffer (CUDA-graph
     path); omit it (or pass ``None``) to allocate a fresh tensor (eager path,
-    requires ``device``). The eager path sizes it from ``window_kv_indptr[-1]``,
-    a device-to-host read that waits for the stream; pass ``max_window_tokens``
-    (a host upper bound, e.g. ``bs * sliding_window_size``) to over-allocate
-    instead. The fill is bounded by the buffer and placed by the indptr.
-    ``kind`` names the window sub-pool to read, the runner's window storage by
-    default.
+    requires ``device``). ``kind`` names the window sub-pool to read, the
+    runner's window storage by default.
 
     Unified pool: the gather reads the swa sub-pool's own id space (built
     directly from virtual ids through the swa side's own v2p), so the window
@@ -3214,13 +3300,7 @@ def update_sliding_window_buffer(
     window_kv_indptr = window_kv_indptr[: bs + 1]
     if window_kv_indices is None:
         window_kv_indices = torch.empty(
-            (
-                window_kv_indptr[-1]
-                if max_window_tokens is None
-                else max(int(max_window_tokens), 1)
-            ),
-            dtype=torch.int64,
-            device=device,
+            window_kv_indptr[-1], dtype=torch.int64, device=device
         )
     window_kv_start_idx = seq_lens - window_kv_lens
     token_mapping = (

@@ -49,7 +49,6 @@ def _write_mxfp4_rows(
         (~valid) | row_ok,
         "native MXFP4 requires finite BF16 and scale exponents <= 30",
     )
-    valid = valid & row_ok
     encoded = tl.where((amax == 0) | flush, 127, exponent + 127)
     grouped = tl.where(flush[:, None], 0.0, grouped)
     scale = (encoded << 23).to(tl.float32, bitcast=True)
@@ -66,10 +65,12 @@ def _write_mxfp4_rows(
     q = q | ((normalized < 0).to(tl.int32) << 3)
     pairs = tl.reshape(q, (256, 2))
     packed = tl.sum(pairs << (tl.arange(0, 2)[None, :] * 4), 1)
+    packed = tl.where(row_ok, packed, 0)
+    encoded = tl.where(row_ok, encoded, 127)
     dst = Cache + slot * 400
     tl.store(dst + tl.arange(0, 256), packed.to(tl.uint8), valid)
     tl.store(dst + 256 + tl.arange(0, 16), encoded.to(tl.uint8), valid)
-    rope = rope_value.to(tl.uint16, bitcast=True)
+    rope = tl.where(row_ok, rope_value.to(tl.uint16, bitcast=True), 0)
     tl.store(dst + 272 + 2 * rc, (rope & 255).to(tl.uint8), valid)
     tl.store(dst + 273 + 2 * rc, (rope >> 8).to(tl.uint8), valid)
 
@@ -83,7 +84,8 @@ def set_mla_kv_buffer_mxfp4(
     """Scatter BF16 [N,1,512]/[N,1,64] rows into contiguous uint8 [CAP,1,400].
 
     Nonzero slots must be unique; slot 0 is reserved padding and may repeat.
-    Underflows flush to 0; nonfinite/overflowing rows are masked out.
+    Underflows flush to 0; nonfinite/overflowing rows assert in debug builds
+    and overwrite the slot with zeros in release builds.
     """
     if cache.dtype != torch.uint8 or cache.shape[1:] != (1, 400):
         raise ValueError("native MXFP4 cache requires uint8 [capacity,1,400]")

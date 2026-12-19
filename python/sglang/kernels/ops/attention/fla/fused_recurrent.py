@@ -10,13 +10,7 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.fla.op import exp
 from sglang.kernels.ops.attention.fla.utils import has_packed_slots, input_guard
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
-from sglang.srt.utils import is_cuda, is_hip
-
-_stream_packed_decode_state = (
-    is_hip() and not envs.SGLANG_DISABLE_ROCM_GDN_DECODE_TUNING.get()
-)
+from sglang.srt.utils import is_cuda
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -46,7 +40,8 @@ def fused_recurrent_gated_delta_rule_fwd_kernel(
     IS_VARLEN: tl.constexpr,
     IS_KDA: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -156,7 +151,7 @@ def fused_recurrent_gated_delta_rule_fwd(
     else:
         final_state = None
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -216,9 +211,9 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
     BV: tl.constexpr,
     SOFTPLUS_THRESHOLD: tl.constexpr,
     USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
-    STREAM_STATE: tl.constexpr = False,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Sequence-heads on grid axis 0: axis 1 stops at 65535.
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
 
@@ -238,12 +233,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_h0 = h0 + state_idx * stride_init_state_token
     p_h0 = p_h0 + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    # Each state tile is read and written exactly once per step: keep it out of the caches.
-    if STREAM_STATE:
-        b_h = tl.load(p_h0, mask=mask_h, other=0, eviction_policy="evict_first")
-    else:
-        b_h = tl.load(p_h0, mask=mask_h, other=0)
-    b_h = b_h.to(tl.float32)
+    b_h = tl.load(p_h0, mask=mask_h, other=0).to(tl.float32)
 
     p_mixed = mixed_qkv + i_n * stride_mixed_qkv_tok
     q_off = i_h * K + o_k
@@ -276,10 +266,7 @@ def fused_recurrent_gated_delta_rule_packed_decode_kernel(
 
     p_ht = ht + state_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
-    if STREAM_STATE:
-        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h, cache_modifier=".cs")
-    else:
-        tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+    tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
 
 
 def fused_recurrent_gated_delta_rule_packed_decode(
@@ -399,7 +386,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
     stride_indices_seq = ssm_state_indices.stride(0)
 
     NV = triton.cdiv(V, BV)
-    grid = (NV, B * HV)
+    grid = (B * HV, NV)
     fused_recurrent_gated_delta_rule_packed_decode_kernel[grid](
         mixed_qkv=mixed_qkv,
         a=a,
@@ -425,7 +412,6 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         BV=BV,
         SOFTPLUS_THRESHOLD=20.0,
         USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
-        STREAM_STATE=_stream_packed_decode_state,
         num_warps=num_warps,
         num_stages=num_stages,
     )
@@ -532,6 +518,21 @@ def fused_recurrent_kda_packed_decode_kernel(
     p_ht = ht + state_idx * stride_final_state_token
     p_ht = p_ht + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
     tl.store(p_ht, b_h.to(p_ht.dtype.element_ty), mask=mask_h)
+
+
+def _kda_packed_decode_value_tile(initial_state: torch.Tensor) -> int:
+    """V rows each program of the packed KDA decode updates."""
+    # With an FP32 state on SM90 and SM10x, 8-row tiles launch 4x the programs
+    # of BV = 32 and take 8-40% less kernel time on H20 and 1-25% on B300 at
+    # 8-64 heads, batch 1-256. Output and state are bit-identical to BV = 32.
+    # BF16 states keep BV = 32; not measured.
+    if (
+        is_cuda()
+        and initial_state.dtype == torch.float32
+        and torch.cuda.get_device_capability(initial_state.device)[0] in (9, 10)
+    ):
+        return 8
+    return 32
 
 
 def fused_recurrent_kda_packed_decode(
@@ -680,12 +681,7 @@ def fused_recurrent_kda_packed_decode(
     # (reduction order); small batches keep triton (launch-bound anyway).
     # Safe-gate layers stay on triton: at GLM-5.3-Flash's 8-32 heads per rank it
     # is faster than the row-streaming kernel at every batch on H200 and B200.
-    # It only engages from a batch size up, so batch-invariant mode keeps triton.
-    if (
-        use_qk_l2norm_in_kernel
-        and lower_bound is None
-        and not is_batch_invariant_mode_enabled()
-    ):
+    if use_qk_l2norm_in_kernel and lower_bound is None:
         from sglang.kernels.ops.attention import kda_packed_decode as kda_decode_cuda
 
         if kda_decode_cuda.covered(
@@ -719,7 +715,7 @@ def fused_recurrent_kda_packed_decode(
         raise ValueError(
             f"Packed decode kernel only supports NK=1 (got K={K}, BK={BK})."
         )
-    BV = min(triton.next_power_of_2(V), 32)
+    BV = min(triton.next_power_of_2(V), _kda_packed_decode_value_tile(initial_state))
     num_stages = 3
     num_warps = 1
 
@@ -960,7 +956,8 @@ def fused_recurrent_gated_delta_rule_update_fwd_kernel(
     CACHE_INTERMEDIATE_STATES: tl.constexpr,
     HAS_EAGLE_TREE_CUSTOM_ATTN_MASK: tl.constexpr,
 ):
-    i_k, i_v, i_nh = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    # Sequence-heads on grid axis 0: axes 1 and 2 stop at 65535.
+    i_nh, i_v, i_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
     i_n, i_hv = i_nh // HV, i_nh % HV
     i_h = i_hv // (HV // H)
     if IS_VARLEN:
@@ -1143,7 +1140,7 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     else:
         o = q.new_empty(NK, *v.shape)
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
 
     # prepare retrieve next token buffer strides if provided
     if retrieve_parent_token is not None:

@@ -3114,6 +3114,58 @@ def _get_mn_major_tma_aligned_packed_ue8m0_tensor_torch_impl(
     return aligned_x.squeeze(0) if remove_dim else aligned_x
 
 
+def unpack_deepgemm_ue8m0_scale(packed: torch.Tensor, k_groups: int) -> torch.Tensor:
+    flat = packed.reshape(-1).contiguous()
+    if packed.dtype == torch.int32:
+        raw = flat.view(torch.uint8).view(*packed.shape[:-1], packed.shape[-1] * 4)
+        return raw[..., :k_groups].clone()
+    if packed.dtype == torch.float32:
+        raw = flat.view(torch.int32).view(packed.shape)
+        return (raw >> 23).to(torch.uint8)[..., :k_groups].clone()
+    raise ValueError(f"Unsupported DeepGEMM UE8M0 scale dtype: {packed.dtype}")
+
+
+def stage_deepgemm_ue8m0_scale(layer, scale_name, orig_shape):
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    if scale.data.dtype != torch.uint8 or tuple(scale.data.shape) != orig_shape:
+        if (packed := getattr(layer, attr, None)) is None:
+            packed = scale.data
+            setattr(layer, attr, packed)
+        scale.data = unpack_deepgemm_ue8m0_scale(packed, orig_shape[-1])
+
+
+def revert_deepgemm_ue8m0_scales(layer) -> None:
+    for p in ("w13", "w2"):
+        for suf in ("scale", "scale_inv"):
+            sn = f"{p}_weight_{suf}"
+            if (packed := getattr(layer, f"_packed_{sn}_buf", None)) is not None:
+                getattr(layer, sn).data = packed
+                setattr(layer, f"_packed_{sn}_buf", None)
+                w = getattr(layer, f"{p}_weight", None) if suf == "scale" else None
+                if w is not None and w.data.dtype == torch.uint8:
+                    w.data = w.data.view(torch.int8)
+
+
+def repack_deepgemm_ue8m0_scale(layer, scale_name: str, transform_fn) -> torch.Tensor:
+    scale, attr = getattr(layer, scale_name), f"_packed_{scale_name}_buf"
+    packed = getattr(layer, attr, None)
+    if scale.data.dtype != torch.uint8:
+        res = scale.data
+    elif packed is not None and torch.equal(
+        scale.data, unpack_deepgemm_ue8m0_scale(packed, scale.data.shape[-1])
+    ):
+        res = packed
+    else:
+        t = transform_fn(scale.data)
+        p, meta = packed, (t.shape, t.dtype, t.device)
+        same = p is not None and (p.shape, p.dtype, p.device) == meta
+        res = p.copy_(t) if same else t
+    scale.data = res
+    if packed is not None:
+        setattr(layer, attr, None)
+    return res
+
+
 def inverse_transform_scale_ue8m0(sf_packed, mn):
     sf_fp32 = _inverse_transform_scale_ue8m0_impl(sf_packed)
     # Can call consistency check every time since this is only called on startup
@@ -3305,8 +3357,9 @@ def apply_fp8_linear_bmm_flashinfer(
     bias: Optional[torch.Tensor] = None,
     *,
     pre_quant_output_dtype: Optional[torch.dtype] = None,
+    use_torch_scaled_mm: bool = False,
 ) -> torch.Tensor:
-    """Per-tensor static FP8 linear via FlashInfer BMM.
+    """Per-tensor static FP8 linear, using FlashInfer BMM by default.
 
     An E4M3 input is already quantized with ``input_scale`` by its producer.  Match
     :func:`apply_fp8_linear`'s generic prequantized-input contract: do not quantize
@@ -3326,22 +3379,22 @@ def apply_fp8_linear_bmm_flashinfer(
     else:
         qinput, x_scale = static_quant_fp8(input_2d, input_scale, repeat_scale=False)
         output_dtype = input.dtype
-    if bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS:
-        # bmm_fp8 takes no bias; torch._scaled_mm runs the same cuBLASLt GEMM
-        # and adds the bias in its epilogue instead of in a separate kernel.
+    fuse_bias = bias is not None and qinput.shape[0] >= _FP8_BIAS_EPILOGUE_MIN_ROWS
+    if use_torch_scaled_mm or fuse_bias:
+        # Fuse bias for large batches to avoid a separate add.
         output = torch._scaled_mm(
             qinput,
             weight,
             out_dtype=output_dtype,
             scale_a=x_scale,
             scale_b=weight_scale,
-            bias=bias,
+            bias=bias if fuse_bias else None,
             use_fast_accum=True,  # bmm_fp8 sets cuBLASLt fast accumulation too
         )
     else:
         output = flashinfer_bmm_fp8(qinput, weight, x_scale, weight_scale, output_dtype)
-        if bias is not None:
-            output = output + bias
+    if bias is not None and not fuse_bias:
+        output = output + bias
     return output.view(*output_shape)
 
 
@@ -3711,59 +3764,6 @@ def apply_fp8_ptpc_linear(
     )
     if bias is not None:
         output = output + bias
-    return output.view(*output_shape)
-
-
-# Tiles for the batch-invariant channel-wise FP8 GEMM: one program per output tile loops
-# over K in BLOCK_K steps, so every row is reduced in the same order at any M. The tile
-# depends only on N (measured on MI350X: 128x256x64 for wide layers, else 128x128x128).
-def _batch_invariant_fp8_channel_tile(n: int) -> Tuple[int, int, int, int]:
-    """(BLOCK_M, BLOCK_N, BLOCK_K, num_warps) for an output width n."""
-    if n >= 16384:
-        return 128, 256, 64, 8
-    return 128, 128, 128, 8
-
-
-def apply_fp8_channel_linear_batch_invariant(
-    input: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
-    weight: torch.Tensor,
-    weight_scale: torch.Tensor,
-    bias: Optional[torch.Tensor] = None,
-) -> torch.Tensor:
-    """FP8 linear with per-channel weight scales and per-token activation scales,
-    computed the same way for a row whatever the number of rows.
-
-    ``weight`` is (K, N), not preshuffled. Used by deterministic inference on ROCm,
-    where the AITER/CK and hipBLASLt GEMMs choose their kernel by M.
-    """
-    if isinstance(input, tuple):
-        q_input, x_scale = input[0], input[1]
-        output_dtype = input[2] if len(input) > 2 else torch.bfloat16
-        q_input = q_input.view(-1, q_input.shape[-1])
-        output_shape = [*input[0].shape[:-1], weight.shape[1]]
-    else:
-        input_2d = input.view(-1, input.shape[-1])
-        output_dtype = input.dtype
-        output_shape = [*input.shape[:-1], weight.shape[1]]
-        q_input, x_scale = per_token_group_quant_fp8(
-            input_2d, group_size=input_2d.shape[1]
-        )
-    block_m, block_n, block_k, num_warps = _batch_invariant_fp8_channel_tile(
-        weight.shape[1]
-    )
-    output = triton_scaled_mm(
-        q_input,
-        weight,
-        x_scale,
-        weight_scale,
-        output_dtype,
-        bias,
-        block_size_m=block_m,
-        block_size_n=block_n,
-        block_size_k=block_k,
-        use_heuristic=False,
-        num_warps=num_warps,
-    )
     return output.view(*output_shape)
 
 

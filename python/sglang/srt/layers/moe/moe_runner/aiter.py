@@ -22,7 +22,6 @@ from sglang.srt.layers.moe.moe_runner.base import (
     register_pre_permute,
 )
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
-from sglang.srt.runtime_context import get_exec
 from sglang.srt.utils import get_bool_env_var, is_gfx95_supported
 
 _SMALLM_MOE_ON = envs.SGLANG_ROCM_SMALLM_MOE.get()
@@ -92,9 +91,6 @@ class AiterRunnerInput(RunnerInput):
     output_dtype: Optional[torch.dtype] = None
     # Optional MORI EPv2 combine staging view for fused_moe output.
     output: Optional[torch.Tensor] = None
-    # DeepSeek-V4.1 token-parallel prefill: hidden_states are MXFP8 rows with
-    # their ue8m0 scales in a1_scale, so fused_moe skips its own input quant.
-    dsv4_tp_mxfp8_input: bool = False
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -114,6 +110,7 @@ _AITER_ACTIVATIONS = {
     "silu": "Silu",
     "swiglu": "Swiglu",
     "situ": "Situv2",
+    "relu2": "Relu2",
 }
 
 
@@ -135,21 +132,6 @@ def aiter_swiglu_oai_limit(config: MoeRunnerConfig) -> Optional[float]:
     if config.gemm1_clamp_limit is None:
         return None
     return float(config.gemm1_clamp_limit)
-
-
-def aiter_deterministic_moe_covers(config: MoeRunnerConfig) -> bool:
-    """Whether AITER's fused_moe(deterministic=True) can run these experts: SwiGLU
-    (incl. SwiGLU-OAI) or gated SiLU, with an AITER build that has the option."""
-    if not (
-        _AITER_ACTIVATIONS.get(config.activation) == "Swiglu"
-        or aiter_swiglu_oai_limit(config) is not None
-        or (config.activation == "silu" and config.is_gated)
-    ):
-        return False
-    if not _aiter_fused_moe_supports_deterministic():
-        _warn_no_deterministic_moe()
-        return False
-    return True
 
 
 def _aiter_activation(config: MoeRunnerConfig):
@@ -186,47 +168,6 @@ def _aiter_fused_moe_supports_output() -> bool:
     return "output" in inspect.signature(fused_moe).parameters
 
 
-@functools.cache
-def _aiter_fused_moe_supports_deterministic() -> bool:
-    from aiter.fused_moe import fused_moe
-
-    return "deterministic" in inspect.signature(fused_moe).parameters
-
-
-@functools.cache
-def _warn_no_deterministic_moe() -> None:
-    logger.warning(
-        "This AITER build's fused_moe has no deterministic option, so MXFP4 MoE "
-        "results can depend on the batch in deterministic mode."
-    )
-
-
-def _use_aiter_deterministic_moe(
-    config: MoeRunnerConfig,
-    w13_weight: torch.Tensor,
-    expert_mask: Optional[torch.Tensor],
-) -> bool:
-    """Whether to run MXFP4 experts with AITER's fused_moe(deterministic=True).
-
-    That option uses one fixed configuration with no atomics and no split-K, so a
-    token's result does not depend on its batch. It covers SwiGLU and gated SiLU
-    experts without expert-parallel masking; other experts keep the default path.
-    """
-    return (
-        w13_weight.element_size() == 1
-        and expert_mask is None
-        and get_exec().deterministic.enable_deterministic_inference
-        and aiter_deterministic_moe_covers(config)
-    )
-
-
-@functools.cache
-def _aiter_fused_moe_supports_stage2_fp8() -> bool:
-    from aiter.fused_moe import fused_moe
-
-    return "stage2_fp8" in inspect.signature(fused_moe).parameters
-
-
 class AiterRunnerCore(MoeRunnerCore):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -243,6 +184,13 @@ class AiterRunnerCore(MoeRunnerCore):
         running_state: dict,
         hooks: Optional[Any] = None,
     ) -> AiterRunnerOutput:
+        if (
+            self.config.activation == "relu2"
+            and not self.config.is_gated
+            and quant_info.quant_type == AiterQuantType.PER_1X32
+        ):
+            return self._run_relu2_routes(runner_input, quant_info)
+
         if self.config.no_combine and not _aiter_fused_moe_supports_no_combine():
             raise NotImplementedError(
                 "no_combine=True requested but the installed aiter.fused_moe does "
@@ -273,15 +221,6 @@ class AiterRunnerCore(MoeRunnerCore):
         extra: dict = {}
         if quant_info.fused_moe_kwargs:
             extra.update(quant_info.fused_moe_kwargs)
-        if _use_aiter_deterministic_moe(
-            self.config, quant_info.w13_weight, quant_info.expert_mask
-        ):
-            from aiter import dtypes
-
-            extra["deterministic"] = True
-            # Deterministic mode takes one activation dtype for every token
-            # count from the caller: MXFP8.
-            extra["quant_dtype_a"] = dtypes.fp8
         if runner_input.num_local_tokens is not None:
             extra["num_local_tokens"] = runner_input.num_local_tokens
         if runner_input.output_dtype is not None:
@@ -350,7 +289,6 @@ class AiterRunnerCore(MoeRunnerCore):
             _SMALLM_MOE_ON
             and quant_info.w13_weight.element_size() == 1
             and not quant_info.fp8_activations
-            and not extra.get("deterministic")
         ):
             from sglang.kernels.ops.moe import smallm_moe_gfx950 as _smallm
 
@@ -401,17 +339,6 @@ class AiterRunnerCore(MoeRunnerCore):
             # aiter's A8W4 kernels take interleaved gate/up rows only
             if extra.get("gate_mode") == GateMode.INTERLEAVE.value:
                 extra.setdefault("quant_dtype_a", dtypes.fp8)
-        if runner_input.dsv4_tp_mxfp8_input:
-            from aiter.ops.flydsl.moe_common import GateMode as AiterGateMode
-
-            if not (
-                quant_info.fp8_activations
-                and is_gfx95
-                and extra.get("gate_mode") == AiterGateMode.INTERLEAVE.value
-            ):
-                raise RuntimeError(
-                    "token-parallel MXFP8 MoE input needs AITER's A8W4 interleaved-gate path"
-                )
 
         activation = extra.pop("activation", None) if is_gfx95 else None
         if activation is None:
@@ -438,6 +365,51 @@ class AiterRunnerCore(MoeRunnerCore):
             **extra,
         )
         return AiterRunnerOutput(hidden_states=output)
+
+    def _run_relu2_routes(
+        self, runner_input: AiterRunnerInput, quant_info: AiterMoeQuantInfo
+    ) -> AiterRunnerOutput:
+        """Non-gated ReLU² MXFP4 experts (Ergo): one unweighted row per route.
+
+        The caller normalizes every route with its expert's scale before the weighted
+        top-k sum, so the sum cannot happen inside the GEMM and ``no_combine`` is required.
+        """
+        if not self.config.no_combine:
+            raise NotImplementedError(
+                "AITER ReLU² MXFP4 experts return one row per route; the model must "
+                "combine them (no_combine=True)."
+            )
+        hidden_states = runner_input.hidden_states
+        if hidden_states.shape[0] == 0:
+            return AiterRunnerOutput(
+                hidden_states=hidden_states.new_empty(
+                    (0, runner_input.topk_ids.shape[-1], hidden_states.shape[-1])
+                )
+            )
+        if (
+            hidden_states.dtype != torch.bfloat16
+            or quant_info.b13 is not None
+            or quant_info.b2 is not None
+            or runner_input.a1_scale is not None
+            or quant_info.hidden_pad
+            or quant_info.intermediate_pad
+        ):
+            raise NotImplementedError(
+                "AITER ReLU² MXFP4 experts need bf16 activations, no bias and no "
+                "hidden/intermediate padding."
+            )
+        from sglang.kernels.ops.moe.ergo_relu2_routes import relu2_mxfp4_routes
+
+        routes = relu2_mxfp4_routes(
+            hidden_states.contiguous(),
+            quant_info.w13_weight,
+            quant_info.w2_weight,
+            quant_info.w13_scale,
+            quant_info.w2_scale,
+            runner_input.topk_ids,
+            quant_info.expert_mask,
+        )
+        return AiterRunnerOutput(hidden_states=routes)
 
     @property
     def runner_backend(self) -> MoeRunnerBackend:
@@ -468,12 +440,6 @@ def pre_permute_standard_to_aiter(
         hidden_states = hidden_states * topk_weights.to(hidden_states.dtype)
         topk_weights = torch.ones_like(topk_weights)
 
-    dsv4_tp_input = _dsv4_token_parallel_input(
-        hidden_states, topk_ids, topk_weights, quant_info
-    )
-    if dsv4_tp_input is not None:
-        return dsv4_tp_input
-
     # MXFP8 rows (fp8 + group-32 e8m0 scales) take aiter's activation passthrough.
     mxfp8_scale = dispatch_output.hidden_states_scale
     mxfp8_rows = (
@@ -489,35 +455,6 @@ def pre_permute_standard_to_aiter(
         quant_type=quant_info.quant_type,
         a1_scale=mxfp8_scale if mxfp8_rows else None,
         output_dtype=torch.bfloat16 if mxfp8_rows else None,
-    )
-
-
-def _dsv4_token_parallel_input(
-    hidden_states: torch.Tensor,
-    topk_ids: torch.Tensor,
-    topk_weights: torch.Tensor,
-    quant_info: AiterMoeQuantInfo,
-) -> Optional[AiterRunnerInput]:
-    """DeepSeek-V4.1 token-parallel prefill hands the experts MXFP8 rows it gathered,
-    with their ue8m0 scales staged; fused_moe's passthrough then sorts the scales and
-    skips its own input quant. None for any other input (bf16 rows return at once)."""
-    if hidden_states.dtype not in (torch.float8_e4m3fn, torch.float8_e4m3fnuz):
-        return None
-    from sglang.srt.models.deepseek_common.amd import (
-        deepseek_v4_token_parallel as token_parallel,
-    )
-
-    scale = token_parallel.take_staged_moe_input(hidden_states)
-    if scale is None:
-        return None
-    return AiterRunnerInput(
-        hidden_states=hidden_states,
-        topk_ids=topk_ids.to(torch.int32),
-        topk_weights=topk_weights,
-        quant_type=quant_info.quant_type,
-        a1_scale=scale,
-        output_dtype=torch.bfloat16,
-        dsv4_tp_mxfp8_input=True,
     )
 
 

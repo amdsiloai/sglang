@@ -5,9 +5,6 @@ import torch
 import torch.nn as nn
 
 from sglang.kernels.ops.diffusion.common.partial_sum import PartialSum
-from sglang.kernels.ops.diffusion.layout.ulysses_qkv_triton import (
-    pack_v_destination_major,
-)
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_zimage_layer
 from sglang.multimodal_gen.runtime.distributed import (
@@ -18,7 +15,6 @@ from sglang.multimodal_gen.runtime.distributed.device_communicators.tp_peer_part
     row_parallel_deferred,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
-    get_ring_parallel_world_size,
     get_sp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
@@ -38,7 +34,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
-    UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -48,17 +43,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config i
     is_nunchaku_available,
 )
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbedding
-from sglang.multimodal_gen.runtime.layers.usp import (
-    can_exchange_qkv_norm_rope,
-    ulysses_exchange_qk_folded,
-    ulysses_exchange_qkv_norm_rope,
-    ulysses_exchange_v_folded,
-    ulysses_output_exchange_merge,
-    ulysses_pack_qk_norm_rope_folded,
-    ulysses_v_send_buffer,
-)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
-    get_forward_context,
     request_allows_lossless,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
@@ -78,7 +63,6 @@ except Exception:
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
-_is_rocm = current_platform.is_rocm()
 _is_xpu = current_platform.is_xpu()
 
 ADALN_EMBED_DIM = 256
@@ -125,11 +109,7 @@ def zimage_rmsnorm_tanh_mul_add(
         weight = lambda m: m.weight.data.to(  # noqa: E731
             device=residual.device, dtype=residual.dtype
         ).contiguous()
-        # One kernel applies both norms with a single epsilon.
-        fuse_scale = (
-            scale is not None
-            and norm.variance_epsilon == scale_norm.variance_epsilon
-        )
+        fuse_scale = peer and scale is not None
         y = rmsnorm_tanh_residual(
             x,
             gate,
@@ -141,11 +121,6 @@ def zimage_rmsnorm_tanh_mul_add(
         )
         if y is not None and (fuse_scale or scale is None):
             return y
-        if y is None and fuse_scale:
-            # the scale operand may be what the kernel declined
-            y = rmsnorm_tanh_residual(
-                x, gate, residual, weight(norm), norm.variance_epsilon
-            )
         if y is not None:
             return y, zimage_rmsnorm_scale(y, scale, scale_norm)
     if peer:
@@ -293,17 +268,6 @@ class FeedForward(nn.Module):
     def forward(self, x):
         out, _ = self.w2(self.hidden(x))
         return out
-
-
-_SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
-
-
-def _side_stream(device: torch.device) -> torch.cuda.Stream:
-    """One side stream per device for the overlapped V projection."""
-    stream = _SIDE_STREAMS.get(device)
-    if stream is None:
-        stream = _SIDE_STREAMS[device] = torch.cuda.Stream(device=device)
-    return stream
 
 
 class ZImageHeadPaddingWorkspace:
@@ -455,216 +419,6 @@ class ZImageAttention(nn.Module):
             )
         return self._head_padding_workspace.pad(tensor, slot=slot, pad_heads=pad_heads)
 
-    def _exchange_segment(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> tuple[torch.Tensor, ...]:
-        # One pack segment: [rows, heads, head_dim] views of the fused QKV
-        # slices and the Q/K norm weights.
-        heads_shape = (-1, self.local_num_heads, self.head_dim)
-        return (
-            q.view(heads_shape),
-            k.view(heads_shape),
-            v.view(heads_shape),
-            self.norm_q.weight,
-            self.norm_k.weight,
-        )
-
-    def _exchange_padded_heads(self) -> int:
-        return self.local_num_heads + (
-            -self.local_num_heads % get_ulysses_parallel_world_size()
-        )
-
-    def _can_exchange_with_norm_rope(
-        self,
-        *,
-        num_tokens: int,
-        rope_cos_sin_cache: Optional[torch.Tensor],
-        rope_positions: Optional[torch.Tensor],
-        attn_mask: Optional[torch.Tensor],
-        attn_mask_meta: Optional[dict],
-        num_replicated_prefix: int,
-        num_replicated_suffix: int,
-        skip_sequence_parallel_override: bool,
-    ) -> bool:
-        """Whether this layer and call allow Q/K RMSNorm + RoPE and head padding
-        inside the Ulysses pack, which is the ROCm path at the lossless tier.
-
-        The pack itself checks the shapes and strides of its inputs.
-        """
-        return (
-            _is_rocm
-            and request_allows_lossless()
-            and self.use_fused_qkv
-            and self.qk_norm
-            and type(self.norm_q) is ZImageRMSNorm
-            and type(self.norm_k) is ZImageRMSNorm
-            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
-            and self.local_num_heads == self.local_num_kv_heads
-            # _build_rope_cache gives positions = arange over the flattened
-            # tokens, so a cache with one row per token is indexed by token.
-            and rope_cos_sin_cache is not None
-            and rope_cos_sin_cache.shape == (num_tokens, self.head_dim)
-            and (rope_positions is None or rope_positions.shape[0] == num_tokens)
-            and attn_mask is None
-            and attn_mask_meta is None
-            and num_replicated_prefix == 0
-            and num_replicated_suffix == 0
-            and self.attn.sp_attention_mode == "ulysses"
-            and not skip_sequence_parallel_override
-            and not self.attn.skip_sequence_parallel
-            and get_ring_parallel_world_size() == 1
-            # The Triton pack has no autograd.
-            and not torch.is_grad_enabled()
-            and not torch.compiler.is_compiling()
-            and not torch.cuda.is_current_stream_capturing()
-            and not is_in_breakable_cuda_graph()
-        )
-
-    def _can_exchange_qkv_with_norm_rope(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        *,
-        rope_cos_sin_cache: Optional[torch.Tensor],
-        rope_positions: Optional[torch.Tensor],
-        attn_mask: Optional[torch.Tensor],
-        attn_mask_meta: Optional[dict],
-        num_replicated_prefix: int,
-        num_replicated_suffix: int,
-        skip_sequence_parallel_override: bool,
-    ) -> bool:
-        """Whether ``_exchange_qkv_with_norm_rope`` serves these Q/K/V slices."""
-        return self._can_exchange_with_norm_rope(
-            num_tokens=q.shape[0] * q.shape[1],
-            rope_cos_sin_cache=rope_cos_sin_cache,
-            rope_positions=rope_positions,
-            attn_mask=attn_mask,
-            attn_mask_meta=attn_mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-            skip_sequence_parallel_override=skip_sequence_parallel_override,
-        ) and can_exchange_qkv_norm_rope(
-            [self._exchange_segment(q, k, v)],
-            rope_cos_sin_cache,
-            padded_heads=self._exchange_padded_heads(),
-            batch_size=q.shape[0],
-        )
-
-    def _exchange_qkv_with_norm_rope(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        rope_cos_sin_cache: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Q/K RMSNorm + RoPE and head padding applied inside the Ulysses pack.
-
-        q/k/v are ``[b, s_local, heads * head_dim]`` slices of the fused QKV
-        output. Returns the exchanged, head-padded Q/K/V. Callers check
-        ``_can_exchange_qkv_with_norm_rope`` first.
-        """
-        return ulysses_exchange_qkv_norm_rope(
-            [self._exchange_segment(q, k, v)],
-            rope_cos_sin_cache,
-            self.norm_q.variance_epsilon,
-            padded_heads=self._exchange_padded_heads(),
-            batch_size=q.shape[0],
-            # Keep Q/K in fp32 from the norm to the rotated output.
-            round_norm_before_rope=False,
-        )
-
-    def _attend_with_overlapped_v(
-        self,
-        hidden_states: torch.Tensor,
-        rope_cos_sin_cache: torch.Tensor,
-        *,
-        project_out: bool,
-    ) -> Optional[torch.Tensor]:
-        """Self-attention whose V projection overlaps the Q/K exchange; None if it cannot.
-
-        The fused QKV weight is split into its Q/K and V rows. V is projected and
-        packed on a side stream while Q/K are projected, normalized, rotated and
-        exchanged; every collective stays on the current stream.
-        """
-        weight = self.to_qkv.weight
-        q_dim = self.local_num_heads * self.head_dim
-        batch, tokens, _ = hidden_states.shape
-        world = get_ulysses_parallel_world_size()
-        padded = self.local_num_heads + (-self.local_num_heads % world)
-        heads_shape = (-1, self.local_num_heads, self.head_dim)
-        if (
-            self.to_qkv.bias is not None
-            or weight.dtype != hidden_states.dtype
-            or weight.shape != (3 * q_dim, hidden_states.shape[-1])
-            or self.local_num_kv_heads != self.local_num_heads
-        ):
-            return None
-        q, k = torch.nn.functional.linear(hidden_states, weight[: 2 * q_dim]).split(
-            q_dim, dim=-1
-        )
-        packed_qk = ulysses_pack_qk_norm_rope_folded(
-            [
-                (
-                    q.view(heads_shape),
-                    k.view(heads_shape),
-                    None,
-                    self.norm_q.weight,
-                    self.norm_k.weight,
-                )
-            ],
-            rope_cos_sin_cache,
-            self.norm_q.variance_epsilon,
-            padded_heads=padded,
-            batch_size=batch,
-            # Matches the rounding of the fused QK-norm RoPE kernel it replaces.
-            round_norm_before_rope=False,
-        )
-        if packed_qk is None:
-            return None
-        # V is projected while Q/K are exchanged, which leaves the CUs free.
-        main = torch.cuda.current_stream()
-        side = _side_stream(hidden_states.device)
-        side.wait_stream(main)
-        with torch.cuda.stream(side):
-            v = torch.nn.functional.linear(hidden_states, weight[2 * q_dim :])
-            packed_v = pack_v_destination_major(
-                v.view(heads_shape),
-                world,
-                padded_heads=padded,
-                fold_batch=batch,
-                out=ulysses_v_send_buffer(
-                    batch * tokens, padded // world, self.head_dim, v.dtype, v.device
-                ),
-            )
-            v_ready = torch.cuda.Event()
-            v_ready.record(side)
-        exchanged = ulysses_exchange_qk_folded(packed_qk, batch_size=batch)
-        main.wait_event(v_ready)
-        v_received = ulysses_exchange_v_folded(packed_v, batch_size=batch)
-        # [1, S, b * heads, d]: the batch is folded into the heads, which
-        # attention treats independently.
-        output = self.attn.attn_impl.forward(
-            *exchanged, v_received, get_forward_context().attn_metadata
-        )
-        output = ulysses_output_exchange_merge(
-            output, batch_size=batch, num_heads=self.local_num_heads
-        )
-        return self._project_attention_output(
-            output, pad_heads=0, project_out=project_out
-        )
-
-    def _project_attention_output(
-        self, hidden_states: torch.Tensor, *, pad_heads: int, project_out: bool
-    ) -> torch.Tensor:
-        if pad_heads:
-            hidden_states = hidden_states[:, :, :-pad_heads, :]
-        hidden_states = hidden_states.flatten(2)
-        if not project_out:
-            return hidden_states
-        hidden_states, _ = self.to_out[0](hidden_states)
-        return hidden_states
-
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -689,21 +443,6 @@ class ZImageAttention(nn.Module):
             and self.enable_zimage_qk_fusion
             and not torch.compiler.is_compiling()
         )
-        if self.enable_zimage_qk_fusion and self._can_exchange_with_norm_rope(
-            num_tokens=hidden_states.shape[0] * hidden_states.shape[1],
-            rope_cos_sin_cache=rope_cos_sin_cache,
-            rope_positions=rope_positions,
-            attn_mask=attn_mask,
-            attn_mask_meta=attn_mask_meta,
-            num_replicated_prefix=num_replicated_prefix,
-            num_replicated_suffix=num_replicated_suffix,
-            skip_sequence_parallel_override=skip_sequence_parallel_override,
-        ):
-            output = self._attend_with_overlapped_v(
-                hidden_states, rope_cos_sin_cache, project_out=project_out
-            )
-            if output is not None:
-                return output
         if self.use_fused_qkv:
             qkv, _ = self.to_qkv(hidden_states)
             q, k, v = qkv.split(
@@ -714,30 +453,10 @@ class ZImageAttention(nn.Module):
                 ],
                 dim=-1,
             )
-            if self._can_exchange_qkv_with_norm_rope(
-                q,
-                k,
-                v,
-                rope_cos_sin_cache=rope_cos_sin_cache,
-                rope_positions=rope_positions,
-                attn_mask=attn_mask,
-                attn_mask_meta=attn_mask_meta,
-                num_replicated_prefix=num_replicated_prefix,
-                num_replicated_suffix=num_replicated_suffix,
-                skip_sequence_parallel_override=skip_sequence_parallel_override,
-            ):
-                exchanged = self._exchange_qkv_with_norm_rope(
-                    q, k, v, rope_cos_sin_cache
-                )
-                hidden_states = self.attn(*exchanged, qkv_pre_all_to_all=True)
-                return self._project_attention_output(
-                    hidden_states,
-                    pad_heads=hidden_states.shape[2] - self.local_num_heads,
-                    project_out=project_out,
-                )
             if not try_native_qk_norm:
                 q = q.contiguous()
                 k = k.contiguous()
+            v = v.contiguous()
         else:
             q, _ = self.to_q(hidden_states)
             k, _ = self.to_k(hidden_states)
@@ -752,18 +471,10 @@ class ZImageAttention(nn.Module):
                 q, k, self.norm_q, self.norm_k, self.head_dim
             )
 
-        # The batched 3D table (the one with positions) may take the fused
-        # QKNorm+RoPE kernels anywhere; a 2D table reaches them on CUDA, on
-        # eligible XPU tables with matching Q/K shapes, and on ROCm for requests
-        # that allow lossless fusions, since the fused kernel changes the
-        # rounding of the ROCm split path. Other cases get qk-norm, then the
-        # class.
-        rope_in_qk_norm = (
-            _is_cuda
-            or _is_xpu
-            or (_is_rocm and request_allows_lossless())
-            or rope_positions is not None
-        )
+        # Off CUDA only the batched 3D table (the one with positions) may take the
+        # fused QKNorm+RoPE kernels; a 2D table gets qk-norm, then the class.
+        # Eligible XPU 2D tables with matching Q/K shapes may also fuse.
+        rope_in_qk_norm = _is_cuda or _is_xpu or rope_positions is not None
         if self.qk_norm and fused_qk is None and rope_in_qk_norm:
             q, k = apply_qk_norm_with_optional_rope(
                 q=q.contiguous(),
@@ -827,10 +538,6 @@ class ZImageAttention(nn.Module):
                 )
                 for slot, tensor in enumerate((q, k, v))
             )
-        else:
-            # Head padding copies V out of the fused QKV slice; without it,
-            # attention gets a contiguous V.
-            v = v.contiguous()
 
         hidden_states = self.attn(
             q,
@@ -842,9 +549,15 @@ class ZImageAttention(nn.Module):
             num_replicated_suffix=num_replicated_suffix,
             skip_sequence_parallel_override=skip_sequence_parallel_override,
         )
-        return self._project_attention_output(
-            hidden_states, pad_heads=pad_heads, project_out=project_out
-        )
+        if pad_heads:
+            hidden_states = hidden_states[:, :, :-pad_heads, :]
+        hidden_states = hidden_states.flatten(2)
+        if not project_out:
+            return hidden_states
+
+        hidden_states, _ = self.to_out[0](hidden_states)
+
+        return hidden_states
 
 
 class ZImageTransformerBlock(nn.Module):
@@ -953,36 +666,23 @@ class ZImageTransformerBlock(nn.Module):
         skip_sequence_parallel_override: bool = False,
         *,
         rope_freqs_complex: Optional[torch.Tensor] = None,
-        modulation: Optional[torch.Tensor] = None,
-        attention_input: Optional[torch.Tensor] = None,
-        next_attention_norm: Optional[tuple[torch.Tensor, nn.Module]] = None,
     ):
-        """``modulation`` is this block's ``adaLN_modulation(adaln_input)``, with
-        1 already added to both scale chunks, when the model computed every
-        block's in one GEMM. ``attention_input`` is
-        ``attention_norm1(x) * scale_msa`` when the previous block computed it;
-        with ``next_attention_norm`` (the next block's ``scale_msa`` and
-        ``attention_norm1``), returns ``(x, next block's attention_input)``."""
         if self.modulation:
             assert adaln_input is not None
-            if modulation is not None:
-                scale_msa, gate_msa, scale_mlp, gate_mlp = modulation.unsqueeze(
-                    1
-                ).chunk(4, dim=2)
-            else:
-                scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
-                scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
-                    1
-                ).chunk(4, dim=2)
-                scale_msa = 1.0 + scale_msa
-                scale_mlp = 1.0 + scale_mlp
+            scale_msa_gate, _ = self.adaLN_modulation(adaln_input)
+            scale_msa, gate_msa, scale_mlp, gate_mlp = scale_msa_gate.unsqueeze(
+                1
+            ).chunk(4, dim=2)
+            scale_msa = 1.0 + scale_msa
 
             # Attention block
             peer_partials = self.enable_zimage_native_norm_fusion
-            if attention_input is None:
-                attention_input = self._norm_scale(x, scale_msa, self.attention_norm1)
             attn_hidden = self.attention(
-                attention_input,
+                self._norm_scale(
+                    x,
+                    scale_msa,
+                    self.attention_norm1,
+                ),
                 freqs_cis=freqs_cis,
                 rope_cos_sin_cache=rope_cos_sin_cache,
                 rope_positions=rope_positions,
@@ -1007,7 +707,7 @@ class ZImageTransformerBlock(nn.Module):
                 x,
                 self.attention_norm2,
                 peer_partials,
-                scale_mlp,
+                1.0 + scale_mlp,
                 self.ffn_norm1,
             )
 
@@ -1018,15 +718,6 @@ class ZImageTransformerBlock(nn.Module):
                 )
             else:
                 ffn_out = self.feed_forward(ffn_in)
-            if next_attention_norm is not None:
-                return zimage_rmsnorm_tanh_mul_add(
-                    ffn_out,
-                    gate_mlp,
-                    x,
-                    self.ffn_norm2,
-                    self.enable_zimage_native_norm_fusion,
-                    *next_attention_norm,
-                )
             x = self._norm_tanh_mul_add(ffn_out, gate_mlp, x, self.ffn_norm2)
         else:
             # Attention block
@@ -1148,9 +839,9 @@ class RopeEmbedder:
 class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
     norm_cls = ZImageRMSNorm
     block_cls = ZImageTransformerBlock
+    shard_joint_sequence = False
     _no_split_modules = ["ZImageTransformerBlock"]
     _fsdp_shard_conditions = [is_zimage_layer]
-    _transposed_linear_weight_archs = ("gfx942",)
     param_names_mapping = ZImageDitConfig().arch_config.param_names_mapping
     reverse_param_names_mapping = (
         ZImageDitConfig().arch_config.reverse_param_names_mapping
@@ -1190,8 +881,17 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         config: ZImageDitConfig,
         hf_config: dict[str, Any],
         quant_config: Optional[QuantizationConfig] = None,
+        *,
+        shard_joint_sequence: bool = False,
     ) -> None:
+        """Initialize the Z-Image transformer.
+
+        When ``shard_joint_sequence`` is True, callers supply full latent grids
+        with uniform, evenly divisible unmasked sequences while ``forward`` owns
+        SP sharding and gathering across ``noise_refiner`` and ``layers``.
+        """
         super().__init__(config=config, hf_config=hf_config)
+        self.shard_joint_sequence = shard_joint_sequence
 
         arch_config = self.config
 
@@ -1300,9 +1000,6 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         # stream -> (source cos/sin, kept alive, (cos_sin_cache, positions))
         self._rope_caches: dict[str, tuple] = {}
-        # (weight, bias) buffers holding every block's adaLN rows, see _stack_layer_modulations
-        self._stacked_modulation: tuple[torch.Tensor, torch.Tensor] | None = None
-        self._modulation_stacking_tried = False
         # (image cos/sin, caption cos/sin) -> their [image, caption] concatenation
         self._unified_freqs_cis: tuple | None = None
         self._sharded_unified_freqs: tuple | None = None
@@ -1702,76 +1399,6 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self._rope_caches[stream] = ((cos, sin), rope_cache)
         return self._pin_for_active_capture(rope_cache)
 
-    def _stack_layer_modulations(self) -> None:
-        """Move every block's adaLN weight and bias into one buffer each, so one
-        GEMM per step computes all blocks' modulations; each block keeps a view.
-        Runs at the first forward, after loading and device placement."""
-        self._stacked_modulation = None
-        self._modulation_stacking_tried = True
-        linears = [
-            layer.adaLN_modulation[0] for layer in self.layers if layer.modulation
-        ]
-        if len(linears) != len(self.layers) or not all(
-            type(linear) is ReplicatedLinear
-            and type(linear.quant_method) is UnquantizedLinearMethod
-            and linear.bias is not None
-            and linear.weight.shape == linears[0].weight.shape
-            and linear.weight.device == linears[0].weight.device
-            for linear in linears
-        ):
-            logger.info(
-                "Z-Image keeps per-block adaLN modulation GEMMs (%s)",
-                sorted({type(linear.quant_method).__name__ for linear in linears}),
-            )
-            return
-        weight = torch.cat([linear.weight.data for linear in linears])
-        bias = torch.cat([linear.bias.data for linear in linears])
-        rows = linears[0].weight.shape[0]
-        for index, linear in enumerate(linears):
-            linear.weight.data = weight[index * rows : (index + 1) * rows]
-            linear.bias.data = bias[index * rows : (index + 1) * rows]
-        self._stacked_modulation = (weight, bias)
-        logger.info("Stacked %d Z-Image adaLN modulation GEMMs into one", len(linears))
-
-    def _layer_modulations(
-        self, adaln_input: Optional[torch.Tensor]
-    ) -> Optional[tuple[torch.Tensor, ...]]:
-        """Every block's adaLN modulation from one GEMM, or None."""
-        if (
-            adaln_input is None
-            or not request_allows_lossless()
-            or torch.compiler.is_compiling()
-            or torch.cuda.is_current_stream_capturing()
-        ):
-            return None
-        first = self.layers[0].adaLN_modulation[0].weight
-        stacked = self._stacked_modulation
-        # offloading or reloading rebinds a block's weight away from the buffer
-        if stacked is None or first.data_ptr() != stacked[0].data_ptr():
-            if stacked is None and self._modulation_stacking_tried:
-                return None
-            if first.device != adaln_input.device:
-                return None
-            self._stack_layer_modulations()
-            stacked = self._stacked_modulation
-            if stacked is None:
-                return None
-        weight, bias = stacked
-        if weight.dtype != adaln_input.dtype:
-            return None
-        modulations = torch.nn.functional.linear(adaln_input, weight, bias)
-        # [b, layers * 4 * dim] -> [layers, b, 4 * dim]: each block's slice is
-        # contiguous, which the fused norm kernels index by batch row.
-        modulations = (
-            modulations.view(adaln_input.shape[0], len(self.layers), -1)
-            .transpose(0, 1)
-            .contiguous()
-        )
-        # The chunks are (scale_msa, gate_msa, scale_mlp, gate_mlp); the blocks
-        # use 1 + scale.
-        modulations.view(*modulations.shape[:2], 4, -1)[:, :, 0::2] += 1.0
-        return tuple(modulations)
-
     def _get_unified_freqs_cis(
         self,
         x_freqs_cis: Tuple[torch.Tensor, torch.Tensor],
@@ -1792,47 +1419,6 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         self._unified_freqs_cis = (sources, unified)
         return self._pin_for_active_capture(unified)
-
-    @staticmethod
-    def _build_unified_shard(
-        x: torch.Tensor,
-        cap_feats: torch.Tensor,
-        *,
-        ulysses_size: int,
-        rank: int,
-        group,
-    ) -> torch.Tensor:
-        """This rank's shard of ``cat([all ranks' x], cap_feats)`` split into
-        ``ulysses_size`` equal parts, the inverse of ``_take_image_shard``.
-
-        Shard r starts ``r * cap_per_rank`` rows into this rank's image rows and
-        continues into the first ``(r + 1) * cap_per_rank`` rows of rank r + 1,
-        or into the caption on the last rank. Only those leading rows move.
-        """
-        image_local_len = x.shape[1]
-        cap_per_rank = cap_feats.shape[1] // ulysses_size
-        if ulysses_size * cap_per_rank > image_local_len:
-            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
-            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
-            unified = torch.cat([*gathered, cap_feats], dim=1)
-            return unified.chunk(ulysses_size, dim=1)[rank].contiguous()
-
-        send_len = rank * cap_per_rank
-        recv_len = (rank + 1) * cap_per_rank if rank + 1 < ulysses_size else 0
-        input_splits = [0] * ulysses_size
-        output_splits = [0] * ulysses_size
-        if send_len:
-            input_splits[rank - 1] = send_len
-        if recv_len:
-            output_splits[rank + 1] = recv_len
-
-        send = x[:, :send_len].transpose(0, 1).contiguous()
-        recv = send.new_empty((recv_len, *send.shape[1:]))
-        torch.distributed.all_to_all_single(
-            recv, send, output_splits, input_splits, group=group
-        )
-        tail = recv.transpose(0, 1) if recv_len else cap_feats
-        return torch.cat([x[:, send_len:], tail], dim=1)
 
     @staticmethod
     def _take_image_shard(
@@ -2091,7 +1677,8 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         input_images = x
         input_cap_feats = cap_feats
         if image_sp_unpadded and (
-            get_sp_world_size() <= 1
+            self.shard_joint_sequence
+            or get_sp_world_size() <= 1
             or get_sp_world_size() != get_ulysses_parallel_world_size()
             or torch.is_grad_enabled()
             or torch.compiler.is_compiling()
@@ -2145,13 +1732,24 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 device=device,
             )
         x_freqs_cis = freqs_cis[1]
-        x_rope_cos_sin_cache, x_rope_positions, x_rope_freqs_complex = (
-            self._get_rope_cache("x", x_freqs_cis)
-        )
+        x_rope = self._get_rope_cache("x", x_freqs_cis)
         x_attn_mask, x_attn_mask_meta = self._get_attn_mask_and_meta(
             "_cached_x_attn_mask_meta", x_attn_lens, x.shape[1], device
         )
 
+        sp_world_size = get_sp_world_size()
+        joint_sp = self.shard_joint_sequence and sp_world_size > 1
+        if joint_sp:
+            from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+                gather_seq,
+            )
+            from sglang.multimodal_gen.runtime.models.dits.zimage_joint_sp import (
+                shard_block_inputs,
+            )
+
+            x_length = x.shape[1]
+            x, x_rope = shard_block_inputs(x, x_rope, x_attn_mask, x_attn_mask_meta)
+        x_rope_cos_sin_cache, x_rope_positions, x_rope_freqs_complex = x_rope
         for layer_id, layer in enumerate(self.noise_refiner):
             x = layer(
                 x,
@@ -2163,6 +1761,9 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask_meta=x_attn_mask_meta,
                 rope_freqs_complex=x_rope_freqs_complex,
             )
+
+        if joint_sp:
+            x = gather_seq(x, x_length)
 
         cap_feats, _ = self.cap_embedder(cap_feats)
         if cap_valid_mask is not None:
@@ -2201,13 +1802,14 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             cap_seq_len,
             device,
         )
-        ulysses_size = get_ulysses_parallel_world_size()
         # Joint sharding changes the BF16 rounding order, so an exact request
         # keeps the replicated caption layout.
         shard_unified = (
-            request_allows_lossless()
-            and ulysses_size > 1
-            and get_sp_world_size() == ulysses_size
+            not joint_sp
+            and sp_world_size > 1
+            and request_allows_lossless()
+            and (ulysses_size := get_ulysses_parallel_world_size()) > 1
+            and sp_world_size == ulysses_size
             and unified_attn_mask is None
             and cap_seq_len % ulysses_size == 0
             and not torch.is_grad_enabled()
@@ -2219,18 +1821,28 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         if not shard_unified:
             unified = torch.cat([x, cap_feats], dim=1)
             unified_freqs_cis = self._get_unified_freqs_cis(x_freqs_cis, cap_freqs_cis)
+            unified_rope = self._get_rope_cache("unified", unified_freqs_cis)
+            if joint_sp:
+                unified_length = unified.shape[1]
+                unified, unified_rope = shard_block_inputs(
+                    unified,
+                    unified_rope,
+                    unified_attn_mask,
+                    unified_attn_mask_meta,
+                )
             (
                 unified_rope_cos_sin_cache,
                 unified_rope_positions,
                 unified_rope_freqs_complex,
-            ) = self._get_rope_cache("unified", unified_freqs_cis)
-            num_replicated_suffix = cap_seq_len
+            ) = unified_rope
+            num_replicated_suffix = 0 if joint_sp else cap_seq_len
         else:
             rank = get_ulysses_parallel_rank()
             group = get_sp_group().ulysses_group
-            unified = self._build_unified_shard(
-                x, cap_feats, ulysses_size=ulysses_size, rank=rank, group=group
-            )
+            gathered = [torch.empty_like(x) for _ in range(ulysses_size)]
+            torch.distributed.all_gather(gathered, x.contiguous(), group=group)
+            unified = torch.cat([*gathered, cap_feats], dim=1)
+            unified = unified.chunk(ulysses_size, dim=1)[rank].contiguous()
             sources = (*x_freqs_cis, *cap_freqs_cis)
             layout = (ulysses_size, rank, x.shape, cap_seq_len, group)
             cached_freqs = self._sharded_unified_freqs
@@ -2262,18 +1874,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             ) = self._get_rope_cache("unified_sharded", unified_freqs_cis)
             num_replicated_suffix = 0
 
-        modulations = self._layer_modulations(adaln_input)
-        attention_input = None
-        for index, layer in enumerate(self.layers):
-            # With every block's modulation known up front, a block's closing
-            # gated residual also computes the next block's attention input.
-            next_attention_norm = None
-            if modulations is not None and index + 1 < len(self.layers):
-                next_scale = modulations[index + 1].unsqueeze(1).chunk(4, dim=2)[0]
-                next_attention_norm = (
-                    next_scale,
-                    self.layers[index + 1].attention_norm1,
-                )
+        for layer in self.layers:
             unified = layer(
                 unified,
                 unified_freqs_cis,
@@ -2284,12 +1885,7 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 attn_mask_meta=unified_attn_mask_meta,
                 num_replicated_suffix=num_replicated_suffix,
                 rope_freqs_complex=unified_rope_freqs_complex,
-                modulation=None if modulations is None else modulations[index],
-                attention_input=attention_input,
-                next_attention_norm=next_attention_norm,
             )
-            if next_attention_norm is not None:
-                unified, attention_input = unified
 
         if shard_unified:
             unified = self._take_image_shard(
@@ -2300,11 +1896,13 @@ class ZImageTransformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 rank=rank,
                 group=group,
             )
-        else:
+        elif not joint_sp:
             unified = unified[:, :image_local_len]
         unified = self.all_final_layer[f"{patch_size}-{f_patch_size}"](
             unified, adaln_input
         )
+        if joint_sp:
+            unified = gather_seq(unified, unified_length)
         x = list(unified.unbind(dim=0))
         x = self.unpatchify(x, x_size, patch_size, f_patch_size)
 

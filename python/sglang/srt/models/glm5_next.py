@@ -64,7 +64,7 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.logits_processor import LogitsProcessor
-from sglang.srt.layers.moe import aiter_mega_moe_tp, post_experts_output_is_complete
+from sglang.srt.layers.moe import post_experts_output_is_complete
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.utils import (
     get_moe_a2a_backend,
@@ -139,10 +139,8 @@ from sglang.srt.models.glm_ocr import (
     GlmOcrVisionPatchMerger,
 )
 from sglang.srt.multimodal.mm_utils import (
-    hip_dp_encoder_batches_vit,
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
-    warm_up_vision_tower,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
@@ -385,7 +383,7 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
         return out.view(*x.shape[:-1], weight.shape[1])
 
 
-@torch.compile
+@torch.compile(disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
@@ -1085,7 +1083,6 @@ class Glm5NextDecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
-            aiter_mega_moe_tp.register(self.mlp)
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = Glm5NextMLP(
@@ -1349,17 +1346,6 @@ class Glm5NextDecoderLayer(nn.Module):
 
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
-
-        if isinstance(self.mlp, Glm5NextMoE):
-            reduced = aiter_mega_moe_tp.maybe_forward(
-                self.mlp, hidden_states, forward_batch, gemm_output_zero_allocator
-            )
-            if reduced is not None:
-                # One kernel ran the routed and shared experts and the TP all-reduce.
-                hidden_states = self.ffn_boundary.complete_now(
-                    reduced, forward_batch, already_reduced=True
-                )
-                return (hidden_states, topk_indices)
 
         if isinstance(self.mlp, Glm5NextMLP):
             gemm_output_zero_allocator = None
@@ -1687,6 +1673,8 @@ class Glm5NextModel(nn.Module):
 
 
 class Glm5NextForConditionalGeneration(nn.Module):
+    supports_pd_decode_metadata_only_mm_inputs = True
+
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
             "model.visual": "visual",
@@ -1871,12 +1859,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 )
             parallel = get_parallel()
             if (
-                parallel.tp_size not in (2, 4, 8)
+                parallel.tp_size not in (4, 8)
                 or parallel.moe_tp_size != parallel.tp_size
             ):
-                return (
-                    "HIP shared experts fusion is validated only for TP2, TP4 and TP8."
-                )
+                return "HIP shared experts fusion is validated only for TP4 and TP8."
             if (
                 getattr(text_config, "model_type", None) != "glm5_next_text"
                 or getattr(text_config, "hidden_size", None) != 4096
@@ -2037,14 +2023,6 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Capturing before layer k + 1 gives the completed output of layer k.
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
-    def precompile_kernels_after_loading(self) -> None:
-        # Under the batched DP encoder every rank's first ViT call would otherwise
-        # compile swiglu_clamped inside the first image burst. The first grid
-        # compiles its 3-D (blocks) and 2-D (merger) calls; the second grid's new
-        # size recompiles the 3-D call with a dynamic shape.
-        if self.visual is not None and hip_dp_encoder_batches_vit():
-            warm_up_vision_tower(self.visual, ([[1, 32, 32]], [[1, 48, 64]]))
-
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
@@ -2134,6 +2112,13 @@ class Glm5NextForConditionalGeneration(nn.Module):
         if self.is_mrope_enabled:
             positions = forward_batch.mrope_positions
 
+        # Only the first stage embeds multimodal inputs, but the MTP draft
+        # prefill on the last stage needs the vision-injected embeddings.
+        if pp_proxy_tensors is not None:
+            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
+            if mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = mm_input_embeds
+
         with get_attn_tp_context().maybe_input_scattered(forward_batch):
             if input_embeds is not None and not forward_batch.contains_mm_inputs():
                 # Preserve input_embeds / replace_embeds supplied by the runner.
@@ -2164,6 +2149,19 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 input_ids, hidden_states, self.lm_head, forward_batch, aux_hidden_states
             )
         else:
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.spec_algorithm is not None
+                and forward_batch.spec_algorithm.is_eagle()
+                and forward_batch.mm_input_embeds is not None
+            ):
+                # Breakable graph replay reuses this proxy for the same shape.
+                return PPProxyTensors(
+                    {
+                        **hidden_states.tensors,
+                        "mm_input_embeds": forward_batch.mm_input_embeds,
+                    }
+                )
             return hidden_states
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):

@@ -15,7 +15,7 @@
 export const config = {
   modelName: "Qwen3.8-27B",
 
-  supportedHardware: ["h200", "rtxpro6000", "rtx5090", "dgx-spark", "gb300", "xeon", "mi355x"],
+  supportedHardware: ["h200", "rtxpro6000", "rtx5090", "dgx-spark", "gb300", "xeon", "arc_b"],
 
   // RTX PRO 6000 and RTX 5090 (SM120 / Blackwell Desktop) are workstation and
   // consumer cards, not datacenter GPUs, so they are not in the shared catalog.
@@ -25,7 +25,8 @@ export const config = {
   hardware: [
     { id: "rtxpro6000", label: "RTX PRO 6000", vram: "96GB", vendor: "blackwell" },
     { id: "rtx5090", label: "RTX 5090", vram: "32GB", vendor: "blackwell" },
-    { id: "xeon", label: "XEON", vram: "CPU", vendor: "cpu" },
+    { id: "xeon", label: "XEON", vram: "CPU", vendor: "intel" },
+    { id: "arc_b", label: "BMG", vram: "GPU", vendor: "intel" },
   ],
 
   // Every cell pins `--kv-cache-dtype fp8_e4m3` at the maintainers' direction
@@ -62,10 +63,6 @@ export const config = {
       // to bf16 here rather than fp8_e4m3; the cells pin fp8_e4m3 explicitly,
       // which makes the launch command and the KV pool identical either way.
       { id: "nvfp4-nvidia",    label: "NVFP4-NVIDIA"    },
-      // AMD's Quark export for CDNA4 (MI355X): MXFP4 W4A4 language model,
-      // vision encoder kept in bf16. OCP MXFP4, not NVFP4 -- only the
-      // mi355x cell serves it.
-      { id: "mxfp4",           label: "MXFP4"           },
     ] },
     { id: "nodes", title: "Nodes", options: [
       { id: "single", label: "Single Node" },
@@ -75,7 +72,7 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "none",
       options: [
         { id: "none", label: "None" },
@@ -83,10 +80,10 @@ export const config = {
           id: "eagle", label: "EAGLE",
           // In-checkpoint MTP head; the only availability constraint is the
           // 32GB RTX 5090, where it needs the NVFP4 weights to leave room.
-          disabled: (sel) => sel.hw === "xeon" ||
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon"
-            ? "Xeon only supports no speculative decoding"
+          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
+            ? "Xeon and BMG only support no speculative decoding"
             : "On the 32GB RTX 5090 the MTP head only fits on top of the NVFP4 weights",
           // EAGLE and DSPARK need opposite mem-fraction corrections on the
           // 5090 (EAGLE starves the state pool at boot and wants it UP;
@@ -141,15 +138,11 @@ export const config = {
           // EAGLE. No --min-free-slots-delay: at --max-running-requests 1 it
           // is a strict no-op, and its real semantic (disable the delayer)
           // would silently bite anyone raising concurrency to 8+.
-          // Off on MI355X: the row pins a FlashInfer draft attention backend,
-          // which ROCm does not ship.
-          disabled: (sel) => sel.hw === "xeon" || sel.hw === "mi355x" ||
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon"
-            ? "Xeon only supports no speculative decoding"
-            : sel.hw === "mi355x"
-              ? "DSpark's FlashInfer draft attention backend is not available on ROCm"
-              : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
+          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
+            ? "Xeon and BMG only support no speculative decoding"
+            : "On the 32GB RTX 5090 the DSpark draft model only fits on top of the NVFP4 weights",
           stripPrefixes: (sel) =>
             sel.hw === "rtx5090"
               ? ["--mem-fraction-static", "--mamba-full-memory-ratio",
@@ -205,10 +198,10 @@ export const config = {
           // RTX PRO 6000 BF16/FP8 cells boot-and-serve). The platforms where
           // it has not been exercised carry verificationStatus "in-progress"
           // on their cells.
-          disabled: (sel) => sel.hw === "xeon" ||
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon"
-            ? "Xeon only supports no speculative decoding"
+          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
+            ? "Xeon and BMG only support no speculative decoding"
             : "On the 32GB RTX 5090 the DFlash2 draft model only fits on top of the NVFP4 weights",
           // fp32 needs the balanced ratio overridden, so that family is
           // stripped as well and re-emitted below.
@@ -268,12 +261,12 @@ export const config = {
       stripPrefixes: ["--mamba-radix-cache-strategy"],
       options: [
         { id: "low-latency", label: "Low-Latency",
-          disabled: (sel) => sel.hw === "xeon",
-          disableReason: "Xeon does not support the GDN radix-cache serving strategy",
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b",
+          disableReason: "Xeon and BMG do not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer"] },
         { id: "high-throughput", label: "High-Throughput",
-          disabled: (sel) => sel.hw === "xeon",
-          disableReason: "Xeon does not support the GDN radix-cache serving strategy",
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b",
+          disableReason: "Xeon and BMG do not support the GDN radix-cache serving strategy",
           flags: ["--mamba-radix-cache-strategy extra_buffer_lazy"] },
       ],
     },
@@ -321,23 +314,23 @@ export const config = {
           //     request's KV never coexist -- buying the fifth slot cuts KV to
           //     7,752 tokens against the 9,216 one 8192/1024 request needs, and
           //     generation stops after a single token.
-          disabled: (sel) => sel.hw === "xeon" ||
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" &&
             (sel.quant === "nvfp4-bf16-head"
               ? sel.spec === "dflash" || sel.spec === "dspark"
               : sel.spec === "dflash" && sel.tier === "low-latency")),
-          disableReason: (sel) => sel.hw === "xeon"
-            ? "Xeon does not support selecting the Mamba SSM dtype"
+          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
+            ? "Xeon and BMG do not support selecting the Mamba SSM dtype"
             : "On the 32GB RTX 5090 this combination has no fp32 GDN state pool that " +
               "also leaves room for prefill graph capture — use bfloat16",
           flags: ["--mamba-ssm-dtype float32"],
         },
         {
           id: "bfloat16", label: "bfloat16",
-          disabled: (sel) => sel.hw === "xeon" ||
+          disabled: (sel) => sel.hw === "xeon" || sel.hw === "arc_b" ||
             (sel.hw === "rtx5090" && !String(sel.quant).startsWith("nvfp4")),
-          disableReason: (sel) => sel.hw === "xeon"
-            ? "Xeon does not support selecting the Mamba SSM dtype"
+          disableReason: (sel) => sel.hw === "xeon" || sel.hw === "arc_b"
+            ? "Xeon and BMG do not support selecting the Mamba SSM dtype"
             : "On the 32GB RTX 5090 the bf16 GDN state pool is only a live choice for NVFP4; " +
               "the BF16 and FP8 checkpoints have no serviceable cell on this card",
           flags: ["--mamba-ssm-dtype bfloat16"],
@@ -351,7 +344,6 @@ export const config = {
     "default|nvfp4-bf16-head": "RadixArk/Qwen3.8-27B-NVFP4-BF16-LMHead",
     "default|nvfp4-fp4-head":  "RadixArk/Qwen3.8-27B-NVFP4",
     "default|nvfp4-nvidia":    "nvidia/Qwen3.8-27B-NVFP4",
-    "default|mxfp4":           "amd/Qwen3.8-27B-Quark-AWQ-MXFP4",
   },
 
   placeholders: {
@@ -368,10 +360,10 @@ export const config = {
 
   // The source page's measurement protocol, kept reproducible:
   // --random-range-ratio 1 pins ISL exactly; --flush-cache measures
-  // cache-cold (bench_serving's `random` prompts are deterministic).
+  // cache-cold (server_traffic's `random` prompts are deterministic).
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang-oai \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -394,7 +386,7 @@ export const config = {
     ["gsm8k_pct", "GSM8K", "%"],
   ],
 
-  runModes: (s) => s.hw === "xeon" ? ["python"] : ["python", "docker"],
+  runModes: (s) => (s.hw === "xeon" || s.hw === "arc_b") ? ["python"] : ["python", "docker"],
 
   dockerImages: {
     h200:    "lmsysorg/sglang:latest",
@@ -402,9 +394,6 @@ export const config = {
     rtx5090: "lmsysorg/sglang:latest",
     "dgx-spark": "lmsysorg/sglang:latest",
     gb300:   "lmsysorg/sglang:latest",
-    // gfx950 build; the generic image is CUDA-only. Same tag as the AMD
-    // nightly performance config for this checkpoint.
-    mi355x:  "lmsysorg/sglang-rocm:v0.5.22-rocm724-mi35x-20261021",
   },
 
   github: {
@@ -412,6 +401,8 @@ export const config = {
   },
 
   playgroundFeatures: {
+    normalizeDeltas: (deltas, derived, base) =>
+      base.hw === "xeon" || base.hw === "arc_b" ? { parsers: deltas.parsers } : deltas,
 
     // No "Attention Parallelism" card: the page is single-GPU throughout,
     // and a TP knob would desync the ratio calculator (TP1-only geometry).
@@ -437,6 +428,7 @@ export const config = {
     // alias would survive toggles and double up). DSpark is the trained draft
     // model, a separate checkpoint.
     speculative: {
+      showWhen: (base) => base.hw !== "xeon" && base.hw !== "arc_b",
       options: [
         { id: "current", label: "Inherited from base" },
         { id: "off",     label: "Off (greedy)" },
@@ -466,6 +458,7 @@ export const config = {
         // FlashInfer build whose prefill `plan` predates `uniform_q_len`
         // (<= 0.6.15.post1).
         id: "attnBackend", title: "Attention Backend",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--attention-backend"],
         options: [
           { id: "flashinfer", label: "FlashInfer (default)",
@@ -482,6 +475,7 @@ export const config = {
         // now pins fp8_e4m3, so this row is the opt-OUT: pick BFloat16 to undo
         // it on the BF16/FP8 checkpoints, which carry no fp8 KV calibration.
         id: "kvCacheDtype", title: "KV Cache Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--kv-cache-dtype"],
         options: [
           { id: "auto", label: "Auto (checkpoint-declared)" },
@@ -494,6 +488,7 @@ export const config = {
         // biggest lever on the GDN state pool, which is what bounds concurrency
         // on small-VRAM cards.
         id: "mambaSsmDtype", title: "GDN State Precision",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--mamba-ssm-dtype"],
         options: [
           { id: "auto", label: "Auto (FP32)" },
@@ -505,6 +500,7 @@ export const config = {
         // S=1 slot, which is the cheapest way to buy concurrency on a 32GB card
         // when the traffic has no shared prefixes (offline batch, evals).
         id: "prefixCache", title: "Prefix Cache",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
         stripPrefixes: ["--disable-radix-cache"],
         options: [
           { id: "on",  label: "On" },
@@ -518,7 +514,7 @@ export const config = {
         // Changing S changes the balanced ratio — recompute it in the page's
         // calculator after picking a strategy here.
         id: "mambaRadix", title: "GDN Radix Cache Strategy",
-        showWhen: (b, v, d) => (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
+        showWhen: (b, v, d) => b.hw !== "xeon" && b.hw !== "arc_b" && (((v && v.prefixCache) ?? (d && d.prefixCache)) !== "off"),
         stripPrefixes: ["--mamba-radix-cache-strategy"],
         options: [
           { id: "auto",  label: "Auto (extra_buffer, S=5)" },
@@ -1068,32 +1064,35 @@ export const config = {
       ],
     },
     {
-      // MI355X 288GB, AMD Quark MXFP4 (W4A4 language model, bf16 vision
-      // encoder). SGLANG_USE_AITER selects the AITER MXFP4 GEMM, attention,
-      // norm and rope kernels; the ROCm image sets it, a bare-pip host does
-      // not. The flags follow the AMD nightly performance config for this
-      // checkpoint at TP1, plus the breakable prefill CUDA graph: on HIP the
-      // prefill graph is off unless a backend is set
-      // (cuda_graph_config.default_prefill_backend), and turning it on was
-      // measured at +9.5% image throughput (-16% TTFT) at TP1 and +2.5% at
-      // TP2. It was accuracy-checked (GSM8K, MMMU) but is not bit-exact
-      // against eager prefill. The full GSM8K run for this exact cell is
-      // still outstanding, so the envelope reports in-progress.
-      match: { hw: "mi355x", variant: "default", quant: "mxfp4", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
-      env: [
-        "SGLANG_USE_AITER=1",
-      ],
+      match: { hw: "arc_b", variant: "default", quant: "bf16", nodes: "single" },
+      verified: true,
+      env: [],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",
-        "--quantization quark",
-        "--kv-cache-dtype fp8_e4m3",
-        "--mem-fraction-static 0.9",
-        "--attention-backend aiter",
-        "--chunked-prefill-size 16384",
-        "--cuda-graph-backend-prefill breakable",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
+        "--reasoning-parser qwen3",
+        "--tool-call-parser qwen3_coder",
+        "--host {{HOST_IP}}",
+        "--port {{PORT}}",
+      ],
+    },
+    {
+      match: { hw: "arc_b", variant: "default", quant: "fp8", nodes: "single" },
+      verified: true,
+      env: [],
+      flags: [
+        "--trust-remote-code",
+        "--model-path {{MODEL_NAME}}",
+        "--device xpu",
+        "--attention-backend intel_xpu",
+        "--linear-attn-backend intel_xpu",
+        "--tp 4",
+        "--mem-fraction-static 0.8",
         "--reasoning-parser qwen3",
         "--tool-call-parser qwen3_coder",
         "--host {{HOST_IP}}",

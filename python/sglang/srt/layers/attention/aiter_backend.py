@@ -20,7 +20,6 @@ from sglang.kernels.ops.attention.aiter_unified_page_table import (
     scatter_ragged_to_page_table_kernel,
     scatter_req_to_token_to_page_table_kernel,
 )
-from sglang.kernels.ops.attention.kv_gather_repeat import gather_repeat_kv_heads
 from sglang.kernels.ops.attention.kv_indices import (
     create_flashinfer_kv_indices_triton,
     create_flashmla_kv_indices_triton,
@@ -29,10 +28,6 @@ from sglang.kernels.ops.attention.kv_indices import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
-from sglang.srt.layers.attention.aiter_flydsl_unified_attention import (
-    reset_flydsl_unified_attention_cache,
-    with_flydsl_unified_attention,
-)
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
     resolve_window_id_space,
@@ -83,7 +78,6 @@ try:
     _unified_attention_has_equal_seqlen_q = (
         "equal_seqlen_q" in inspect.signature(unified_attention).parameters
     )
-    unified_attention = with_flydsl_unified_attention(unified_attention)
     from sglang.kernels.ops.attention.unified_attention_3d_mtp import (
         asm_verify_attn_enabled,
         reset_verify_attn_plan_cache,
@@ -132,14 +126,6 @@ try:
     from sglang.kernels.ops.attention import muse_verify_fly_gfx1250
 except ImportError:
     muse_verify_fly_gfx1250 = None
-
-try:
-    # Whether AITER's FP8 varlen prefill writes into a caller's output buffer.
-    _FP8_VARLEN_PREFILL_TAKES_OUT = (
-        "out" in inspect.signature(flash_attn_varlen_fp8_pertensor_func).parameters
-    )
-except NameError:
-    _FP8_VARLEN_PREFILL_TAKES_OUT = False
 
 from sglang.kernels.ops.attention.dcp_kernels import (
     compact_dcp_verify_token_table_to_ragged,
@@ -592,12 +578,12 @@ def _kv_cache_is_vectorized_5d(pool) -> bool:
 
 
 def _require_untranslated_storage(*pools) -> None:
-    """The legacy routes read a pool's K/V as dense ``(pages, page_size, H, D)``
-    caches, gather their indices straight from the request table, and map
+    """This backend reads a pool's K/V as dense ``(pages, page_size, H, D)``
+    caches, gathers their indices straight from the request table, and maps
     window layers through a static full -> window slot table. A pool whose
     views take physical write ids (the unified pool, or a draft fused into it)
     needs translated indices and strided entry views, for full and window
-    layers alike, so these routes cannot read it."""
+    layers alike, so the backend cannot read it."""
     for pool in pools:
         if pool is not None and pool.requires_physical_write_loc:
             raise ValueError(
@@ -657,9 +643,6 @@ class ForwardMetadata:
     # Unified target verify KV lengths (seq_lens + draft tokens), computed once
     # per batch; graph replay refills preallocated storage.
     verify_seqlen_k: Optional[torch.Tensor] = None
-    # Unified decode KV lengths read off the spec page table. None on a plain
-    # decode, where seq_lens is already the exact per-row length.
-    decode_seqlen_k: Optional[torch.Tensor] = None
     # paged_attention_ragged grid size; None means max_num_partitions.
     decode_num_partitions: Optional[int] = None
     # gfx1250 aiter Triton MLA decode; None: MLA decode takes the ASM /
@@ -730,25 +713,6 @@ def _aiter_fp8_asm_supports_gqa(num_q_heads: int, num_kv_heads: int) -> bool:
     if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
         return False
     return (num_q_heads // num_kv_heads) in _AITER_FP8_ASM_GQA_RATIOS
-
-
-def _aiter_fp8_asm_gqa_repeat(num_q_heads: int, num_kv_heads: int) -> int:
-    """KV-head repeat factor that maps an unsupported GQA ratio onto a supported
-    one (6 -> 2 with a factor of 3); 1 if no repeat is needed or none helps."""
-    if num_kv_heads <= 0 or num_q_heads % num_kv_heads != 0:
-        return 1
-    ratio = num_q_heads // num_kv_heads
-    if ratio in _AITER_FP8_ASM_GQA_RATIOS:
-        return 1
-    pow2 = ratio & -ratio
-    return ratio // pow2 if pow2 in _AITER_FP8_ASM_GQA_RATIOS else 1
-
-
-# Cap on the repeated K + V gather of one batch. The scheduler charges a shared
-# prefix once, but the gather copies it per request; above the cap the batch
-# takes the paged path. 2 GiB holds one 256K-token context at Qwen3.8-27B TP1
-# (4 KV heads x 3 x 256 B x 2 = 6 KiB per token).
-_FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES = 2 << 30
 
 
 # Cross-check the per-batch fast indices against the generic gather (syncs).
@@ -857,7 +821,6 @@ class AiterAttnBackend(AttentionBackend):
     # Set in __init__; declared here for tests that build the backend without it
     # (test_aiter_fp8_kv_scales_paths.py).
     deterministic_prefill_max_q: Optional[int] = None
-    use_unified_memory: bool = False
     use_muse_attention_paths: bool = False
     muse_extend_fp8_q: bool = False
     muse_extend_swa_gluon: bool = False
@@ -1059,41 +1022,9 @@ class AiterAttnBackend(AttentionBackend):
         self.kv_cache_is_vectorized_5d = _kv_cache_is_vectorized_5d(
             model_runner.token_to_kv_pool
         )
-        self.use_unified_memory = self.token_to_kv_pool.requires_physical_write_loc
-        if self.use_unified_memory:
-            if not envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.get():
-                raise RuntimeError(
-                    "AITER unified memory is experimental and disabled by default. "
-                    "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 to opt in."
-                )
-            if (
-                not self.runner_ids.reads_are_translated
-                or self.runner_ids.is_fused_draft
-                or self.input_dtype != torch.bfloat16
-            ):
-                raise ValueError(
-                    "AITER unified memory requires translated reads and BF16 queries; "
-                    "fused-draft caches are not supported."
-                )
-            from sglang.kernels.ops.kvcache.kvcache import can_use_store_cache
+        _require_untranslated_storage(model_runner.token_to_kv_pool, self.swa_kv_pool)
 
-            # Full and window layers can require different writer specializations.
-            for sub_pool in self.kv_layers.sub_pools():
-                if not sub_pool.layer_ids:
-                    continue
-                k, v = self.kv_layers.layer(sub_pool.layer_ids[0]).kv()
-                row_bytes = k[0].numel() * k.element_size()
-                v_row_bytes = v[0].numel() * v.element_size()
-                if not can_use_store_cache(row_bytes, v_row_bytes):
-                    raise RuntimeError(
-                        "AITER unified memory requires the JIT KV writer to preserve "
-                        "the reserved sink. Fix the store_cache build/load failure "
-                        "before enabling this backend."
-                    )
-        else:
-            _require_untranslated_storage(self.token_to_kv_pool, self.swa_kv_pool)
-
-        if self.use_sliding_window_kv_pool or self.use_unified_memory:
+        if self.use_sliding_window_kv_pool:
             self.use_triton_unified_attention = True
         else:
             self.use_triton_unified_attention = get_bool_env_var(
@@ -1171,20 +1102,14 @@ class AiterAttnBackend(AttentionBackend):
         )
         if self._use_unified_draft_extend:
             logger.info("Aiter draft extend uses unified_attention (topk<=1).")
-        # Every other verify path still reads the host seq_lens mirror.
-        self.needs_cpu_seq_lens = not (
-            self._use_unified_verify and envs.SGLANG_AITER_SYNC_FREE_VERIFY.get()
-        )
 
         # Muse Spark TP8 shapes on gfx950: head_dim 64, GQA 8, SWA KV pool, unified
         # Triton attention. Extend and target verify take the Muse fast paths below
         # (each behind its own SGLANG_ROCM_MUSE_* switch); decode is unchanged.
         # Muse Spark's attention shapes (GQA 8, head_dim 64, sliding window); other models with the
-        # same shapes (gpt-oss) keep the generic paths. The arena also uses the
-        # generic path: Muse metadata gathers assume static full-to-window ids.
+        # same shapes (gpt-oss) keep the generic paths.
         self.use_muse_attention_paths = (
             _muse_gfx95_like()
-            and not self.use_unified_memory
             and getattr(model_runner.model_config.hf_config, "model_type", None)
             in ("muse_spark", "muse_spark_text")
             and not self.use_mla
@@ -1243,7 +1168,7 @@ class AiterAttnBackend(AttentionBackend):
         self.muse_extend_gluon = (
             self.muse_extend_fp8_q
             and muse_extend_attention is not None
-            and _muse_gfx95_like()
+            and is_gfx95_supported()
             and envs.SGLANG_ROCM_MUSE_EXTEND_GLUON.get()
         )
         self._muse_extend_fp8_logged = False
@@ -1252,14 +1177,12 @@ class AiterAttnBackend(AttentionBackend):
             bool(self.muse_extend_gluon)
             and envs.SGLANG_ROCM_MUSE_EXTEND_SWA_GLUON.get()
         )
-        # gfx1250: Triton port of the Gluon extend for full and sliding layers
-        # (SGLANG_ROCM_MUSE_GFX1250_EXTEND=1).
+        # gfx1250: Triton port of the Gluon extend for full and sliding layers.
         self.muse_extend_gfx1250 = (
             self.muse_extend_fp8_q
             and muse_extend_attention_gfx1250 is not None
-            and os.environ.get("SGLANG_ROCM_MUSE_GFX1250_EXTEND", "0") == "1"
-            and "gfx1250"
-            in torch.cuda.get_device_properties(torch.cuda.current_device()).gcnArchName
+            and envs.SGLANG_ROCM_MUSE_GFX1250_EXTEND.get()
+            and is_gfx1250_supported()
         )
         self.muse_extend_fly_gfx1250 = (
             self.muse_extend_gfx1250
@@ -1272,6 +1195,8 @@ class AiterAttnBackend(AttentionBackend):
             and muse_extend_attention_fly is not None
             and envs.SGLANG_ROCM_MUSE_EXTEND_FLYDSL.get()
         )
+        # gfx950 FlyDSL kernels: on gfx1250 their compile stalls decode graph capture
+        gfx950_only_verify = ("full_fly", "full_fly_bal", "swa_fly")
         self.muse_verify_kernels = frozenset(
             name
             for name, env in (
@@ -1284,7 +1209,10 @@ class AiterAttnBackend(AttentionBackend):
                 ("swa_fly", envs.SGLANG_ROCM_MUSE_VERIFY_SWA_FLYDSL),
                 ("full_gqa", envs.SGLANG_ROCM_MUSE_VERIFY_FULL_GQA),
             )
-            if self.use_muse_attention_paths and self._use_unified_verify and env.get()
+            if self.use_muse_attention_paths
+            and self._use_unified_verify
+            and env.get()
+            and (name not in gfx950_only_verify or is_gfx95_supported())
         )
         if self.use_muse_attention_paths:
             logger.info(
@@ -1990,34 +1918,17 @@ class AiterAttnBackend(AttentionBackend):
 
         return page_table, qo_indptr, draft_num, swa_page_table
 
-    def _unified_memory_page_tables(self, plan: IterationIds, rows: int):
-        # RunnerIds already returns physical PAGE ids in batch-row order.
-        # The static-pool token-to-page conversion would translate these twice.
-        page_table = self.runner_ids.read_table(plan, rows=rows).ids
-        swa_page_table = (
-            self.runner_ids.read_table(
-                plan, kind=IdSpaceKind.SLIDING_WINDOW, rows=rows
-            ).ids
-            if self.use_sliding_window_kv_pool
-            else None
-        )
-        return page_table, swa_page_table
-
     def _build_extend_unified_page_table(
         self,
         bs: int,
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
         batch_max_kv_len: int,
-        plan: Optional[IterationIds] = None,
     ):
         """Build the 2D block page_table (+ SWA translation) that
         unified_attention needs for a plain extend/prefill batch. Mirrors the
         target_verify builder with draft_num=0; rows are sized to the batch's own
         longest sequence since extend is never graph-captured."""
-        if self.use_unified_memory:
-            return self._unified_memory_page_tables(plan, bs)
-
         device = seq_lens.device
         page_size = self.page_size
         max_blocks = max((batch_max_kv_len + page_size - 1) // page_size, 1)
@@ -2160,7 +2071,6 @@ class AiterAttnBackend(AttentionBackend):
                 forward_batch.seq_lens,
                 forward_batch.req_pool_indices,
                 batch_max_kv_len,
-                plan=forward_batch.iteration_ids if self.use_unified_memory else None,
             )
 
             # Build cu_seqlens_q from this batch's extend lengths. The standard
@@ -2290,10 +2200,6 @@ class AiterAttnBackend(AttentionBackend):
                 window=uni_window[0] + 1 if swa_gluon else 0,
             )
             return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-        # FP8 KV cache: quantize Q with the static q scale as forward_decode does,
-        # unless the Muse extend path above already produced an FP8 Q.
-        if q_descale is None and self.kv_cache_dtype == fp8_dtype:
-            q_u, q_descale = self._quantize_q_fp8(q_u)
         unified_attention(
             q=q_u,
             k=k_paged,
@@ -2436,79 +2342,6 @@ class AiterAttnBackend(AttentionBackend):
             cu_k = cu_k.to(torch.int32)
         fm.asm_ctx_tok_idx, fm.asm_ctx_cu_k = tok_idx, cu_k
         return tok_idx, cu_k
-
-    def _fp8_prefill_out_args(
-        self, forward_batch: ForwardBatch, layer: RadixAttention, num_tokens: int
-    ) -> dict:
-        """The attention output buffer (e.g. a breakable prefill CUDA graph's
-        static output) for the FP8 varlen prefill to write into, so the caller
-        skips copying the result into it."""
-        out = getattr(forward_batch, "_attn_output", None)
-        if (
-            out is None
-            or not _FP8_VARLEN_PREFILL_TAKES_OUT
-            or out.dtype != torch.bfloat16
-            or not out.is_contiguous()
-            or out.numel() != num_tokens * layer.tp_q_head_num * layer.v_head_dim
-        ):
-            return {}
-        return {"out": out.view(num_tokens, layer.tp_q_head_num, layer.v_head_dim)}
-
-    def _forward_extend_fp8_asm_gqa_repeat(
-        self,
-        q: torch.Tensor,
-        layer: RadixAttention,
-        forward_batch: ForwardBatch,
-        repeat: int,
-        bs0: int,
-        k_descale: torch.Tensor,
-        v_descale: torch.Tensor,
-    ) -> Optional[torch.Tensor]:
-        """fp8 ASM varlen prefill over the gathered paged KV with each KV head
-        repeated ``repeat`` times, for GQA ratios the kernel does not take.
-        Returns None when the batch has no usable gather indices or its gather
-        would exceed _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES."""
-        bs = forward_batch.batch_size
-        k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
-        tok_idx, cu_k = self._asm_context_prefill_indices(
-            forward_batch, bs, k_cache.shape[0]
-        )
-        if tok_idx is None:
-            return None
-        num_kv_heads = layer.tp_k_head_num
-        head_dim = layer.qk_head_dim
-        gather_bytes = (
-            2 * tok_idx.numel() * num_kv_heads * repeat * head_dim
-        ) * k_cache.element_size()
-        if gather_bytes > _FP8_ASM_GQA_REPEAT_MAX_GATHER_BYTES:
-            return None
-
-        def gather_and_repeat(cache: torch.Tensor) -> torch.Tensor:
-            # One pass over the already quantized cache: each context row is
-            # read once and written with its KV heads repeated.
-            return gather_repeat_kv_heads(
-                cache.view(-1, num_kv_heads, head_dim), tok_idx, repeat
-            )
-
-        q_fp8, q_scale = self._quantize_q_fp8(q)
-        o = flash_attn_varlen_fp8_pertensor_func(
-            q_fp8.view(-1, layer.tp_q_head_num, head_dim),
-            gather_and_repeat(k_cache),
-            gather_and_repeat(v_cache),
-            q_scale.reshape(1),
-            k_descale.reshape(1),
-            v_descale.reshape(1),
-            self.forward_metadata.qo_indptr[:bs0],
-            cu_k,
-            self.forward_metadata.max_q_len,
-            int(self.forward_metadata.max_kv_len),
-            softmax_scale=layer.scaling,
-            causal=True,
-            **self._fp8_prefill_out_args(forward_batch, layer, q_fp8.shape[0]),
-        )
-        if o.dtype != self.input_dtype:
-            o = o.to(self.input_dtype)
-        return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _set_uniform_qo_indptr(
         self, bs: int, tokens_per_req: int, device: torch.device
@@ -3277,22 +3110,12 @@ class AiterAttnBackend(AttentionBackend):
                 return num_partitions
         raise ValueError(f"Unknown aiter decode graph variant {label!r}")
 
-    def _get_swa_write_locations(self, forward_batch: ForwardBatch):
-        if self.use_unified_memory:
-            return self.runner_ids.write_ids(forward_batch, IdSpaceKind.SLIDING_WINDOW)
-        return self.swa_space.ids(forward_batch.out_cache_loc)
-
-    @property
-    def requires_eager_metadata(self) -> bool:
-        return self.use_unified_memory
-
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
         reset_verify_attn_plan_cache()
-        reset_flydsl_unified_attention_cache()
         seq_lens_cpu = (
             forward_batch.seq_lens.cpu() if in_capture else forward_batch.seq_lens_cpu
         )
@@ -3310,7 +3133,6 @@ class AiterAttnBackend(AttentionBackend):
             spec_info=forward_batch.spec_info,
             seq_lens_cpu=seq_lens_cpu,
             verify_tokens_per_req=verify_tokens_per_req,
-            plan=forward_batch.iteration_ids if self.use_unified_memory else None,
         )
         if in_capture and forward_batch.forward_mode.is_decode():
             self.forward_metadata.decode_num_partitions = (
@@ -3326,7 +3148,7 @@ class AiterAttnBackend(AttentionBackend):
                 self.cuda_graph_swa_out_cache_loc[:n].zero_()
             else:
                 self.cuda_graph_swa_out_cache_loc[:n].copy_(
-                    self._get_swa_write_locations(forward_batch)
+                    self.swa_space.ids(forward_batch.out_cache_loc)
                 )
             self.forward_metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[
                 :n
@@ -3335,7 +3157,6 @@ class AiterAttnBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init auxiliary variables for aiter attention backend."""
         reset_verify_attn_plan_cache()
-        reset_flydsl_unified_attention_cache()
 
         bs = forward_batch.batch_size
         kv_indptr = self.kv_indptr
@@ -3355,9 +3176,8 @@ class AiterAttnBackend(AttentionBackend):
         num_kv_splits = None
         swa_page_table = None
         swa_out_cache_loc = None
-        decode_seqlen_k = None
         if self.use_sliding_window_kv_pool and forward_batch.out_cache_loc is not None:
-            swa_out_cache_loc = self._get_swa_write_locations(forward_batch)
+            swa_out_cache_loc = self.swa_space.ids(forward_batch.out_cache_loc)
         # Absent under the sync-free path (needs_cpu_seq_lens=False); unified
         # verify sizes from its page table instead.
         if forward_batch.seq_lens_cpu is not None:
@@ -3404,41 +3224,32 @@ class AiterAttnBackend(AttentionBackend):
                         )
                 else:
                     max_q_len = 1
-                    if self.use_unified_memory:
-                        kv_indices, swa_page_table = self._unified_memory_page_tables(
-                            forward_batch.iteration_ids, bs
-                        )
-                    else:
-                        kv_indices = torch.zeros(
-                            bs, batch_max_kv_len, dtype=torch.int32, device=self.device
-                        )
+                    kv_indices = torch.zeros(
+                        bs, batch_max_kv_len, dtype=torch.int32, device=self.device
+                    )
 
-                        create_flashmla_kv_indices_triton[
-                            (bs, get_num_kv_index_blocks_flashmla(batch_max_kv_len, 1))
-                        ](
-                            self.req_to_token,
-                            forward_batch.req_pool_indices,
-                            forward_batch.seq_lens,
-                            None,
-                            kv_indices,
-                            self.req_to_token.stride(0),
-                            batch_max_kv_len,
-                            1,
-                        )
+                    create_flashmla_kv_indices_triton[
+                        (bs, get_num_kv_index_blocks_flashmla(batch_max_kv_len, 1))
+                    ](
+                        self.req_to_token,
+                        forward_batch.req_pool_indices,
+                        forward_batch.seq_lens,
+                        None,
+                        kv_indices,
+                        self.req_to_token.stride(0),
+                        batch_max_kv_len,
+                        1,
+                    )
 
-                        if self.use_sliding_window_kv_pool:
-                            # AITER attention kernels require int32 page indices;
-                            # full_to_swa_index_mapping is stored as int64.
-                            swa_page_table = self.swa_space.ids(kv_indices).to(
-                                torch.int32
-                            )
+                    if self.use_sliding_window_kv_pool:
+                        # AITER attention kernels require int32 page indices;
+                        # full_to_swa_index_mapping is stored as int64.
+                        swa_page_table = self.swa_space.ids(kv_indices).to(torch.int32)
 
-                            kv_indices = self._transform_table_1_to_real(kv_indices)
-                            swa_page_table = self._transform_table_1_to_real(
-                                swa_page_table
-                            )
-                        elif self.page_size > 1:
-                            kv_indices = self._transform_table_1_to_real(kv_indices)
+                        kv_indices = self._transform_table_1_to_real(kv_indices)
+                        swa_page_table = self._transform_table_1_to_real(swa_page_table)
+                    elif self.page_size > 1:
+                        kv_indices = self._transform_table_1_to_real(kv_indices)
 
                     qo_indptr = self.qo_indptr_unified_decode[: bs + 1]
 
@@ -3450,14 +3261,6 @@ class AiterAttnBackend(AttentionBackend):
                     )
                     max_q_len = 1
                     qo_indptr = self.qo_indptr_unified_decode[: bs + 1]
-                    # A draft step appends its own token to every row, so a row
-                    # holds seq_len + step + 1 tokens and the page table is the
-                    # only place that length survives. int64: unified_attention
-                    # derives its KV addresses from this dtype, and an int32
-                    # chain wraps once a per-layer KV buffer reaches 2 GiB.
-                    decode_seqlen_k = (
-                        spec_info.kv_indptr[1 : bs + 1] - spec_info.kv_indptr[:bs]
-                    ).to(torch.int64)
                     kv_indptr = None
                 else:
                     kv_indptr, kv_indices = spec_info.kv_indptr, spec_info.kv_indices
@@ -3543,7 +3346,6 @@ class AiterAttnBackend(AttentionBackend):
                 ),
                 triton_mla_block_tables=triton_mla_tables,
                 triton_mla_seqused_k=triton_mla_seqused_k,
-                decode_seqlen_k=decode_seqlen_k,
             )
 
         elif forward_batch.forward_mode.is_draft_extend_v2():
@@ -3951,7 +3753,7 @@ class AiterAttnBackend(AttentionBackend):
                             max_blocks=max_blocks,
                         )
                     )
-                elif self.use_sliding_window_kv_pool and not self.use_unified_memory:
+                elif self.use_sliding_window_kv_pool:
                     # AITER attention kernels (e.g. mha_batch_prefill_func)
                     # require int32 page indices; full_to_swa_index_mapping is
                     # stored as int64.
@@ -4217,11 +4019,6 @@ class AiterAttnBackend(AttentionBackend):
                 dtype=torch.int32,
                 device=self.device,
             )
-            # Spec-decode KV lengths, refilled by replay preparation; every
-            # layer of the captured graph reads this storage.
-            self.cuda_graph_decode_seqlen_k = torch.zeros(
-                (max_bs,), dtype=torch.int64, device=self.device
-            )
 
         if self.use_aiter_triton_mla_decode:
             self.cuda_graph_triton_mla_block_tables = torch.zeros(
@@ -4344,7 +4141,6 @@ class AiterAttnBackend(AttentionBackend):
         spec_info: Optional[SpecInput],
         seq_lens_cpu: Optional[torch.Tensor],
         verify_tokens_per_req: Optional[int],
-        plan: Optional[IterationIds] = None,
     ):
         num_kv_splits = None
         # num_kv_splits_indptr = None
@@ -4365,7 +4161,6 @@ class AiterAttnBackend(AttentionBackend):
         use_asm_cprr_verify = False
 
         swa_page_table = None
-        decode_seqlen_k = None
         triton_mla_tables = triton_mla_seqused_k = None
         # Unified verify never reads this host max (replay sizes from
         # self.max_kv_len); torch.max(seq_lens).item() would sync every replay.
@@ -4418,30 +4213,12 @@ class AiterAttnBackend(AttentionBackend):
                     if self.use_sliding_window_kv_pool:
                         swa_page_table = self.cuda_graph_swa_page_table
 
-                    if self.use_unified_memory:
-                        self.runner_ids.copy_page_table(
-                            plan, kind=IdSpaceKind.FULL, out=kv_indices
-                        )
-                        if swa_page_table is not None:
-                            self.runner_ids.copy_page_table(
-                                plan,
-                                kind=IdSpaceKind.SLIDING_WINDOW,
-                                out=swa_page_table,
-                            )
-                    elif spec_info is not None:
+                    if spec_info is not None:
                         self._build_unified_page_table_from_spec(
                             spec_info,
                             bs,
                             dest_buf=kv_indices,
                             swa_dest_buf=swa_page_table,
-                        )
-                        # See init_forward_metadata for why the row length comes
-                        # from the page table rather than seq_lens.
-                        decode_seqlen_k = self.cuda_graph_decode_seqlen_k[:bs]
-                        torch.sub(
-                            spec_info.kv_indptr[1 : bs + 1],
-                            spec_info.kv_indptr[:bs],
-                            out=decode_seqlen_k,
                         )
                     elif self.use_sliding_window_kv_pool and self.page_size > 1:
                         # Both block tables in one launch (the gather / translate / stride / divide sequence
@@ -4487,10 +4264,7 @@ class AiterAttnBackend(AttentionBackend):
                             swa_page_table = self.cuda_graph_swa_page_table
                             swa_page_table[:new_rows, :new_cols].copy_(swa_page_indices)
                         else:
-                            if self.page_size > 1:
-                                page_indices = self._transform_table_1_to_real(
-                                    page_indices
-                                )
+                            page_indices = self._transform_table_1_to_real(page_indices)
                             new_rows = page_indices.shape[0]
                             new_cols = page_indices.shape[1]
                             kv_indices[:new_rows, :new_cols].copy_(page_indices)
@@ -4569,7 +4343,6 @@ class AiterAttnBackend(AttentionBackend):
                 # num_kv_splits_indptr=num_kv_splits_indptr,
                 triton_mla_block_tables=triton_mla_tables,
                 triton_mla_seqused_k=triton_mla_seqused_k,
-                decode_seqlen_k=decode_seqlen_k,
             )
 
         elif forward_mode.is_target_verify():
@@ -4903,11 +4676,9 @@ class AiterAttnBackend(AttentionBackend):
 
     def _use_fused_fp8_kv_write(self, layer: RadixAttention) -> bool:
         # Fused write reuses K's num_heads/head_dim for V, so it needs FP8,
-        # non-MLA, non-SWA, and matching K/V head count + head_dim. The arena
-        # uses the shared writer, which preserves its reserved padding sink.
+        # non-MLA, non-SWA, and matching K/V head count + head_dim.
         return (
             self.kv_cache_dtype == fp8_dtype
-            and not self.use_unified_memory
             and not self.use_mla
             and not self.use_sliding_window_kv_pool
             and layer.tp_k_head_num == layer.tp_v_head_num
@@ -5234,7 +5005,6 @@ class AiterAttnBackend(AttentionBackend):
                 elif (
                     self.use_triton_unified_attention
                     and self.use_sliding_window_kv_pool
-                    and not self.use_unified_memory
                 ):
                     k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
                     slot_mapping_swa = self.swa_kv_pool.full_to_swa_index_mapping
@@ -5761,14 +5531,6 @@ class AiterAttnBackend(AttentionBackend):
                     # signature num_query_heads_16/num_queries_per_kv_1). GQA head
                     # mapping here is identical to the proven decode path.
 
-                    # aiter's gfx950 Gluon kernel needs Q and KV in one dtype; with
-                    # a bf16 Q and an FP8 cache this falls back to the Triton kernel,
-                    # which at page size 1 walks the KV one token per tile. Quantize
-                    # Q as forward_decode does.
-                    q_descale = None
-                    if self.kv_cache_dtype == fp8_dtype:
-                        q_unified, q_descale = self._quantize_q_fp8(q_unified)
-
                     unified_attention(
                         q=q_unified,
                         k=k_unified,
@@ -5783,7 +5545,7 @@ class AiterAttnBackend(AttentionBackend):
                         window_size=window_size,
                         block_table=page_table,
                         softcap=layer.logit_cap,
-                        q_descale=q_descale,
+                        q_descale=None,
                         k_descale=k_descale,
                         v_descale=v_descale,
                         sinks=sinks,
@@ -5896,11 +5658,6 @@ class AiterAttnBackend(AttentionBackend):
                     )
                 ):
                     return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
-                # The asm kernel above takes bf16 Q; unified_attention wants Q in
-                # the KV dtype, as in target_verify.
-                q_descale = None
-                if self.kv_cache_dtype == fp8_dtype:
-                    q, q_descale = self._quantize_q_fp8(q)
                 unified_attention(
                     q=q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                     k=k_cache.view(
@@ -5919,7 +5676,7 @@ class AiterAttnBackend(AttentionBackend):
                     window_size=de_window,
                     block_table=pt,
                     softcap=layer.logit_cap,
-                    q_descale=q_descale,
+                    q_descale=None,
                     k_descale=k_descale,
                     v_descale=v_descale,
                     sinks=sinks,
@@ -6110,36 +5867,6 @@ class AiterAttnBackend(AttentionBackend):
                     o = o.to(self.input_dtype)
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
-            # The two hd256 ASM branches above need a GQA ratio the kernel takes.
-            # For other ratios (Qwen3.8-27B: 24/4 = 6) repeat the KV heads instead
-            # of falling through to unified attention or CK batch prefill.
-            gqa_repeat = _aiter_fp8_asm_gqa_repeat(
-                layer.tp_q_head_num, layer.tp_k_head_num
-            )
-            if (
-                gqa_repeat > 1
-                and is_gfx95_supported()
-                and forward_batch.forward_mode.is_extend()
-                and not forward_batch.forward_mode.is_target_verify()
-                and not forward_batch.forward_mode.is_draft_extend_v2()
-                and forward_batch.spec_info is None
-                and not layer.is_cross_attention
-                and window_size == (-1, -1)
-                and sinks is None
-                and self.logits_soft_cap == 0.0
-                and layer.qk_head_dim == layer.v_head_dim == 256
-                and layer.tp_k_head_num == layer.tp_v_head_num
-                and self.kv_cache_dtype == fp8_dtype
-                and not self.kv_cache_is_vectorized_5d
-                and not self.use_sliding_window_kv_pool
-                and self.forward_metadata.max_kv_len is not None
-            ):
-                o = self._forward_extend_fp8_asm_gqa_repeat(
-                    q, layer, forward_batch, gqa_repeat, bs0, k_descale, v_descale
-                )
-                if o is not None:
-                    return o
-
             if self.kv_cache_is_vectorized_5d:
                 return forward_extend_vectorized_5d(
                     self,
@@ -6311,11 +6038,7 @@ class AiterAttnBackend(AttentionBackend):
             # Non-SWA models (e.g. Qwen3-VL) enabled via SGLANG_USE_AITER_UNIFIED_ATTN
             # use standard set_kv_buffer, as they lack SWA-specific attributes
             # like full_to_swa_index_mapping.
-            elif (
-                self.use_triton_unified_attention
-                and self.use_sliding_window_kv_pool
-                and not self.use_unified_memory
-            ):
+            elif self.use_triton_unified_attention and self.use_sliding_window_kv_pool:
                 token_to_kv_pool = self.token_to_kv_pool
                 k_cache, v_cache = self.kv_layers.read(layer.layer_id).kv()
                 slot_mapping_swa = token_to_kv_pool.full_to_swa_index_mapping
@@ -6417,9 +6140,6 @@ class AiterAttnBackend(AttentionBackend):
                         page_table = self.forward_metadata.swa_page_table
 
                 batch_max_kv_len = page_table.shape[1] * self.page_size
-                seqused_k = self.forward_metadata.decode_seqlen_k
-                if seqused_k is None:
-                    seqused_k = forward_batch.seq_lens
                 # q_len==1 decode (incl. EAGLE draft decode steps) via the asm
                 # verify kernel (in-kernel tail alignment; static shapes, so
                 # the path is cuda-graph capture safe). Must run BEFORE the
@@ -6442,7 +6162,7 @@ class AiterAttnBackend(AttentionBackend):
                             -1, self.page_size, layer.tp_v_head_num, layer.v_head_dim
                         ),
                         out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
-                        seqused_k=seqused_k,
+                        seqused_k=forward_batch.seq_lens,
                         max_seqlen_k=batch_max_kv_len,
                         softmax_scale=layer.scaling,
                         block_table=page_table,
@@ -6502,7 +6222,7 @@ class AiterAttnBackend(AttentionBackend):
                     ),
                     out=o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
                     cu_seqlens_q=self.forward_metadata.qo_indptr,
-                    seqused_k=seqused_k,
+                    seqused_k=forward_batch.seq_lens,
                     max_seqlen_q=self.forward_metadata.max_q_len,
                     max_seqlen_k=batch_max_kv_len,
                     softmax_scale=layer.scaling,
@@ -6609,15 +6329,14 @@ class AiterIndicesUpdaterPrefill:
                 dtype=torch.int32,
                 device=req_pool_indices.device,
             )
-            # FP8 context-prefill gathers consume physical token slots, just
-            # like the page-table readers. Let RunnerIds translate arena ids.
-            self.runner_ids.pack_read_stream(
-                plan,
-                req_pool_indices=req_pool_indices,
-                seq_lens=paged_kernel_lens,
-                indptr=kv_indptr,
-                out=kv_indices,
-                kv_start_idx=kv_start_idx,
+            create_flashinfer_kv_indices_triton[(bs,)](
+                self.req_to_token,
+                req_pool_indices,
+                paged_kernel_lens,
+                kv_indptr,
+                kv_start_idx,
+                kv_indices,
+                self.req_to_token.stride(0),
             )
 
             # Pad past the real total kv_indptr[bs] (seq_lens_sum may be an upper bound)

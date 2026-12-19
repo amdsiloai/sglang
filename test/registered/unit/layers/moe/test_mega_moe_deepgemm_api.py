@@ -214,7 +214,7 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                         patch.object(mega_moe, "_mega_moe_buffer"),
                         # The fused padded-row fill requires Triton/GPU.
                         patch(
-                            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda_alike",
+                            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda",
                             return_value=False,
                         ),
                         patch.object(topk_module, "_is_cuda", False),

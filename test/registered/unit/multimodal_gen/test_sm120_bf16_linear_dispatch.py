@@ -54,7 +54,6 @@ class TestSm120Bf16Linear(CustomTestCase):
         x = torch.randn(1, m, k, device="cuda", dtype=torch.bfloat16)
         layer = SimpleNamespace(
             weight=torch.randn(n, k, device="cuda", dtype=x.dtype) / k**0.5,
-            weight_transposed=False,
             prefix="gen_layers.0.self_attn.to_qkv",
             tp_size=1,
         )
@@ -155,7 +154,7 @@ class TestSm120Bf16Linear(CustomTestCase):
         # performance gate is relaxed; shapes, dtypes and kernel calls are real.
         for m, n, module, name in (
             (394, 6144, AutoTuner.get(), "choose_one"),
-            (808, 24576, gemm_interface, "gemm_out"),
+            (808, 24576, gemm_interface, "gemm"),
         ):
             with (
                 self.subTest(m=m, n=n),

@@ -11,6 +11,7 @@ from typing import Optional
 import torch
 import triton
 import triton.language as tl
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from triton.language.extra import libdevice
 
 from sglang.kernels.ops.attention.fla.chunk_delta_h import chunk_gated_delta_rule_fwd_h
@@ -31,7 +32,6 @@ from sglang.kernels.ops.attention.fla.utils import (
     is_intel,
     is_nvidia,
 )
-from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 if is_intel:
     from sglang.srt.hardware_backend.xpu.kernels.fla.chunk_delta_h import (
@@ -64,6 +64,10 @@ def _prepare_kda_chunk_indices(
     if capacity is None:
         return prepare_chunk_indices(cu_seqlens, chunk_size)
     return prepare_chunk_indices(cu_seqlens, chunk_size, capacity)
+
+
+def _is_small_kda_grid(num_ctas: int) -> bool:
+    return guard_or_false(num_ctas <= 256)
 
 
 def cdiv(a: int, b: int) -> int:
@@ -116,7 +120,7 @@ def fused_recurrent_kda_fwd(
     # else:
     #     stride_indices_seq, stride_indices_tok = ssm_state_indices.stride()
 
-    grid = (NK, NV, N * HV)
+    grid = (N * HV, NV, NK)
     fused_recurrent_gated_delta_rule_fwd_kernel[grid](
         q=q,
         k=k,
@@ -1032,6 +1036,8 @@ def kda_gate_chunk_cumsum(
         assert beta.shape == (B, T, H)
         assert beta.device == g.device
         beta_out = torch.empty((B, T, H), dtype=torch.float32, device=beta.device)
+        if torch.compiler.is_compiling():
+            beta = beta.contiguous()
         beta_strides = beta.stride()
         if cu_seqlens is not None:
             beta_strides = (0, beta_strides[1], beta_strides[2])
@@ -1138,10 +1144,7 @@ def chunk_kda_fwd(
     )
     _H_pr = q.shape[-2]
     _B = q.shape[0]
-    # The fused and unfused paths round differently, so a sequence prefilled alone
-    # (small grid) and in a batch (large grid) would differ; batch-invariant mode
-    # keeps the unfused path for every batch.
-    _small_grid = _B * _NT_pr * _H_pr <= 256 and not is_batch_invariant_mode_enabled()
+    _small_grid = _is_small_kda_grid(_B * _NT_pr * _H_pr)
     w, u, _, kg, Aqk, _ = chunk_kda_fwd_intra(
         q=q,
         k=k,
@@ -1170,6 +1173,7 @@ def chunk_kda_fwd(
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
         chunk_offsets=chunk_offsets,
+        **({"inplace_v_new": True} if not is_intel else {}),
     )
     del w, u, kg
 

@@ -58,7 +58,7 @@ while [[ $# -gt 0 ]]; do
       echo ""
       echo "Environment:"
       echo "  ENABLE_CACHE_HOST=1|0"
-      echo "      Mount the host cache (AMD_CI_CACHE_HOST) to /sgl-data. Defaults to 1 when AMD_CI_CACHE_HOST is set or RUNNER_NAME contains 300 or 35x, otherwise 0. Missing host cache falls back to container-local /sgl-data."
+      echo "      Mount the host cache (AMD_CI_CACHE_HOST) to /sgl-data. Defaults to 1 when AMD_CI_CACHE_HOST is set or RUNNER_NAME contains 300, 325 or 35x, otherwise 0. Missing host cache falls back to container-local /sgl-data."
       echo "  AMD_CI_CACHE_HOST=PATH"
       echo "      Host directory for the persistent cache. Default: /home/runner/sglang-data."
       echo "  AMD_CI_GPU_ARCH=mi35x|mi30x"
@@ -282,7 +282,7 @@ fi
 if [[ -z "${ENABLE_CACHE_HOST:-}" ]]; then
   RUNNER_NAME_LOWER="${RUNNER_NAME:-}"
   RUNNER_NAME_LOWER="${RUNNER_NAME_LOWER,,}"
-  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
+  if [[ "${RUNNER_NAME_LOWER}" == *300* || "${RUNNER_NAME_LOWER}" == *325* || "${RUNNER_NAME_LOWER}" == *35x* ]]; then
     ENABLE_CACHE_HOST="1"
   else
     ENABLE_CACHE_HOST="0"
@@ -309,14 +309,6 @@ case "${ENABLE_CACHE_HOST,,}" in
     ;;
 esac
 
-# The rocm720 AITER has no hadamard_rotate on per_1x32_f4_quant_hip
-# (ROCm/aiter#6734), and a rocm720 image built before docker/rocm.Dockerfile
-# set this flag does not have it. Remove with the pin bump.
-GDN_HADAMARD_ENV=""
-if [[ "${ROCM_VERSION}" == "rocm720" ]]; then
-  GDN_HADAMARD_ENV="-e SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD=0"
-fi
-
 echo "Launching container: $CI_CONTAINER_NAME"
 docker run -dt --user root --device=/dev/kfd ${DEVICE_FLAG} \
   --ulimit nofile=65536:65536 \
@@ -332,7 +324,6 @@ docker run -dt --user root --device=/dev/kfd ${DEVICE_FLAG} \
   -e MIOPEN_USER_DB_PATH=/sgl-data/miopen-cache \
   -e MIOPEN_CUSTOM_CACHE_DIR=/sgl-data/miopen-cache \
   -e PYTHONPATH="/opt/tilelang:${PYTHONPATH:-}" \
-  $GDN_HADAMARD_ENV \
   --security-opt seccomp=unconfined \
   -w /sglang-checkout \
   --name "$CI_CONTAINER_NAME" \

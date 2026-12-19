@@ -27,7 +27,6 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     UnquantizedLinearMethod,
-    restore_linear_weight_layout,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
@@ -175,9 +174,6 @@ class BaseLayerWithLoRA(nn.Module):
     ):
         super().__init__()
         self.base_layer: nn.Module = base_layer
-        # Merge, snapshot and restore all handle the weight as [out, in].
-        if isinstance(base_layer, LinearBase):
-            restore_linear_weight_layout(base_layer)
 
         self.merged: bool = False
         # Only a merged layer needs a restore target. Even a detached view here
@@ -488,10 +484,10 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
-        lora_A_param = torch.nn.Parameter(
-            A
-        )  # share storage with weights in the pipeline
-        lora_B_param = torch.nn.Parameter(B)
+        # Shares storage with the pipeline's adapters. Never trained here, and an adapter
+        # loaded under inference mode cannot get requires_grad=True outside it without a copy.
+        lora_A_param = torch.nn.Parameter(A, requires_grad=False)
+        lora_B_param = torch.nn.Parameter(B, requires_grad=False)
         output_offset_param = (
             torch.nn.Parameter(output_offset, requires_grad=False)
             if output_offset is not None

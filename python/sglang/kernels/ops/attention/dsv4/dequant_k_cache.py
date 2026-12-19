@@ -7,6 +7,10 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
@@ -63,7 +67,14 @@ def dequantize_k_cache_paged_dsv4(
     s_offset_bytes = page_size * NOPE_ROPE_BYTES
 
     # Three typed views over the same underlying bytes.
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
@@ -117,10 +128,11 @@ def dequantize_k_cache_paged_v41(
     if is_hip_runtime():
         supported = is_gfx95_supported()
     else:
-        supported = current_arch().is_sm_at_least(9)
+        # Without FP8 types (SM80, SM86) the e4m3 bytes are decoded with integer ops.
+        supported = current_arch().is_sm_at_least(8)
     if not supported:
         raise RuntimeError(
-            "DeepSeek V4.1 KV cache dequantization requires CUDA SM90 or newer, or gfx950"
+            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, or gfx950"
         )
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
@@ -131,7 +143,14 @@ def dequantize_k_cache_paged_v41(
     assert bytes_per_page >= page_size * layout.bytes_per_token, (
         f"{bytes_per_page=} cannot hold {page_size} tokens of {layout}"
     )
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
     if out is None:
@@ -181,7 +200,6 @@ def gather_dequant_requant_fp8_paged_dsv4(
     page_size: int,
     extra_rows: int = 0,
     out: Optional[torch.Tensor] = None,
-    rope_out: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Gather DeepSeek-V4 paged KV cache into a flat FP8 workspace.
 
@@ -191,8 +209,7 @@ def gather_dequant_requant_fp8_paged_dsv4(
     FP8, and writes the result as ``(num_tokens + extra_rows, 1, 512)`` FP8.
 
     ``extra_rows`` appends zero rows for kernels that map masked sparse indices
-    to a valid zero landing pad. ``rope_out`` ``(num_tokens + extra_rows, 64)``
-    BF16, if given, also receives each row's rope tail as stored, in the same pass.
+    to a valid zero landing pad.
     """
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
@@ -219,28 +236,17 @@ def gather_dequant_requant_fp8_paged_dsv4(
         assert out.dtype == fp8_dtype
         if extra_rows:
             out[num_tokens:].zero_()
-    if rope_out is not None:
-        assert rope_out.shape == (total_rows, DIM_ROPE), rope_out.shape
-        assert rope_out.dtype == torch.bfloat16 and rope_out.stride(1) == 1
-        if extra_rows:
-            rope_out[num_tokens:].zero_()
 
     if num_tokens == 0:
         return out
 
-    tokens_per_prog = 8
-    _gather_dequant_requant_fp8_paged_kernel[
-        (triton.cdiv(num_tokens, tokens_per_prog),)
-    ](
+    _gather_dequant_requant_fp8_paged_kernel[(num_tokens,)](
         out,
-        rope_out if rope_out is not None else out,
         buf_fp8,
         buf_bf16,
         buf_uint8,
         page_table_1_flattened,
         out.stride(0),
-        rope_out.stride(0) if rope_out is not None else 0,
-        num_tokens,
         BYTES_PER_PAGE=bytes_per_page,
         PAGE_SIZE=page_size,
         DIM_NOPE=DIM_NOPE,
@@ -250,9 +256,6 @@ def gather_dequant_requant_fp8_paged_dsv4(
         NOPE_ROPE_BYTES=NOPE_ROPE_BYTES,
         PADDED_SCALE_PER_TOKEN=PADDED_SCALE_PER_TOKEN,
         S_OFFSET_BYTES=s_offset_bytes,
-        TOKENS_PER_PROG=tokens_per_prog,
-        WRITE_ROPE=rope_out is not None,
-        num_warps=4,
     )
     return out
 
@@ -306,7 +309,14 @@ def _dequantize_k_cache_paged_kernel(
         + tiles[None, :, None] * TILE_SIZE
         + inner[None, None, :]
     )
-    fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        fp8_vals = e4m3_from_byte(
+            tl.load(buf_uint8_ptr + fp8_off, mask=tile_mask, other=0)
+        )
+    else:
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(
+            tl.float32
+        )
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
         mask=tmask[:, None],
@@ -393,9 +403,18 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
 
     offs = tl.arange(0, DATA_BYTES)
     mask = token_mask[:, None]
-    vals = tl.load(
-        buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
-    ).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        vals = e4m3_from_byte(
+            tl.load(
+                buf_uint8_ptr + token_data_base[:, None] + offs[None, :],
+                mask=mask,
+                other=0,
+            )
+        )
+    else:
+        vals = tl.load(
+            buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
+        ).to(tl.float32)
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + (offs // TILE_SIZE)[None, :],
         mask=mask,
@@ -448,10 +467,11 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
         buf_uint8_ptr + token_data_base[:, None] + boffs[None, :], mask=mask, other=0
     )
     # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
-    scale = tl.load(
-        buf_fp8_ptr + token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :],
-        mask=mask,
-    ).to(tl.float32)
+    scale_off = token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :]
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        scale = e4m3_from_byte(tl.load(buf_uint8_ptr + scale_off, mask=mask, other=0))
+    else:
+        scale = tl.load(buf_fp8_ptr + scale_off, mask=mask).to(tl.float32)
     lo = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed & 0xF) * scale, IS_HIP)
     hi = _v41_dequant_to_bf16(_e2m1_code_to_fp32(packed >> 4) * scale, IS_HIP)
     cols = tl.arange(0, 2 * DATA_BYTES)
@@ -465,14 +485,11 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
 @triton.jit
 def _gather_dequant_requant_fp8_paged_kernel(
     output_ptr,
-    rope_output_ptr,
     buf_fp8_ptr,
     buf_bf16_ptr,
     buf_uint8_ptr,
     page_table_ptr,
     output_stride_0,
-    rope_output_stride_0,
-    num_tokens,
     BYTES_PER_PAGE: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
     DIM_NOPE: tl.constexpr,
@@ -482,16 +499,9 @@ def _gather_dequant_requant_fp8_paged_kernel(
     NOPE_ROPE_BYTES: tl.constexpr,
     PADDED_SCALE_PER_TOKEN: tl.constexpr,
     S_OFFSET_BYTES: tl.constexpr,
-    TOKENS_PER_PROG: tl.constexpr,
-    WRITE_ROPE: tl.constexpr,
 ):
-    # Same TOKENS_PER_PROG grid as _dequantize_k_cache_paged_kernel: one token per
-    # program ran this pass at ~0.7 TB/s. Elementwise, so no output bit changes.
-    token_ids = tl.program_id(0).to(tl.int64) * TOKENS_PER_PROG + tl.arange(
-        0, TOKENS_PER_PROG
-    ).to(tl.int64)
-    tmask = token_ids < num_tokens
-    loc = tl.load(page_table_ptr + token_ids, mask=tmask, other=0).to(tl.int64)
+    token_id = tl.program_id(0)
+    loc = tl.load(page_table_ptr + token_id).to(tl.int64)
     page_idx = loc // PAGE_SIZE
     in_page = loc % PAGE_SIZE
     page_byte_base = page_idx * BYTES_PER_PAGE
@@ -499,47 +509,26 @@ def _gather_dequant_requant_fp8_paged_kernel(
     token_scale_base = (
         page_byte_base + S_OFFSET_BYTES + in_page * PADDED_SCALE_PER_TOKEN
     )
-    out_row_base = token_ids * output_stride_0
+    out_row_base = token_id * output_stride_0
 
-    tiles = tl.arange(0, PADDED_SCALE_PER_TOKEN)
-    inner = tl.arange(0, TILE_SIZE)
-    tile_mask = tmask[:, None, None] & (tiles < NUM_SCALE_TILES)[None, :, None]
-    fp8_off = (
-        token_data_base[:, None, None]
-        + tiles[None, :, None] * TILE_SIZE
-        + inner[None, None, :]
-    )
-    fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(tl.float32)
-    scale_u8 = tl.load(
-        buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
-        mask=tmask[:, None],
-        other=0,
-    ).to(tl.int32)
-    scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
-    out_off = (
-        out_row_base[:, None, None]
-        + tiles[None, :, None] * TILE_SIZE
-        + inner[None, None, :]
-    )
-    tl.store(
-        output_ptr + out_off,
-        (fp8_vals * scale_pow2[:, :, None]).to(output_ptr.dtype.element_ty),
-        mask=tile_mask,
-    )
+    nope_offs = tl.arange(0, TILE_SIZE)
+    for tile_id in tl.static_range(NUM_SCALE_TILES):
+        fp8_off = token_data_base + tile_id * TILE_SIZE + nope_offs
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off).to(tl.float32)
+
+        scale_u8 = tl.load(buf_uint8_ptr + token_scale_base + tile_id).to(tl.int32)
+        scale_pow2 = tl.exp2((scale_u8 - 127).to(tl.float32))
+
+        out_off = out_row_base + tile_id * TILE_SIZE + nope_offs
+        tl.store(
+            output_ptr + out_off,
+            (fp8_vals * scale_pow2).to(output_ptr.dtype.element_ty),
+        )
 
     rope_offs = tl.arange(0, DIM_ROPE)
-    bf16_off = (token_data_base[:, None] + DIM_NOPE) // 2 + rope_offs[None, :]
-    rope_data = tl.load(buf_bf16_ptr + bf16_off, mask=tmask[:, None], other=0.0)
+    bf16_off = (token_data_base + DIM_NOPE) // 2 + rope_offs
+    rope_data = tl.load(buf_bf16_ptr + bf16_off)
     tl.store(
-        output_ptr + out_row_base[:, None] + DIM_NOPE + rope_offs[None, :],
+        output_ptr + out_row_base + DIM_NOPE + rope_offs,
         rope_data.to(output_ptr.dtype.element_ty),
-        mask=tmask[:, None],
     )
-    if WRITE_ROPE:
-        tl.store(
-            rope_output_ptr
-            + token_ids[:, None] * rope_output_stride_0
-            + rope_offs[None, :],
-            rope_data,
-            mask=tmask[:, None],
-        )

@@ -15,7 +15,6 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
-from functools import lru_cache, partial
 from typing import Iterable, Optional, Set, Tuple, Union
 
 import torch
@@ -25,12 +24,7 @@ from safetensors.torch import load_file
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm as RMSNormGated
-from sglang.kernels.ops.attention.fla.layernorm_gated import (
-    _layer_norm_fwd,
-    quant_heads_num_warps,
-    rms_norm_gated_fp8,
-    rms_norm_gated_fp8_supported,
-)
+from sglang.kernels.ops.attention.fla.layernorm_gated import _layer_norm_fwd
 from sglang.kernels.ops.attention.triton_gdn_fused_proj import (
     fused_qkvzba_split_reshape_cat_contiguous,
     qwen3_5_gdn_prefill_projection_views,
@@ -79,7 +73,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     Fp8Input,
     NormQuantReadout,
 )
-from sglang.srt.layers.layernorm import GemmaRMSNorm, gemma_rms_norm_uses_rocm_triton
+from sglang.srt.layers.layernorm import GemmaRMSNorm
 
 # Layers - Linear
 from sglang.srt.layers.linear import (
@@ -131,6 +125,7 @@ from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
     sharded_weight_loader,
 )
 from sglang.srt.models.qwen2_moe import (
@@ -178,21 +173,9 @@ _QWEN3_5_ROCM_PACKED_MODEL_TYPES = ("qwen3_5_text", "qwen3_5_moe_text")
 _QWEN3_5_ROCM_PACKED_FP8_MODEL_TYPES = _QWEN3_5_ROCM_PACKED_MODEL_TYPES + (
     "qwen4_exp_text",
 )
-# Row caps of the ROCm packed in_proj GEMM, measured on MI355X. MXFP4 goes up to
-# 256 rows only under CUDA-graph capture; eager extends keep 64 so short
-# prefills do not JIT extra quant/GEMM variants.
-_ROCM_PACKED_IN_PROJ_MAX_M = 64
-_ROCM_PACKED_MXFP4_IN_PROJ_GRAPH_MAX_M = 256
-# Past those caps the packed MXFP4 GEMM still wins once the input norm has
-# quantized for it (it also replaces in_proj_ba's quant + Triton GEMM and the
-# bf16 norm output), but only on tuned AITER rows for its shape: at prefill
-# sizes AITER's default kernel for it is up to 2.5x slower than a tuned tile.
-# Rows at these getPaddedM buckets cover every batch size above 256.
-_ROCM_PACKED_MXFP4_IN_PROJ_TUNED_M = (512, 1024, 2048, 4096, 8192)
 _is_xpu = is_xpu()
 _use_aiter = use_aiter()
 if _use_aiter:
-    from aiter import dtypes as aiter_dtypes
     from aiter.tuned_gemm import tgemm
 
     from sglang.kernels.ops.gemm.bf16_tiled_small_m_gemm import (
@@ -203,7 +186,6 @@ if _use_aiter:
         smallm_fp8_gemm_config,
         smallm_fp8_gemm_enabled,
     )
-    from sglang.kernels.ops.quantization.fp8_kernel import per_token_group_quant_fp8
 _hip_use_alt_stream = get_bool_env_var("SGLANG_ALT_STREAM") and _is_hip
 _gdn_use_alt_stream = _is_cuda or (
     get_bool_env_var("SGLANG_GDN_QKVZ_BA_ALT_STREAM", "False") and _hip_use_alt_stream
@@ -219,8 +201,6 @@ _gdn_online_mxfp4 = (
     if envs.SGLANG_ROCM_GDN_ONLINE_MXFP4.get() and _use_aiter and _is_gfx95
     else ()
 )
-# GDN prefill: one FP8 quant for in_proj_qkvz and in_proj_ba, the norm writing out_proj's FP8 input.
-_gdn_prefill_fp8_fused = envs.SGLANG_AMD_GDN_PREFILL_FUSED.get() and _use_aiter
 _is_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
@@ -293,18 +273,17 @@ def _qwen3_5_stage_facts(
 
 # Single-launch fused QK-GemmaRMSNorm + partial-RoPE + gate-deinterleave kernel,
 # the same Triton kernel the CUDA path uses. It replaces the aiter/HIP 2-kernel
-# prepare (fused_qk_gemma_rmsnorm_with_gate + rotary_emb). It is plain Triton and
-# handles mrope + partial rotary + the Gemma norm, so it is not gfx-specific.
-# Import it defensively on aiter: a ROCm Triton that cannot import it leaves the
-# name None, and _prepare_qkv_gate falls back to the 2-kernel path with no
-# regression. (aiter's fused_qk_norm_rope_gate_fp8_quant is NOT a fit: it takes
+# prepare (fused_qk_gemma_rmsnorm_with_gate + rotary_emb). Enabled on gfx950 only,
+# where it was measured; elsewhere the name stays None and _prepare_qkv_gate keeps
+# the 2-kernel path, as it does when a ROCm Triton cannot import the kernel.
+# (aiter's fused_qk_norm_rope_gate_fp8_quant is NOT a fit: it takes
 # 1-D positions only -> no mrope, and always emits an FP8 prefill suffix.)
 fused_qk_gemma_rmsnorm_rope_gate = None
 if _is_cuda:
     from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
         fused_qk_gemma_rmsnorm_rope_gate,
     )
-elif _use_aiter:
+elif _use_aiter and _is_gfx95:
     try:
         from sglang.kernels.ops.attention.fused_qk_rmsnorm_rope_gate import (
             fused_qk_gemma_rmsnorm_rope_gate,
@@ -341,12 +320,6 @@ if _is_npu:
     )
 
 
-# A producer quantizes for its linear when the forward has at most this many tokens, whatever its mode.
-_FP8_TUPLE_MAX_TOKENS = 256
-# _forward_input_proj's packed in_proj_qkvz + in_proj_ba GEMM serves up to this many tokens on aiter.
-_PACKED_IN_PROJ_MAX_TOKENS = 64
-
-
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     quant_method = getattr(linear, "quant_method", None)
     return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
@@ -355,200 +328,19 @@ def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     )
 
 
-def _fp8_pair_linear(linear: nn.Module, dtype: torch.dtype) -> bool:
-    """Whether ``linear`` takes a per-token FP8 (q, scale) pair: the one apply_fp8_linear's own per-token quant of
-    a ``dtype`` input gives it."""
+def _fp8_tuple_input(linear: nn.Module, num_tokens: int) -> bool:
+    """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair for the gfx950 small-M FP8 GEMM."""
     scheme = getattr(linear, "scheme", None)
     return (
         _use_aiter
-        # gfx950: the producers quantize to e4m3fn and the launch shapes are checked there
-        and _is_gfx95
-        # the GEMM returns BF16
-        and dtype == torch.bfloat16
+        and num_tokens > 0
         and type(scheme).__name__ == "QuarkW8A8Fp8"
         and scheme.per_token
         and scheme.weight_qscheme == "per_channel"
-        # None: an output width the GEMM cannot take, served dequantized
-        and linear.weight_scale is not None
-        and not torch.compiler.is_compiling()
-        and not get_forward().sp_active
-    )
-
-
-def _fp8_tuple_input(linear: nn.Module, num_tokens: int, dtype: torch.dtype) -> bool:
-    """Whether the producer hands ``linear`` a per-token FP8 (q, scale) pair, for at most
-    ``_FP8_TUPLE_MAX_TOKENS`` tokens."""
-    return 0 < num_tokens <= _FP8_TUPLE_MAX_TOKENS and _fp8_pair_linear(linear, dtype)
-
-
-def _smallm_fp8_gemm_takes(linear: nn.Module, num_tokens: int) -> bool:
-    return (
-        smallm_fp8_gemm_enabled()
         and smallm_fp8_gemm_config(num_tokens, *linear.weight.shape[::-1]) is not None
-    )
-
-
-def _is_mxfp4_input(hidden_states) -> bool:
-    """Whether ``hidden_states`` is a prequantized (fp4x2, E8M0) pair from
-    _GemmaRMSNormMXFP4Quant."""
-    return (
-        _use_aiter
-        and isinstance(hidden_states, tuple)
-        and len(hidden_states) == 2
-        and hidden_states[0].dtype == aiter_dtypes.fp4x2
-    )
-
-
-def _mxfp4_asm_input(linear: nn.Module, num_tokens: int) -> bool:
-    """Whether ``linear`` takes a prequantized (fp4x2, shuffled E8M0) input for
-    this batch: it runs the AITER ASM FP4 GEMM, which reads that pair as is."""
-    return (
-        num_tokens > 0
-        and getattr(linear, "use_aiter_asm_fp4_gemm", False)
         and not torch.compiler.is_compiling()
         and not get_forward().sp_active
-        and not is_dp_attention_enabled()
-    )
-
-
-def _aiter_a4w4_tuned(ms, n: int, k: int) -> bool:
-    """Whether AITER's a4w4 tuned configs have a row for an M x N x K GEMM at
-    every M in ms (looked up as gemm_a4w4 does, incl. its M padding)."""
-    from aiter.ops.gemm_op_a4w4 import get_GEMM_config
-
-    return all(get_GEMM_config(m, n, k) is not None for m in ms)
-
-
-def _output_gate_mxfp4_quant(
-    o_proj: nn.Module, attn_output_gate: bool, num_heads: int, head_dim: int
-):
-    """The output gate that hands ``o_proj`` its MXFP4 input, or None.
-
-    On ROCm/AITER gfx95 with a Quark W4A4 MXFP4 o_proj, one Triton kernel
-    computes sigmoid(gate) * attn_output and quantizes it to fp4x2 with
-    shuffled E8M0 scales, in place of fused_sigmoid_mul and the projection's
-    per_1x32_f4_quant, bit for bit. Whether a batch takes it is decided by
-    _mxfp4_asm_input, since the ASM GEMM is chosen after weight loading.
-    """
-    if not (
-        _use_aiter
-        and _is_gfx95
-        and attn_output_gate
-        and num_heads * head_dim % 256 == 0
-    ):
-        return None
-    from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-        QuarkW4A4MXFP4,
-        _AsmShuffledMxfp4Input,
-    )
-
-    if not isinstance(getattr(o_proj, "scheme", None), QuarkW4A4MXFP4):
-        return None
-    from sglang.kernels.ops.elementwise.elementwise import (
-        fused_sigmoid_mul_mxfp4_quant,
-    )
-
-    def gate_and_quant(attn_output: torch.Tensor, gate: torch.Tensor):
-        x_q, x_scales = fused_sigmoid_mul_mxfp4_quant(
-            attn_output, gate.view(attn_output.shape[0], num_heads, head_dim)
-        )
-        return _AsmShuffledMxfp4Input(
-            (x_q.view(aiter_dtypes.fp4x2), x_scales.view(aiter_dtypes.fp8_e8m0))
-        )
-
-    _log_output_gate_mxfp4_quant_fusion()
-    return gate_and_quant
-
-
-@lru_cache(maxsize=1)
-def _log_output_gate_mxfp4_quant_fusion() -> None:
-    logger.info("Enabled fused output gate + MXFP4-quant for o_proj input.")
-
-
-class _GemmaRMSNormMXFP4Quant(GemmaRMSNorm):
-    """Gemma RMSNorm that also quantizes its output for the MXFP4 projection
-    it feeds. One Triton kernel adds the residual, normalizes and writes fp4x2
-    with shuffled E8M0 scales, the input layout of the AITER ASM FP4 GEMM, in
-    place of the add+norm kernel and the projection's per_1x32_f4_quant, bit
-    for bit (it is the ROCm Gemma norm kernel with a quant epilogue).
-    ``consumes_mxfp4(num_tokens)`` says whether the projection takes the pair
-    for a batch; otherwise, and without a residual (the first layer), the
-    bf16 norm runs."""
-
-    def __init__(self, hidden_size: int, eps: float, consumes_mxfp4) -> None:
-        super().__init__(hidden_size, eps=eps)
-        from sglang.kernels.ops.layernorm.minimax_m3_rmsnorm import (
-            gemma_fused_add_rmsnorm_mxfp4_quant,
-        )
-        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-            _AsmShuffledMxfp4Input,
-        )
-
-        self._norm_quant = gemma_fused_add_rmsnorm_mxfp4_quant
-        self._asm_input = _AsmShuffledMxfp4Input
-        self._consumes_mxfp4 = consumes_mxfp4
-
-    def forward_hip(
-        self,
-        x: torch.Tensor,
-        residual: Optional[torch.Tensor] = None,
-        post_residual_addition: Optional[torch.Tensor] = None,
-    ):
-        if (
-            residual is not None
-            and post_residual_addition is None
-            and x.dim() == 2
-            and x.dtype == residual.dtype == self.weight.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and residual.is_contiguous()
-            and self._consumes_mxfp4(x.shape[0])
-        ):
-            # Scale rows come padded to the 256-row tiles the ASM GEMM reads.
-            x_q, x_scales, residual_out = self._norm_quant(
-                x, residual, self.weight.data, self.variance_epsilon
-            )
-            x_q = x_q.view(aiter_dtypes.fp4x2)
-            x_scales = x_scales.view(aiter_dtypes.fp8_e8m0)
-            return self._asm_input((x_q, x_scales)), residual_out
-        return super().forward_hip(x, residual, post_residual_addition)
-
-
-def _gemma_rms_norm_for(
-    config: Qwen3_5TextConfig, consumer: Optional[nn.Module], consumes_mxfp4
-) -> GemmaRMSNorm:
-    """The Gemma RMSNorm in front of ``consumer``. On ROCm/AITER gfx95 with a
-    Quark W4A4 MXFP4 consumer it can hand the consumer its quantized input
-    (_GemmaRMSNormMXFP4Quant); whether it does is decided per batch by
-    ``consumes_mxfp4``, since the ASM GEMM is chosen after weight loading."""
-    hidden_size, eps = config.hidden_size, config.rms_norm_eps
-    if (
-        not (_use_aiter and _is_gfx95)
-        # The producer is the ROCm Triton Gemma norm (the bf16 path it
-        # replaces) with a quant epilogue, validated up to hidden size 8192;
-        # the ASM GEMM reads K in multiples of 256.
-        or not gemma_rms_norm_uses_rocm_triton()
-        or hidden_size > 8192
-        or hidden_size % 256 != 0
-    ):
-        return GemmaRMSNorm(hidden_size, eps=eps)
-    from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-        QuarkW4A4MXFP4,
-    )
-
-    if not isinstance(getattr(consumer, "scheme", None), QuarkW4A4MXFP4):
-        return GemmaRMSNorm(hidden_size, eps=eps)
-    try:
-        norm = _GemmaRMSNormMXFP4Quant(hidden_size, eps, consumes_mxfp4)
-    except ImportError:
-        return GemmaRMSNorm(hidden_size, eps=eps)
-    _log_norm_mxfp4_quant_fusion()
-    return norm
-
-
-@lru_cache(maxsize=1)
-def _log_norm_mxfp4_quant_fusion() -> None:
-    logger.info(
-        "Enabled fused Gemma add+RMSNorm+MXFP4-quant for MXFP4 projection inputs."
+        and smallm_fp8_gemm_enabled()
     )
 
 
@@ -561,10 +353,6 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
             return (hs_fp8, hs_scale)
         return hs_bf16
     if len(hidden_states) == 2 and _linear_accepts_fp8_tuple(linear):
-        return hidden_states
-    if _is_mxfp4_input(hidden_states) and getattr(
-        linear, "use_aiter_asm_fp4_gemm", False
-    ):
         return hidden_states
     raise TypeError(
         f"{linear.__class__.__name__} cannot consume fused AR quant tuple input"
@@ -655,8 +443,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         self._fused_in_proj_qkvz_width = 0
         self._fused_in_proj_ba_width = 0
         self._fused_in_proj_scale: Optional[torch.Tensor] = None
-        self._fused_in_proj_mxfp4 = False
-        self._fused_in_proj_mxfp4_any_m = False
         self._fused_in_proj_sources = None
         self._derived_weight_cache_error = None
         self._fused_input_proj_cpu_enabled = LazyValue(
@@ -753,7 +539,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             prefix=add_prefix("out_proj", prefix),
         )
 
-        if _gdn_online_mxfp4 and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        # A BF16 checkpoint keeps BF16 projections: RL weight sync reloads them
+        # and compares log-probs with a BF16 trainer.
+        if (
+            _gdn_online_mxfp4
+            and quant_config is not None
+            and config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES
+        ):
             from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
                 AiterMxfp4OnlineLinearMethod,
             )
@@ -767,9 +559,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     and proj.weight.dtype == torch.bfloat16
                     and all(d % 256 == 0 for d in proj.weight.shape)
                 ):
-                    proj.quant_method = AiterMxfp4OnlineLinearMethod(
-                        envs.SGLANG_ROCM_GDN_ONLINE_MXFP4_HADAMARD.get()
-                    )
+                    proj.quant_method = AiterMxfp4OnlineLinearMethod()
 
     @staticmethod
     def _override_weight_loader(param, loader):
@@ -967,7 +757,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         return query, key, value, z, b, a
 
     def finalize_fused_in_proj(self) -> None:
-        """Prepare one BF16, FP8 or MXFP4 GEMM for both input projections.
+        """Prepare one BF16 or FP8 GEMM for both input projections.
 
         BF16 parameters alias the packed rows. FP8 keeps the original layouts
         for the separate path and publishes its derived-cache update constraint.
@@ -986,9 +776,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         if _use_aiter and not get_bool_env_var("SGLANG_QWEN35_PACKED_IN_PROJ", "True"):
             return
         qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
-        if _use_aiter and (
-            self._finalize_fused_fp8_in_proj() or self._finalize_fused_mxfp4_in_proj()
-        ):
+        if _use_aiter and self._finalize_fused_fp8_in_proj():
             return
         if not (
             isinstance(qkvz.quant_method, UnquantizedLinearMethod)
@@ -1074,86 +862,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         return True
 
-    def _finalize_fused_mxfp4_in_proj(self) -> bool:
-        """Pack Quark MXFP4 projections for one AITER ASM FP4 GEMM.
-
-        in_proj_qkvz runs the ASM GEMM; in_proj_ba is too narrow for it
-        (N <= 128) and keeps its raw layout for the Triton GEMM, so the packed
-        GEMM gets a shuffled, zero-padded copy of its rows. in_proj_qkvz
-        aliases the packed rows.
-        """
-        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-            QuarkW4A4MXFP4,
-            pack_asm_fp4_weight_tail,
-        )
-
-        qkvz, ba = self.in_proj_qkvz, self.in_proj_ba
-        if not (
-            all(
-                type(getattr(proj, "scheme", None)) is QuarkW4A4MXFP4
-                and not getattr(proj, "dequantized_bf16", False)
-                and proj.bias is None
-                and proj.weight.is_cuda
-                for proj in (qkvz, ba)
-            )
-            and getattr(qkvz, "use_aiter_asm_fp4_gemm", False)
-            and not getattr(ba, "use_aiter_asm_fp4_gemm", False)
-        ):
-            return False
-        # Same uniform derived-cache constraint as the FP8 packer.
-        if get_parallel().pp_size != 1:
-            return False
-        packed = pack_asm_fp4_weight_tail(
-            qkvz.weight.data,
-            qkvz.weight_scale.data,
-            ba.weight.data,
-            ba.weight_scale.data,
-        )
-        if packed is None:
-            return False
-        weight, scale = packed
-        qkvz_width, ba_width = qkvz.weight.shape[0], ba.weight.shape[0]
-        qkvz.weight.data = weight[:qkvz_width]
-        qkvz.weight_scale.data = scale[:qkvz_width]
-        self._fused_in_proj_weight = weight
-        self._fused_in_proj_scale = scale
-        self._fused_in_proj_mxfp4 = True
-        self._fused_in_proj_mxfp4_any_m = _aiter_a4w4_tuned(
-            _ROCM_PACKED_MXFP4_IN_PROJ_TUNED_M, weight.shape[0], 2 * weight.shape[1]
-        )
-        self._fused_in_proj_qkvz_width = qkvz_width
-        self._fused_in_proj_ba_width = ba_width
-        self._fused_in_proj_sources = tuple(
-            (value, value.data_ptr(), None if value.is_inference() else value._version)
-            for proj in (qkvz, ba)
-            for value in (proj.weight, proj.weight_scale)
-        )
-        self._derived_weight_cache_error = (
-            "Online weight updates are not supported with packed MXFP4 GDN input "
-            "projections: captured graphs retain a packed copy of in_proj_ba. "
-            "Restart with SGLANG_QWEN35_PACKED_IN_PROJ=0 before updating weights."
-        )
-        return True
-
-    def _packed_mxfp4_in_proj(self, x_q: torch.Tensor, x_scales: torch.Tensor):
-        """The packed MXFP4 GEMM on an fp4x2 input with ASM-layout scales."""
-        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-            gemm_a4w4,
-        )
-
-        fused_out = gemm_a4w4(
-            x_q,
-            self._fused_in_proj_weight,
-            x_scales,
-            self._fused_in_proj_scale,
-            torch.empty(0, dtype=self.in_proj_qkvz.scheme.out_dtype, device=x_q.device),
-        )
-        split = self._fused_in_proj_qkvz_width
-        return (
-            fused_out[:, :split],
-            fused_out[:, split : split + self._fused_in_proj_ba_width],
-        )
-
     def _fused_fp8_in_proj_sources_valid(self) -> bool:
         current = tuple(
             value
@@ -1169,31 +877,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
         )
 
-    def _packed_mxfp4_in_proj_applies(self, num_tokens: int) -> bool:
-        """Whether this batch runs the packed MXFP4 in_proj GEMM below, so the
-        input norm can hand it a prequantized input (_GemmaRMSNormMXFP4Quant)."""
-        max_m = (
-            _ROCM_PACKED_MXFP4_IN_PROJ_GRAPH_MAX_M
-            if get_is_capture_mode()
-            else _ROCM_PACKED_IN_PROJ_MAX_M
-        )
-        return (
-            _use_aiter
-            and self._fused_in_proj_weight is not None
-            and self._fused_in_proj_mxfp4
-            and 0 < num_tokens
-            and (num_tokens <= max_m or self._fused_in_proj_mxfp4_any_m)
-            and not torch.compiler.is_compiling()
-            and not get_forward().sp_active
-            and not is_dp_attention_enabled()
-            and self._fused_fp8_in_proj_sources_valid()
-        )
-
     def _forward_input_proj(self, hidden_states: torch.Tensor):
-        if _is_mxfp4_input(hidden_states):
-            # The input norm quantized for the packed GEMM, as
-            # _packed_mxfp4_in_proj_applies decided for this batch.
-            return self._packed_mxfp4_in_proj(*hidden_states)
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
@@ -1201,25 +885,12 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # decode/verify-sized batches, so larger batches keep the separate
             # projections below.
             x = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
-            max_m = (
-                _ROCM_PACKED_MXFP4_IN_PROJ_GRAPH_MAX_M
-                if self._fused_in_proj_mxfp4 and get_is_capture_mode()
-                else _ROCM_PACKED_IN_PROJ_MAX_M
-            )
             if (
                 x.dtype == torch.bfloat16
-                and 0 < x.shape[0] <= max_m
+                and 0 < x.shape[0] <= 64
                 and not torch.compiler.is_compiling()
             ):
-                if self._fused_in_proj_mxfp4:
-                    if self._fused_fp8_in_proj_sources_valid():
-                        from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4 import (
-                            per_1x32_f4_quant,
-                        )
-
-                        # Shuffled, 256-row-padded scales: the packed GEMM's layout.
-                        return self._packed_mxfp4_in_proj(*per_1x32_f4_quant(x))
-                elif self._fused_in_proj_scale is not None:
+                if self._fused_in_proj_scale is not None:
                     if self._fused_fp8_in_proj_sources_valid():
                         from sglang.srt.layers.quantization.fp8_utils import (
                             apply_fp8_linear,
@@ -1353,24 +1024,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         2. Core attention (custom op)
         3. Output projection
         """
-        if (
-            _gdn_prefill_fp8_fused
-            and forward_batch.logical_forward_mode.is_extend_without_speculative()
-            and isinstance(hidden_states, torch.Tensor)
-            and hidden_states.shape[0] > _PACKED_IN_PROJ_MAX_TOKENS
-            and _fp8_pair_linear(self.in_proj_qkvz, hidden_states.dtype)
-            and _fp8_pair_linear(self.in_proj_ba, hidden_states.dtype)
-        ):
-            # Both projections quantize this tensor per token, as this call does: quantize it once.
-            fp8 = per_token_group_quant_fp8(
-                hidden_states, group_size=hidden_states.shape[-1]
-            )
-            projected_states_qkvz, _ = self.in_proj_qkvz(fp8)
-            projected_states_ba, _ = self.in_proj_ba(fp8)
-        else:
-            projected_states_qkvz, projected_states_ba = self._forward_input_proj(
-                hidden_states
-            )
+        projected_states_qkvz, projected_states_ba = self._forward_input_proj(
+            hidden_states
+        )
 
         use_strided_prefill_z = False
         packed_verify = False
@@ -1465,29 +1121,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             core_attn_out = core_attn_out_pad
 
         nv = self.num_v_heads // self.attn_tp_size
-        if (
-            use_strided_prefill_z
-            and _gdn_prefill_fp8_fused
-            and _fp8_pair_linear(self.out_proj, z.dtype)
-            and rms_norm_gated_fp8_supported(
-                len(core_attn_out), nv, self.head_v_dim, z.device
-            )
-        ):
-            # self.norm, then out_proj's per-token quant, in one launch.
-            fp8 = rms_norm_gated_fp8(
-                core_attn_out, self.norm.weight, z, self.norm.eps, self.norm.activation
-            )
-            return self.out_proj(fp8)[0]
-        if (
-            not use_strided_prefill_z
-            and _fp8_tuple_input(self.out_proj, len(z) // nv, z.dtype)
-            # without a launch that rounds as the unfused one does, the norm and the quant stay two
-            # launches; the small-M GEMM's shapes keep the launch they always had
-            and (
-                quant_heads_num_warps(len(z), z.shape[-1], nv, z.device) is not None
-                or _smallm_fp8_gemm_takes(self.out_proj, len(z) // nv)
-            )
-        ):
+        if not use_strided_prefill_z and _fp8_tuple_input(self.out_proj, len(z) // nv):
             fp8, _, _ = _layer_norm_fwd(
                 core_attn_out,
                 self.norm.weight,
@@ -1558,6 +1192,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".linear_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1565,14 +1200,9 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid model type: {config.model_type}")
 
-        self.input_layernorm = _gemma_rms_norm_for(
-            config,
-            self.linear_attn.in_proj_qkvz,
-            self.linear_attn._packed_mxfp4_in_proj_applies,
-        )
-        gate_up_proj = getattr(self.mlp, "gate_up_proj", None)
-        self.post_attention_layernorm = _gemma_rms_norm_for(
-            config, gate_up_proj, partial(_mxfp4_asm_input, gate_up_proj)
+        self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
         )
         # GDN layers need both bf16 (for the small in_proj_ba gating
         # projection) and a quantized tuple only when in_proj_qkvz can consume
@@ -1746,9 +1376,6 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             parallel_group="attn_tp",
             prefix=add_prefix("o_proj", prefix),
         )
-        self.output_gate_mxfp4_quant = _output_gate_mxfp4_quant(
-            self.o_proj, self.attn_output_gate, self.num_heads, self.head_dim
-        )
 
         self.attn = RadixAttention(
             self.num_heads,
@@ -1780,6 +1407,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=add_prefix("mlp", prefix.replace(".self_attn", "")),
+                allow_mixed_precision=True,
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
@@ -1801,12 +1429,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         else:
             raise ValueError(f"Invalid model type: {config.model_type}")
 
-        self.input_layernorm = _gemma_rms_norm_for(
-            config, self.qkv_proj, partial(_mxfp4_asm_input, self.qkv_proj)
-        )
-        gate_up_proj = getattr(self.mlp, "gate_up_proj", None)
-        self.post_attention_layernorm = _gemma_rms_norm_for(
-            config, gate_up_proj, partial(_mxfp4_asm_input, gate_up_proj)
+        self.input_layernorm = GemmaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.post_attention_layernorm = GemmaRMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
         )
 
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
@@ -1899,13 +1524,13 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             self.rotary_emb.rotary_dim,
             has_gate=self.attn_output_gate,
             mrope_axis_map=(self.rotary_emb.axis_map if positions.dim() == 2 else None),
-            # fused_sigmoid_mul reads the gate heads in place from q_gate.
-            copy_gate=False,
         )
-        seq_len = qkv.shape[0]
+        # hidden_states may be an (fp8, scale) tuple on the fused AR quant path.
+        seq_len = q_out.shape[0]
         q = q_out.view(seq_len, -1)
         k = k_out.view(seq_len, -1)
-        return q, k, v, gate_out
+        gate = gate_out.view(seq_len, -1) if gate_out is not None else None
+        return q, k, v, gate
 
     def forward_prepare_native(self, positions, hidden_states):
         if _use_aiter and isinstance(hidden_states, tuple):
@@ -2020,10 +1645,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             _use_aiter
             and self.attn_output_gate
             and fused_qk_gemma_rmsnorm_rope_gate is not None
+            # RL on-policy forces the native RoPE to match the trainer bitwise.
+            and not self.rotary_emb._force_native
         ):
             # One fused Triton kernel (norm + partial RoPE + gate) in place of
-            # fused_qk_gemma_rmsnorm_with_gate + rotary_emb. Enabled on any aiter
-            # HIP GPU; the import leaves the name None where it is unsupported.
+            # fused_qk_gemma_rmsnorm_with_gate + rotary_emb. gfx950 only; the
+            # import leaves the name None on other HIP GPUs.
             return self.forward_prepare_cuda_fused(
                 positions=positions,
                 hidden_states=hidden_states,
@@ -2062,12 +1689,8 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
-            if _fp8_tuple_input(self.o_proj, attn_output.shape[0], attn_output.dtype):
+            if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
-            elif self.output_gate_mxfp4_quant is not None and _mxfp4_asm_input(
-                self.o_proj, attn_output.shape[0]
-            ):
-                attn_output = self.output_gate_mxfp4_quant(attn_output, gate)
             elif not _is_npu:
                 attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
             else:
@@ -2137,6 +1760,10 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
+
+    @staticmethod
+    def is_unused_checkpoint_weight(name: str) -> bool:
+        return "rotary_emb.inv_freq" in name or "mtp" in name
 
     decoder_layer_types = ALL_DECODER_LAYER_TYPES
 
@@ -2315,27 +1942,22 @@ class Qwen3_5ForCausalLM(nn.Module):
         ):
             packed = 0
             mxfp4 = 0
-            hadamard = 0
             for module in self.modules():
                 if isinstance(module, Qwen3_5GatedDeltaNet):
-                    for name in _gdn_online_mxfp4:
-                        proj = getattr(module, name, None)
-                        mxfp4 += hasattr(proj, "mxfp4_preshuffle_tuned")
-                        hadamard += getattr(
-                            getattr(proj, "quant_method", None), "hadamard", False
-                        )
+                    mxfp4 += sum(
+                        hasattr(getattr(module, name, None), "mxfp4_preshuffle_tuned")
+                        for name in _gdn_online_mxfp4
+                    )
                     module.finalize_fused_in_proj()
                     packed += int(module._fused_in_proj_weight is not None)
             logger.info(
-                "Packed BF16/FP8/MXFP4 GDN input projection enabled for %d layers",
-                packed,
+                "Packed BF16/FP8 GDN input projection enabled for %d layers", packed
             )
             if _gdn_online_mxfp4:
                 logger.info(
-                    "Online MXFP4 GDN %s: %d projections, %d with Hadamard-32",
+                    "Online MXFP4 GDN %s: %d projections",
                     ",".join(_gdn_online_mxfp4),
                     mxfp4,
-                    hadamard,
                 )
 
     def set_dflash_layers_to_capture(self, layers_to_capture: list[int]):
@@ -2453,9 +2075,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2480,6 +2100,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                     continue
 
                 if "mlp.experts" in name:
+                    continue
+                # Mixed-precision dense MLPs keep separate checkpoint parameters.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -2623,31 +2246,22 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name:
                 continue
@@ -2717,6 +2331,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
@@ -2727,14 +2344,12 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all routed experts, excluding shared experts
@@ -2743,7 +2358,6 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight
@@ -2825,6 +2439,9 @@ class Qwen3_5MoeForCausalLM(Qwen3_5ForCausalLM):
 
 
 class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -2865,9 +2482,6 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 
     def should_apply_lora(self, module_name: str) -> bool:
         return module_name.startswith("model.layers.")
-
-    def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        self.model.prepare_before_cuda_graph_capture(model_runner)
 
     @property
     def start_layer(self) -> int:
@@ -2921,9 +2535,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         bare_backbone = False
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if name.startswith("language_model."):
                 # A bare Qwen3_5Model save, which has no LM head of its own.
@@ -2961,6 +2573,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     continue
 
                 if "visual" in name or "mlp.experts" in name:
+                    continue
+                # Keep weight/scale loader routing local to each unfused projection.
+                if weight_name in ("gate_proj", "up_proj") and name in params_dict:
                     continue
 
                 name = name.replace(weight_name, param_name)
@@ -3048,6 +2663,9 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
 class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
     """Qwen3.5 MoE Vision-Language Model."""
 
+    is_unused_checkpoint_weight = staticmethod(
+        Qwen3_5ForCausalLM.is_unused_checkpoint_weight
+    )
     packed_modules_mapping = Qwen3_5ForCausalLM.packed_modules_mapping
     hf_to_sglang_mapper = None
 
@@ -3195,31 +2813,22 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
             params_dict: dict,
             loaded_weight: torch.Tensor,
             shard_id: str,
-            num_experts: int,
         ):
             if name not in params_dict:
                 return False
-            param = params_dict[name]
-            weight_loader = param.weight_loader
-            # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-            for expert_id in range(num_experts):
-                curr_expert_weight = loaded_weight[expert_id]
-                weight_loader(
-                    param,
-                    curr_expert_weight,
-                    name,
-                    shard_id,
-                    expert_id,
-                )
+            FusedMoE.load_stacked_expert_weights(
+                param=params_dict[name],
+                loaded_weight=loaded_weight,
+                weight_name=name,
+                shard_id=shard_id,
+            )
             return True
 
         loaded_params: Set[str] = set()
         params_dict = dict(self.named_parameters(remove_duplicate=False))
 
         for name, loaded_weight in weights:
-            if "rotary_emb.inv_freq" in name:
-                continue
-            if "mtp" in name:
+            if self.is_unused_checkpoint_weight(name):
                 continue
             if "language_model" in name:
                 name = name.replace(r"model.language_model.", r"model.")
@@ -3305,6 +2914,9 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     # attempted to load as other weights later
                     is_expert_weight = True
                     name_mapped = name.replace(weight_name, param_name)
+                    resolved = resolve_expert_param_name(name_mapped, params_dict)
+                    if resolved is not None:
+                        name_mapped = resolved
                     if is_fused_expert:
                         # is_fused_expert is True, the checkpoint contains gate_up_proj and down_proj for each expert
                         if "experts.gate_up_proj" in name:
@@ -3316,14 +2928,12 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         elif "experts.down_proj" in name:
                             # experts.down_proj contains all 512 routed experts, excluding shared experts
@@ -3332,7 +2942,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                         elif self.enable_shared_expert_fusion:
                             # shared experts should be loaded to experts.w13_weight and experts.w2_weight

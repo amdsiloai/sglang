@@ -11,14 +11,17 @@ class LinearAttnKernelBase(ABC):
     """
 
     uses_state_checkpoints: bool = False
+    # target_verify() writes verify scratch at the rows it is given, whose rows
+    # may sit a whole request entry apart (request-unit verify scratch).
+    supports_request_scratch: bool = False
+    # Left as it is under request-unit verify scratch: the boot check neither
+    # refuses nor replaces it (its writes there are not yet handled).
+    request_scratch_out_of_scope: bool = False
     # extend() reads query_start_loc_i64, an int64 copy built once per forward.
     wants_int64_query_start_loc: bool = False
     supports_fused_chain_verify: bool = False
     # Opt in only when target-verify kernels honor non-unit token strides.
     supports_strided_target_verify_qkv: bool = False
-    # Opt in only for extend() kernels validated on the Q/K/V and g/beta that
-    # the fused Qwen3.8 GDN prefill prologue emits.
-    supports_fused_raw_qk_prefill: bool = False
 
     # True when extend() computes the gates itself, so the caller may pass
     # g/beta as None and skip the separate gating launch.

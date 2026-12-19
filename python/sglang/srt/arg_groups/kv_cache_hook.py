@@ -233,6 +233,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
+    if "fp4_e4m3_block16" in (
+        cfg.kv_cache_dtype,
+        cfg.speculative_draft_kv_cache_dtype,
+    ):
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        if not is_qwen_qsa(model_config_of(server_args).hf_config):
+            raise ValueError(
+                "--kv-cache-dtype=fp4_e4m3_block16 is only read by the compressed "
+                "QSA backend (Qwen4-Exp)."
+            )
+        return
+
     if cfg.kv_cache_dtype not in ("nvfp4", "fp4_mx_block16"):
         return
 
@@ -1056,27 +1069,6 @@ def handle_page_major_kv_layout(server_args: Any):
         }
     backends = set(attention_backends_of(resolved_view(server_args)))
     backends.discard(None)
-    if "aiter" in backends and not use_mla_backend(server_args):
-        assert envs.SGLANG_ENABLE_AITER_UNIFIED_MEMORY.get(), (
-            "AITER unified memory is experimental and disabled by default. "
-            "Set SGLANG_ENABLE_AITER_UNIFIED_MEMORY=1 to opt in."
-        )
-        assert not model_config.has_asymmetric_kv, (
-            "--enable-unified-memory with aiter requires equal K/V head dimensions."
-        )
-        assert cfg.dtype in ("auto", "bfloat16") and cfg.kv_cache_dtype in (
-            "auto",
-            "bf16",
-            "bfloat16",
-            "fp8_e4m3",
-            "fp8_e5m2",
-        ), (
-            "--enable-unified-memory with aiter requires BF16 queries and BF16 or native FP8 KV."
-        )
-        assert cfg.speculative_algorithm is None, (
-            "--enable-unified-memory with aiter does not support speculative decoding."
-        )
-        allowed_full.add("aiter")
     assert backends <= allowed_full, (
         "--enable-page-major-kv-layout: the resolved attention backends "
         f"{sorted(backends)} are not in the allowed set "
@@ -1088,8 +1080,8 @@ def handle_page_major_kv_layout(server_args: Any):
     # runner is configured (`draft_rows_refusal`), not here.
     # The Mamba/KDA state is stored in envelope-strided views; only
     # stride-audited kernels may read it (Stage 4 audit, per slot):
-    # - decode: triton; flashinfer (recurrent_kda compiles the state slot
-    #   stride as a free int64); helion (specializes KDA state strides 0-3
+    # - decode: triton; flashinfer (KDA's recurrent_kda uses 32-bit slot
+    #   offsets, so KDAAttnBackend rejects a pool past 2**31 elements); helion (specializes KDA state strides 0-3
     #   and rejects a non-unit innermost stride); cutedsl (KDA fused sigmoid-
     #   gating update is stride-safe) on KDA-hybrid models only.
     # - prefill: triton; flashinfer (GDN gathers/scatters contiguous state);
@@ -1143,10 +1135,10 @@ def validate_prefill_only_disable_kv_cache_args(server_args: Any):
             "Other prefill-only workloads may be supported in a future change once "
             "their attention paths stop reading or writing the paged KV cache."
         )
-    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16"):
+    if cfg.kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         raise ValueError(
             "--prefill-only-disable-kv-cache does not currently support "
-            "--kv-cache-dtype=nvfp4 or --kv-cache-dtype=fp4_mx_block16 because "
+            f"--kv-cache-dtype={cfg.kv_cache_dtype} because "
             "the FP4 pool uses a separate allocation path."
         )
     if cfg.kv_cache_dtype == "mxfp8":
