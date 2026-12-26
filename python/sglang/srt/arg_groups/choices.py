@@ -183,6 +183,7 @@ DETERMINISTIC_ATTENTION_BACKEND_CHOICES = [
     "fa4",
     "flashinfer",
     "intel_xpu",
+    "sparse_mqa",
     "triton",
 ]
 
@@ -213,6 +214,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_cutlass",
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
+    "flashinfer_batch_invariant",
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
     "cutlass",
@@ -223,7 +225,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "lora_cutedsl",
     "lora_triton",
     "lora_marlin",
-    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops), FP8 MoE on Hopper (SM90) only
+    "hpc_ops",  # HPC-Ops (https://github.com/Tencent/hpc-ops): SM90 FP8, SM120 W8A8/W4A8
     "gluon",
     "megamoe",
     "intel_xpu",
@@ -237,6 +239,7 @@ MXFP8_MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_prims_ts",
     "flashinfer_trtllm",
     "flashinfer_trtllm_routed",
+    "hpc_ops",
 ]
 
 FP8_GEMM_RUNNER_BACKEND_CHOICES = [

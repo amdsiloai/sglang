@@ -10,13 +10,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 5 DSA lightning indexer (NoPE): multi-head FP8 index queries with
-per-token head weights against one FP8 index key per token.
+"""Mistral 5 NoPE DSA indexer: multi-head E4M3 queries against one E4M3 key per token.
 
-score(t, s) = sum_h w[t, h] * relu(q[t, h] . k[s]), with q and k quantized to
-OCP E4M3 with power-of-two scales per 128 values; the query scale and
-(head_dim * n_heads)^-0.5 fold into w. The sparse MQA attention backend
-caches the keys and scores them with DeepGEMM on CUDA or AITER on gfx950.
+Computes ``score(t, s) = sum_h w[t, h] * relu(q[t, h] . k[s])`` with block-128
+power-of-two scales and query scale + ``(head_dim * n_heads)^-0.5`` folded into ``w``.
 """
 
 from __future__ import annotations
@@ -24,13 +21,19 @@ from __future__ import annotations
 from typing import Optional
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.kernels.ops.gemm.tiny_gemm import can_use_tiny_gemm, tiny_gemm_bf16
+from sglang.srt.layers.attention.graph_variants import DSA_DENSE
+from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization import QuantizationConfig
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.model_executor.runner_utils.capture_mode import (
+    get_capture_attention_variant,
+)
 
 # DeepGEMM's MQA-logits kernels take 32 or 64 query heads.
 _DEEP_GEMM_HEADS = (32, 64)
@@ -55,7 +58,7 @@ class MistralLarge5Indexer(nn.Module):
         self.padded_heads = next(h for h in _DEEP_GEMM_HEADS if h >= self.n_heads)
         self.weights_scale = self.head_dim**-0.5 * self.n_heads**-0.5
         eps = config.index_norm_eps
-        self.q_input_norm = nn.LayerNorm(hidden, eps=eps)
+        self.q_input_norm = LayerNorm(hidden, eps=eps)
         self.wq_b = ReplicatedLinear(
             hidden,
             self.n_heads * self.head_dim,
@@ -63,48 +66,51 @@ class MistralLarge5Indexer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("wq_b", prefix),
         )
-        self.wk = ReplicatedLinear(
+        # Both projections are unquantized. Pad the head weights to keep
+        # the combined GEMM aligned to 32 output channels.
+        self.wk_weights = ReplicatedLinear(
             hidden,
-            self.head_dim,
+            self.head_dim + self.padded_heads,
             bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("wk", prefix),
+            prefix=add_prefix("wk_weights", prefix),
         )
-        self.weights_proj = ReplicatedLinear(
-            hidden,
-            self.n_heads,
-            bias=False,
-            quant_config=quant_config,
-            prefix=add_prefix("weights_proj", prefix),
+        self.tiny_kw = torch.cuda.is_available() and can_use_tiny_gemm(
+            self.head_dim + self.padded_heads, hidden
         )
         self.k_norm = nn.LayerNorm(self.head_dim, eps=eps)
 
-    def forward(self, hidden_states: torch.Tensor) -> dict[str, torch.Tensor]:
-        """The sparse MQA backend's index inputs: E4M3 queries [T, padded_heads, 128],
-        FP32 head weights [T, padded_heads] and BF16 keys [T, 128]."""
-        from sglang.kernels.ops.quantization.act_quant_triton import act_quant
+    def forward(
+        self, hidden_states: torch.Tensor
+    ) -> dict[str, torch.Tensor | nn.LayerNorm | None]:
+        from sglang.kernels.ops.attention.dsa.sparse_mqa_indexer import (
+            quantize_sparse_mqa_queries,
+        )
 
         num_tokens = hidden_states.shape[0]
-        q, _ = self.wq_b(self.q_input_norm(hidden_states))
-        k, _ = self.wk(hidden_states)
-        k = self.k_norm(k)
-        weights, _ = self.weights_proj(hidden_states)
-        q = q.view(num_tokens, self.n_heads, self.head_dim)
-        if num_tokens == 0:
-            q_fp8 = q.to(torch.float8_e4m3fn)
-            q_scale = q.new_empty(num_tokens, self.n_heads, dtype=torch.float32)
+        if (
+            self.tiny_kw
+            and 16 < num_tokens <= 128
+            and hidden_states.is_cuda
+            and hidden_states.dtype == self.wk_weights.weight.dtype == torch.bfloat16
+            and not batch_invariant_or_deterministic()
+        ):
+            kw = tiny_gemm_bf16(hidden_states.contiguous(), self.wk_weights.weight)
         else:
-            q_fp8, q_scale = act_quant(q.contiguous(), _QUANT_BLOCK, "ue8m0")
-            q_scale = q_scale.view(num_tokens, self.n_heads)
-        weights = weights.float() * q_scale * self.weights_scale
-        pad = self.padded_heads - self.n_heads
-        if pad:
-            q_fp8 = F.pad(q_fp8.view(torch.uint8), (0, 0, 0, pad)).view(
-                torch.float8_e4m3fn
+            kw, _ = self.wk_weights(hidden_states)
+        k = kw[:, : self.head_dim]
+        # Even when every key is causal, a later step can cross the top-k
+        # threshold. Keep writing K while omitting the query projection.
+        q_fp8 = weights = None
+        if get_capture_attention_variant() != DSA_DENSE:
+            q, _ = self.wq_b(self.q_input_norm(hidden_states))
+            weights = kw[:, self.head_dim : self.head_dim + self.n_heads]
+            q = q.view(num_tokens, self.n_heads, self.head_dim)
+            q_fp8, weights = quantize_sparse_mqa_queries(
+                q, weights, self.padded_heads, self.weights_scale
             )
-            weights = F.pad(weights, (0, pad))
         return {
             "mqa_index_q": q_fp8,
             "mqa_index_k": k,
+            "mqa_index_norm": self.k_norm,
             "mqa_index_weights": weights,
         }

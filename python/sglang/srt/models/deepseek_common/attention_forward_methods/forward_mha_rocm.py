@@ -174,7 +174,6 @@ class DeepseekMHARocmForwardMixin:
         kv_a, _ = latent_cache.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         latent_cache = latent_cache.unsqueeze(1)
 
-        kv_a_quanted = None
         if _use_aiter_gfx95 and _is_block_scale_fp8(self.kv_b_proj):
             emit_transposed_scale = emit_transposed_bpreshuffle_scale(
                 kv_a.shape[0],
@@ -226,13 +225,11 @@ class DeepseekMHARocmForwardMixin:
         q[..., self.qk_nope_head_dim :] = q_pe
 
         self._set_mla_kv_buffer_rocm(latent_cache, kv_a, k_pe, forward_batch)
-        if (
+        kv_refetched = (
             forward_batch.mha_one_shot
             and sum(forward_batch.extend_prefix_lens_cpu) != 0
-        ):
-            # The fused quantization above only covers the new tokens. After
-            # restoring a prefix, project the full, already normalized KV below.
-            kv_a_quanted = None
+        )
+        if kv_refetched:
             if (
                 self.use_dsa
                 and self.kv_cache_dtype == "fp8_e4m3"
@@ -275,7 +272,13 @@ class DeepseekMHARocmForwardMixin:
                 )
             )[0]
         else:
-            if kv_a_quanted is not None:
+            # kv_a_quanted holds only the extend tokens; a refetched kv_a also
+            # holds the cached prefix, so it must be projected unquantized.
+            if (
+                _use_aiter_gfx95
+                and _is_block_scale_fp8(self.kv_b_proj)
+                and not kv_refetched
+            ):
                 kv = self.kv_b_proj(kv_a_quanted)[0]
             else:
                 kv = self.kv_b_proj(kv_a)[0]
@@ -359,7 +362,9 @@ class DeepseekMHARocmForwardMixin:
         dst_dtype: torch.dtype,
         forward_batch: ForwardBatch,
     ):
-        if _use_mla_kv_rows:
+        if _use_mla_kv_rows or getattr(
+            get_token_to_kv_pool(), "mla_seg_page_layout", False
+        ):
             kv_a, k_pe = (
                 get_kv_layers()
                 .read(self.attn_mha.layer_id)

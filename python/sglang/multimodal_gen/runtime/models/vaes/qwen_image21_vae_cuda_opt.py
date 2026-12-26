@@ -40,7 +40,6 @@ checkpoint loading and weight transfer are unaffected.
 
 from __future__ import annotations
 
-import os
 from types import MethodType
 
 import torch
@@ -62,29 +61,19 @@ from sglang.kernels.ops.diffusion import (
     dup_up3d_add,
     nearest_upsample_nhwc,
 )
-from sglang.kernels.ops.diffusion.norm.vae_channel_norm_triton import (
-    bias_residual_add_triton,
-    can_use_bias_residual_add_triton,
-    can_use_channel_rmsnorm_silu_nhwc_triton,
-    channel_rmsnorm_silu_nhwc_triton,
-)
-from sglang.multimodal_gen.runtime.models.vaes.conv_fold import (
-    fold_upsample2x_conv2d_weight,
-)
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import (
+    can_fold_upsample_conv,
+    folded_upsample_weight,
+    register_weight_fold,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
-if current_platform.is_rocm():
-    # The CUDA JIT kernels do not build for HIP; the Triton kernels keep their contracts.
-    bias_residual_add = bias_residual_add_triton
-    can_use_bias_residual_add = can_use_bias_residual_add_triton
-    channel_rmsnorm_silu_nhwc = channel_rmsnorm_silu_nhwc_triton
-    can_use_channel_rmsnorm_silu_nhwc = can_use_channel_rmsnorm_silu_nhwc_triton
 _BIAS_RESIDUAL_FUSION = BitExactFusionGate(
     "Qwen-Image 2.1 VAE conv bias + residual add"
 )
@@ -273,30 +262,7 @@ class FusedUpsample2xConv(nn.Sequential):
     def __init__(self, resample: nn.Sequential, gate: VaeFastPathGate) -> None:
         super().__init__(*resample.children())
         self._sgl_gate = gate
-        # Non-persistent buffer: it moves with the module under CPU offload and
-        # stays out of the state_dict; rebuilt whenever the conv weight changes.
-        self.register_buffer("_sgl_folded", None, persistent=False)
-        self._sgl_folded_key = None
-
-    def _folded_weight(self, conv: nn.Conv2d, pad_output: bool = False) -> torch.Tensor:
-        weight = conv.weight
-        key = (
-            weight.data_ptr(),
-            weight._version,
-            weight.dtype,
-            weight.device,
-            weight.is_contiguous(memory_format=torch.channels_last),
-            pad_output,
-        )
-        if self._sgl_folded is None or self._sgl_folded_key != key:
-            folded = fold_upsample2x_conv2d_weight(conv)
-            if pad_output:
-                folded = F.pad(folded, (0, 0, 0, 0, 0, 32)).contiguous(
-                    memory_format=torch.channels_last
-                )
-            self._sgl_folded = folded
-            self._sgl_folded_key = key
-        return self._sgl_folded
+        register_weight_fold(self)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self._run(x, with_bias=True)
@@ -332,7 +298,7 @@ class FusedUpsample2xConv(nn.Sequential):
             and x.is_contiguous(memory_format=torch.channels_last)
             and torch.cuda.get_device_capability(x.device) == (10, 3)
         )
-        folded = self._folded_weight(conv, pad_output)
+        folded = folded_upsample_weight(self, conv, pad_output=pad_output)
         output = F.conv_transpose2d(x, folded, bias, stride=2, padding=1)
         if pad_output:
             # The shortcut reads channel strides and writes the dense result.
@@ -354,13 +320,7 @@ def _foldable_resample(module, upsample_cls) -> bool:
         and up.size is None
         and up.mode == "nearest-exact"
         and tuple(up.scale_factor) == (2.0, 2.0)
-        and type(conv) is nn.Conv2d
-        and conv.kernel_size == (3, 3)
-        and conv.stride == (1, 1)
-        and conv.padding == (1, 1)
-        and conv.dilation == (1, 1)
-        and conv.groups == 1
-        and conv.padding_mode == "zeros"
+        and can_fold_upsample_conv(conv)
     )
 
 
@@ -560,15 +520,11 @@ def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
 
     if not isinstance(vae, AutoencoderKLQwenImage21):
         return vae
-    if not current_platform.is_cuda_alike():
+    if not current_platform.is_cuda() or current_platform.is_rocm():
         return vae
     decoder = vae.decoder if vae.config.load_decoder else None
     if type(decoder) is not QwenImage21Decoder3d or vae.spatial_parallel:
         return vae
-    if current_platform.is_rocm():
-        # MIOpen keeps channels_last convs in NHWC only with this set; PyTorch reads
-        # it once, at the first conv, so it must be set before any conv runs.
-        os.environ.setdefault("PYTORCH_MIOPEN_SUGGEST_NHWC", "1")
     gate = VaeFastPathGate()
     n_norm = _install_norm_silu(
         decoder, gate, QwenImage21ResidualBlock, QwenImage21RMS_norm
@@ -597,9 +553,7 @@ def maybe_optimize_qwen_image21_vae(vae: nn.Module) -> nn.Module:
     decoder._sgl_channels_last = False
     decoder.forward = MethodType(_decoder_layout_forward, decoder)
     register_vae_fast_path_gate(vae, gate)
-    # The ROCm path runs the Triton kernels; these JIT modules are CUDA-only.
-    if not current_platform.is_rocm():
-        _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
+    _build_first_decode_jit_modules(decoder, QwenImage21ResidualBlock)
     logger.info(
         "Qwen-Image 2.1 VAE: %d fused RMSNorm+SiLU sites, %d convs with folded padding, "
         "%d channels_last upsamplers, %d folded upsample+conv pairs "

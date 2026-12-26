@@ -1,39 +1,47 @@
 from sglang.test.ci.ci_register import (
     register_amd_ci,
-    register_cpu_ci,
     register_cuda_ci,
+    register_ppu_ci,
     register_xpu_ci,
 )
 
 register_cuda_ci(est_time=13, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=15, suite="base-b-test-1-gpu-small-amd-mi35x")
 register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
-# The dst layout-contract tests run on CPU (no kernel launch).
-register_cpu_ci(est_time=6, suite="base-a-test-cpu")
+register_ppu_ci(est_time=15, suite="extra-test-1-gpu-ppu")
 
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
 try:
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
+        _conv_window_scatter_v3_kernel,
         _require_entry_contiguous,
         fused_conv_window_scatter_multi,
+        fused_conv_window_scatter_v3,
         fused_conv_window_scatter_with_mask,
         fused_mamba_state_scatter_with_mask,
+        scatter_conv_windows_after_mtp_verify,
         scatter_mamba_states_after_mtp_verify,
     )
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
     _require_entry_contiguous = None
+    _conv_window_scatter_v3_kernel = None
     fused_conv_window_scatter_multi = None
+    fused_conv_window_scatter_v3 = None
     fused_conv_window_scatter_with_mask = None
     fused_mamba_state_scatter_with_mask = None
+    scatter_conv_windows_after_mtp_verify = None
     scatter_mamba_states_after_mtp_verify = None
     _FUSED_IMPORT_ERROR = e
 
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.layout.token_major import (
     build_mamba_entry_views,
     mamba_entry_bytes,
@@ -45,6 +53,7 @@ from sglang.test.test_utils import CustomTestCase
 
 # Backends the multi-type scatter is verified against; extend as others gain Triton.
 TRITON_DEVICES = ("cuda", "xpu")
+_SCATTER = "sglang.kernels.ops.mamba.mamba_state_scatter_triton"
 
 
 def _triton_device():
@@ -254,14 +263,38 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA-compatible device required.")
+    def test_shared_scatter_bounds_and_partial_tiles_are_graph_safe(self):
+        # Only row zero is valid; every rejected address must leave dst untouched.
+        device = "cuda"
+        dst_indices = torch.tensor([1, -1, 3, 0, 0, 0, 0], device=device)
+        src_indices = torch.tensor([0, 0, 0, -1, 2, 0, 0], device=device)
+        steps = torch.tensor([1, 0, 0, 0, 0, -1, 2], device=device)
+        for scatter_fn, src_shape in (
+            (fused_mamba_state_scatter_with_mask, (1, 2, 2, 37, 3)),
+            (fused_conv_window_scatter_with_mask, (1, 2, 2, 37, 3)),
+        ):
+            with self.subTest(scatter=scatter_fn.__name__):
+                src = torch.arange(444, device=device, dtype=torch.float32).reshape(
+                    src_shape
+                )
+                dst = torch.full((1, 3, 37, 3), -7.0, device=device)
+                expected = dst.clone()
+                expected[:, 1] = src[:, 0, 1]
+                scatter_fn(dst, src, dst_indices, steps, src_indices)
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    scatter_fn(dst, src, dst_indices, steps, src_indices)
+                dst.fill_(-7)
+                graph.replay()
+                torch.cuda.synchronize()
+                torch.testing.assert_close(dst, expected, rtol=0, atol=0)
+
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
     def test_conv_window_scatter_raw_indices_match_cast_path(self):
         """int64 and int32 indices read uncast, scratch rows implicit or given, land
         the rows the cast path lands."""
-        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-            fused_conv_window_scatter_with_mask,
-        )
-
         torch.manual_seed(11)
         device = torch.device("cuda")
         layers, slots, dim, km1, B, D = 3, 9, 40, 3, 5, 4
@@ -609,6 +642,86 @@ class TestFusedConvWindowScatterMulti(CustomTestCase):
 
     def test_multi_type_with_track_set(self):
         self._run(num_types=2, n2=4)
+
+    @unittest.skipUnless(torch.version.hip, "requires ROCm")
+    def test_rowwise_conv_scatter_matches_multi_with_tracking(self):
+        device = DEVICE
+        dtype = torch.bfloat16
+        torch.manual_seed(17)
+        pairs = [
+            (
+                torch.randn(2, 8, 3, width, dtype=dtype, device=device),
+                torch.randn(2, 4, 3, 3, width, dtype=dtype, device=device),
+            )
+            for width in (128, 128, 128, 128, 4608, 4608)
+        ]
+        expected = [(dst.clone(), src) for dst, src in pairs]
+        commit = torch.tensor([1, 5, 8, -1], device=device)
+        steps = torch.tensor([0, 2, 1, 0], device=device)
+        track = torch.tensor([4, 0, 7, 6, 0], device=device)
+        track_steps = torch.tensor([2, -1, 3, 1, 1], device=device)
+        fused_conv_window_scatter_multi(expected, commit, steps, track, track_steps)
+        fused_conv_window_scatter_v3(pairs, commit, steps, track, track_steps)
+        for (actual, _), (reference, _) in zip(pairs, expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
+@unittest.skipIf(
+    _conv_window_scatter_v3_kernel is None,
+    f"mamba_state_scatter_triton import failed: {_FUSED_IMPORT_ERROR}",
+)
+class TestRowwiseConvScatterContract(CustomTestCase):
+    """No kernel launch. The row-wise conv-window scatter must not compile a variant per
+    batch size inside the verify step; its flag routes only Inkling-2 layouts on gfx950."""
+
+    def test_per_step_arguments_stay_out_of_specialization(self):
+        # Triton ignores a do_not_specialize name that is not an argument, so a rename
+        # goes unnoticed. The state pointers and strides must stay specialized.
+        skipped = {
+            p.name for p in _conv_window_scatter_v3_kernel.params if p.do_not_specialize
+        }
+        self.assertEqual(
+            skipped, {"idx1_ptr", "step1_ptr", "idx2_ptr", "step2_ptr", "n1", "n2"}
+        )
+
+    @staticmethod
+    def _caches(widths=(128, 128, 128, 128, 4608, 4608)):
+        return SimpleNamespace(
+            conv=[torch.empty(2, 8, 3, w, dtype=torch.bfloat16) for w in widths],
+            intermediate_conv_window=[
+                torch.empty(2, 4, 3, 3, w, dtype=torch.bfloat16) for w in widths
+            ],
+        )
+
+    def _commit(self, caches, *, flag, gfx95):
+        tensors = [torch.tensor([i, i + 1], dtype=torch.int32) for i in range(4)]
+        scatter_flag = envs.SGLANG_OPT_USE_INKLING2_ROWWISE_CONV_SCATTER
+        with (
+            scatter_flag.override(bool(flag)),
+            patch(f"{_SCATTER}.is_gfx95_supported", return_value=gfx95),
+            patch(f"{_SCATTER}.fused_conv_window_scatter_v3") as rowwise,
+            patch(f"{_SCATTER}.fused_conv_window_scatter_multi") as multi,
+        ):
+            if flag is None:  # leave the variable unset, so the default applies
+                scatter_flag.clear()
+            scatter_conv_windows_after_mtp_verify(caches, *tensors)
+        self.assertEqual(rowwise.call_count + multi.call_count, 1)
+        name, kernel = ("rowwise", rowwise) if rowwise.called else ("multi", multi)
+        for sent, got in zip(tensors, kernel.call_args.args[1:], strict=True):
+            self.assertIs(sent, got)
+        return name
+
+    def test_flag_defaults_off_and_keeps_the_multi_kernel(self):
+        self.assertEqual(self._commit(self._caches(), flag=None, gfx95=True), "multi")
+
+    def test_flag_routes_inkling2_layouts_on_gfx95_to_rowwise(self):
+        self.assertEqual(self._commit(self._caches(), flag=True, gfx95=True), "rowwise")
+
+    def test_flag_keeps_the_multi_kernel_elsewhere(self):
+        self.assertEqual(self._commit(self._caches(), flag=True, gfx95=False), "multi")
+        # Not Inkling-2's six conv types.
+        five = self._caches((128, 128, 128, 128, 4608))
+        self.assertEqual(self._commit(five, flag=True, gfx95=True), "multi")
 
 
 @unittest.skipUnless(

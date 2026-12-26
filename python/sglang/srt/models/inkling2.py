@@ -26,6 +26,7 @@ from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
+from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
@@ -59,16 +60,18 @@ from sglang.srt.models.inkling_common.inkling2_moe import (
 from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
 from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
 from sglang.srt.models.inkling_common.sconv import SconvType
-from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
     get_mm,
+    get_model,
     get_parallel,
     get_platform,
+    get_schedule,
     get_spec,
 )
+from sglang.srt.utils import is_gfx95_supported
 
 VERIFY_ROUTED_EPILOGUE_MAX_TOKENS = 32
 
@@ -122,6 +125,9 @@ class Inkling2DecoderLayer(nn.Module):
             tp_rank=0,
             tp_size=1,
         )
+        # ROCm extend: the MLP convolution also applies the layer's residual update
+        # (bitwise as residual_add), saving that kernel.
+        self.sconv_residual = self.mlp_sconv.extend_residual
         self.controllers = (
             nn.ModuleDict(
                 {
@@ -358,6 +364,21 @@ class Inkling2DecoderLayer(nn.Module):
                 ),
             )
             return
+        mode = forward_batch.forward_mode
+        if self.sconv_residual and not mode.is_decode() and not mode.is_target_verify():
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: self.mlp_sconv(
+                    mlp,
+                    positions,
+                    forward_batch,
+                    residual=(
+                        attention.contiguous(),
+                        None if partial is None else partial.contiguous(),
+                    ),
+                ),
+            )
+            return
         mlp = self.mlp_sconv(mlp, positions, forward_batch)
         state.finalize_layer(self.layer_id, attention, mlp)
 
@@ -411,6 +432,15 @@ class Inkling2LogitsProcessor(LogitsProcessor):
             else:
                 logits = self.shard_softcap * torch.tanh(logits / self.shard_softcap)
         return logits
+
+
+def _stack_into_rows(params):
+    """Stack parameters into one tensor and make each parameter its row, so a reload
+    (param.data.copy_) updates the stack in place."""
+    stacked = torch.stack([p.data for p in params])
+    for param, row in zip(params, stacked):
+        param.data = row
+    return stacked
 
 
 class Inkling2CausalLLM(nn.Module):
@@ -529,21 +559,73 @@ class Inkling2CausalLLM(nn.Module):
             return hidden, captures.finalize()
         return hidden
 
+    @staticmethod
+    def _takes_ua_prefill(attention) -> bool:
+        """Whether a layer can take the gfx950 UA prefill fork under this server's settings
+        (deterministic mode off, a bf16 KV cache, the layer's geometry and page size, and a
+        Gluon that compiles the fork); other layers need no transposed projection, and
+        direct weight updates stay allowed for them."""
+        from sglang.srt.layers.attention.triton_backend_hip import (
+            ua_available,
+            ua_supports,
+        )
+
+        radix = attention.attn
+        if isinstance(radix, nn.ModuleList):
+            radix = radix[0]
+        # The runner sets its KV cache dtype only after the weights load, so resolve it
+        # here by the same rules: "auto" is the model's dtype, which the projection is
+        # built in (Inkling2's quant config names no KV cache dtype).
+        _, kv_dtype = configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=get_model().kv_cache_dtype,
+            quant_config=None,
+            model_dtype=attention.rel_logits_proj.proj.dtype,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend=None,
+        )
+        return (
+            not get_exec().deterministic.enable_deterministic_inference
+            and ua_supports(
+                is_local=attention.is_local,
+                q_heads=attention.num_tp_heads,
+                kv_heads=attention.num_tp_kv_heads,
+                head_dim=attention.head_dim,
+                d_rel=attention.d_rel,
+                window=radix.sliding_window_size,
+                page_size=get_schedule().page_size,
+                kv_dtype=kv_dtype,
+            )
+            and ua_available()
+        )
+
     def prepare_loop(self) -> None:
         """Stack the message controllers and scale their queries after loading,
         updating in place on reload so captured graphs keep their pointers."""
-        if get_platform().is_sm120:
+        platform = get_platform()
+        if platform.is_sm120 or platform.is_hip:
             for layer in self.layers:
                 if not layer.is_local and layer._qkv_norm_weight is None:
-                    params = (
-                        layer.q_input_norm.weight,
-                        layer.k_input_norm.weight,
-                        layer.v_input_norm.weight,
-                    )
-                    stacked_w = torch.stack([p.data for p in params])
-                    for param, row in zip(params, stacked_w):
-                        param.data = row
-                    layer._qkv_norm_weight = stacked_w
+                    norms = (layer.q_input_norm, layer.k_input_norm, layer.v_input_norm)
+                    layer._qkv_norm_weight = _stack_into_rows([n.weight for n in norms])
+                    # ROCm's attention residual reads the pre-weights stacked too
+                    if platform.is_hip and norms[0].pre_weight is not None:
+                        _stack_into_rows([n.pre_weight for n in norms])
+        if get_platform().is_hip and is_gfx95_supported():
+            # gfx950 prefill reads each layer's relative-logits projection transposed;
+            # copy on reload so captured graphs keep the pointer.
+            for layer in self.layers:
+                if not Inkling2CausalLLM._takes_ua_prefill(layer.attn):
+                    continue
+                proj_t = layer.attn.rel_logits_proj.proj.data.t().contiguous()
+                if layer.attn.ua_proj_t is None:
+                    layer.attn.ua_proj_t = proj_t
+                else:
+                    layer.attn.ua_proj_t.copy_(proj_t)
+                layer.attn._direct_weight_update_error = (
+                    "load_format='direct' does not refresh Inkling2's transposed "
+                    "relative-logits projection; update weights with the default load format."
+                )
         if self.config.loop_config is None:
             return
         scaled = scaled_loop_queries(
@@ -599,60 +681,6 @@ class Inkling2CausalLLM(nn.Module):
         return state
 
 
-def _encode_images_data_parallel(
-    *,
-    visual: nn.Module,
-    items: list[MultimodalDataItem],
-    grids: torch.Tensor,
-    hidden_size: int,
-    group,
-    device: torch.device,
-) -> torch.Tensor:
-    world_size, rank = group.world_size, group.rank_in_group
-    image_tokens = [int(h) * int(w) for _, h, w in grids.tolist()]
-    order, counts, load = get_dp_encoder_lb_assignment(
-        sizes=image_tokens, num_gpus=world_size
-    )
-    # Each rank's images, in the order it packs them into its gather shard.
-    shards = [order[sum(counts[:r]) : sum(counts[: r + 1])] for r in range(world_size)]
-    capacity = max(load)
-    local = torch.zeros((capacity, hidden_size), device=device, dtype=torch.bfloat16)
-    pixels = [
-        image
-        for item in items
-        for image in item.feature.split(
-            [
-                int(h) * int(w)
-                for _, h, w in item.model_specific_data["vision_grid_thw"].tolist()
-            ]
-        )
-    ]
-    row = 0
-    for i in shards[rank]:
-        # One image per forward keeps the per-image path's peak memory;
-        # a rank's whole share in one forward ran out of memory on MI300X.
-        out = visual(
-            pixels[i].to(device=device, dtype=torch.bfloat16), grids[i : i + 1]
-        )
-        if out.shape != (image_tokens[i], hidden_size):
-            raise ValueError("Vision encoder output does not match image token count")
-        local[row : row + out.shape[0]] = out
-        row += out.shape[0]
-    gathered = torch.empty(
-        (world_size * capacity, hidden_size), device=device, dtype=torch.bfloat16
-    )
-    group.all_gather_into_tensor(gathered, local)
-    start = [0] * len(image_tokens)
-    for r, shard in enumerate(shards):
-        offset = r * capacity
-        for i in shard:
-            start[i] = offset
-            offset += image_tokens[i]
-    return torch.cat(
-        [gathered[start[i] : start[i] + n] for i, n in enumerate(image_tokens)]
-    )
-
-
 class Inkling2ForConditionalGeneration(nn.Module):
     fall_back_to_pt_during_load = False
     allow_patterns_overrides = ["model*.safetensors"]
@@ -704,11 +732,6 @@ class Inkling2ForConditionalGeneration(nn.Module):
             self.visual = Inkling2VisionEncoder(
                 config.vision_config, config.text_config.hidden_size
             )
-        self.dp_vision_encode = (
-            self.visual is not None
-            and get_mm().mm_enable_dp_encoder
-            and get_parallel().attn_tp_group.world_size > 1
-        )
         self.mm_pattern = MultiModalityDataPaddingPatternMultimodalTokens()
 
     @property
@@ -738,15 +761,6 @@ class Inkling2ForConditionalGeneration(nn.Module):
         num_patches = int(grids.prod(dim=1).sum())
         group = get_parallel().attn_tp_group
         param = next(self.visual.parameters())
-        if self.dp_vision_encode:
-            return _encode_images_data_parallel(
-                visual=self.visual,
-                items=items,
-                grids=grids,
-                hidden_size=self.text_config.hidden_size,
-                group=group,
-                device=param.device,
-            )
         if group.rank_in_group == 0:
             patches = torch.cat([item.feature for item in items]).to(
                 device=param.device, dtype=torch.bfloat16

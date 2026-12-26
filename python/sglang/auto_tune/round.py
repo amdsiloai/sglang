@@ -5,7 +5,7 @@
 
 This is a plain Python process, not a torchrun one. It
 
-  1. scans the AITER and SGLang trees for the communicators the tuner can build (``aiter_comms``, source files only,
+  1. scans the AITER and SGLang trees for the communicators the tuner can build (``scan_comms``, source files only,
      no GPU),
   2. for every mode, takes the backends in a random permutation (``--seed``) and starts
      ``python -m torch.distributed.run --standalone -m sglang.auto_tune.all_reduce_worker`` on the ``--devices`` GPUs,
@@ -53,6 +53,7 @@ import sys
 import time
 from pathlib import Path
 from typing import (
+    Any,
     Dict,
     Iterator,
     List,
@@ -63,8 +64,8 @@ from typing import (
     TypedDict,
 )
 
-from sglang.auto_tune.aiter_comms import (
-    SCAN_DIRS,
+from sglang.auto_tune.all_reduce_backends import CALLABLE_METHODS, SCAN_DIRS
+from sglang.auto_tune.scan_comms import (
     OpenerSpec,
     backend_plan,
     format_scan,
@@ -95,6 +96,7 @@ META_KEYS = (
     "gfx",
     "partition",
     "aiter_pin",
+    "sglang_pin",
     "qr_quant",
     "qr_cast_bf16_to_fp16",
     "fly_algorithm",
@@ -173,7 +175,7 @@ def read_notes(paths: Sequence[str | Path]) -> List[Dict[str, str]]:
 
 def write_results(
     rows: Sequence[Mapping[str, object]],
-    meta: Mapping[str, str],
+    meta: Mapping[str, Any],
     raw_dir: str | Path,
     backend: str,
     mode: str,
@@ -229,7 +231,7 @@ def csv_files(paths: Sequence[str | Path]) -> Iterator[Tuple[str, str, Path]]:
                 yield backend, mode, found
 
 
-def read_meta(csv_path: Path) -> Dict[str, str]:
+def read_meta(csv_path: Path) -> Dict[str, Any]:
     """The setup written beside ``csv_path``, empty for a CSV that has none."""
     path = csv_path.with_name(csv_path.name + ".meta.json")
     return json.loads(path.read_text()) if path.is_file() else {}
@@ -240,8 +242,8 @@ def read_meta(csv_path: Path) -> Dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
-    """The setup of this process, ``META_KEYS``: tp size, GPU architecture and partition, AITER pin, scan and timing options.
+def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, Any]:
+    """The setup of this process, ``META_KEYS``: tp size, GPU arch/partition, pins, scan and timing options.
 
     A champion is only the right choice on the machine and configuration it was measured on, so the server can refuse a
     table that does not match the setup it runs in. The timing options are recorded so that runs timed differently are
@@ -281,11 +283,20 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
             sha = metadata.version("aiter")
         except metadata.PackageNotFoundError:
             sha = "unknown"
+    sglang_sha = tree_commit(Path(__file__).resolve().parents[2])
+    if not sglang_sha:
+        from importlib import metadata
+
+        try:
+            sglang_sha = metadata.version("sglang")
+        except metadata.PackageNotFoundError:
+            sglang_sha = "unknown"
     return {
         "tp_size": str(world_size),
         "gfx": gfx,
         "partition": partition.group(1) if partition else "unknown",
         "aiter_pin": sha,
+        "sglang_pin": sglang_sha,
         "qr_quant": args.qr_quant,
         "qr_cast_bf16_to_fp16": str(int(args.qr_cast_bf16_to_fp16)),
         "fly_algorithm": args.fly_algorithm,
@@ -297,7 +308,7 @@ def collect_meta(args: argparse.Namespace, world_size: int) -> Dict[str, str]:
     }
 
 
-def merge_meta(metas: Sequence[Mapping[str, str]]) -> Dict[str, str]:
+def merge_meta(metas: Sequence[Mapping[str, Any]]) -> Dict[str, str]:
     """One setup from the setups of all the runs. Runs of different setups cannot be pooled: ValueError.
 
     A run without a meta file gives ``{}``, which contributes no value and so agrees with every setup. The summary lists
@@ -334,6 +345,7 @@ def plan_scanned_backends(
     ignore_scr_max_size: bool,
     qr_cast_bf16_to_fp16: bool,
     skip: Sequence[str],
+    callable_methods: Sequence[str] = CALLABLE_METHODS,
     fly_algorithm: str = "mesh",
     verbose: bool = False,
     raw_results_dir: Optional[str] = None,
@@ -344,8 +356,8 @@ def plan_scanned_backends(
     it before any torchrun starts. With ``raw_results_dir`` it also writes why each class that was left out is not in
     the plan to the notes of the raw results (see ``add_note``).
     """
-    scan = scan_aiter(aiter_dir)
-    sglang_scan = scan_sglang(sglang_dir)
+    scan = scan_aiter(aiter_dir, callable_methods=callable_methods)
+    sglang_scan = scan_sglang(sglang_dir, callable_methods=callable_methods)
     plan, skipped, defaulted, left_out = backend_plan(
         scan,
         sglang_scan,
@@ -479,11 +491,23 @@ def _add_scan_arguments(parser: argparse.ArgumentParser) -> None:
         help=(
             "Communicators to leave out of the timing. Each value is a full "
             "class name, for example "
-            "aiter.ops.flydsl.quick_allreduce_int4.QuickAllReduceInt4, or "
+            "aiter.ops.flydsl.quick_allreduce.QuickAllReduceInt4, or "
             "the class name alone. Use it when a class is obsolete on this "
             "AITER pin, or when its accuracy is not acceptable. Repeat the "
-            "flag, or pass several names after one --skip. It is the only "
-            "thing that leaves a class out: no class is skipped by default."
+            "flag, or pass several names after one --skip. Without it every "
+            "class the scan plans is timed; the scan itself never plans "
+            "the dispatchers and wrappers in all_reduce_backends.SKIP_CLASSES."
+        ),
+    )
+    parser.add_argument(
+        "--callable",
+        nargs="+",
+        action="append",
+        default=[],
+        metavar="METHOD",
+        help=(
+            "Method names to treat as callable all-reduce entry points, overriding "
+            "all_reduce_backends.CALLABLE_METHODS."
         ),
     )
     parser.add_argument(
@@ -521,6 +545,7 @@ class ScanKwargs(TypedDict):
     qr_cast_bf16_to_fp16: bool
     fly_algorithm: str
     skip: Tuple[str, ...]
+    callable_methods: Tuple[str, ...]
 
 
 def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
@@ -534,6 +559,9 @@ def scan_kwargs(args: argparse.Namespace) -> ScanKwargs:
         "qr_cast_bf16_to_fp16": bool(args.qr_cast_bf16_to_fp16),
         "fly_algorithm": args.fly_algorithm,
         "skip": tuple(name for names in args.skip for name in names),
+        "callable_methods": (
+            tuple(name for names in args.callable for name in names) or CALLABLE_METHODS
+        ),
     }
 
 
@@ -555,6 +583,8 @@ def _scan_cli_args(args: argparse.Namespace) -> List[str]:
             words += [option, tree]
     for names in args.skip:
         words += ["--skip", *names]
+    for names in args.callable:
+        words += ["--callable", *names]
     return words
 
 
@@ -860,8 +890,34 @@ example:
     return parser
 
 
+SUPPORTED_ARCHS = frozenset({"gfx942", "gfx950"})
+
+
+def detect_gpu_arch() -> str:
+    """The GPU architecture name (e.g. ``gfx950``), or ``cuda`` / ``unknown``."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return "unknown"
+    if torch.version.hip is None:
+        return "cuda"
+    return torch.cuda.get_device_properties(0).gcnArchName.split(":")[0]
+
+
+def check_supported_architecture() -> str:
+    """Return the GPU architecture, or raise NotImplementedError if it is not gfx942 or gfx950."""
+    arch = detect_gpu_arch()
+    if arch not in SUPPORTED_ARCHS:
+        supported = ", ".join(sorted(SUPPORTED_ARCHS))
+        raise NotImplementedError(
+            f"All-reduce tuner is only implemented for {supported}, got {arch!r}"
+        )
+    return arch
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_checked(create_parser(), argv)
+    check_supported_architecture()
     names, devices = resolve_round(args)
     seed = (
         args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)

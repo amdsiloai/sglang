@@ -14,6 +14,7 @@ from sglang.srt.layers.quantization.base_config import (  # noqa: E501
     LinearMethodBase,
     QuantizationConfig,
     QuantizeMethodBase,
+    SchemeLinearMethodMixin,
 )
 from sglang.srt.layers.quantization.fp8 import (
     Fp8Config,
@@ -377,11 +378,7 @@ class QuarkConfig(QuantizationConfig):
         # which describes the requantization *source*. `weight_block_size`
         # selects block vs per-tensor FP8 within `Fp8LinearMethod`.
         self.excluded_fp8_config = excluded_fp8_config
-        # Quark exports do not record it; the model supplies it through
-        # update_packed_modules_mapping once it knows its fused modules.
-        self.packed_modules_mapping = (
-            self.quant_config.get("packed_modules_mapping") or {}
-        )
+        self.packed_modules_mapping = self.quant_config["packed_modules_mapping"]
         self._online_quantized_layers = set()
 
         if isinstance(self.dequantization_config, Fp8Config):
@@ -468,23 +465,6 @@ class QuarkConfig(QuantizationConfig):
             weight_block_size=block_size,
             packed_modules_mapping=packed_modules_mapping,
             use_mxfp8=use_mxfp8,
-        )
-
-    def is_block_fp8_layer(self, prefix: str) -> bool:
-        """Whether a non-excluded linear loads through the block-FP8 method, whose
-        scales live in ``weight_scale_inv`` rather than ``weight_scale``."""
-        if not self.quant_config.get("layer_quant_config"):
-            return False
-        if should_ignore_layer(
-            prefix,
-            ignore=self.exclude_layers,
-            fused_mapping=self.packed_modules_mapping,
-        ):
-            return False
-        matched_config = self._find_matched_config(prefix, torch.nn.Module())
-        return (
-            self._get_block_fp8_config(matched_config, self.packed_modules_mapping)
-            is not None
         )
 
     def is_linear_unquantized(self, prefix: str) -> bool:
@@ -1383,56 +1363,10 @@ class QuarkConfig(QuantizationConfig):
         )
 
 
-class QuarkLinearMethod(LinearMethodBase):
+class QuarkLinearMethod(SchemeLinearMethodMixin, LinearMethodBase):
     def __init__(self, quantization_config: QuarkConfig):
         self.quantization_config = quantization_config
         self.quant_config = quantization_config
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        layer.scheme.process_weights_after_loading(layer)
-
-    def create_weights(
-        self,
-        layer: torch.nn.Module,
-        input_size_per_partition: int,
-        output_partition_sizes: list[int],
-        input_size: int,
-        output_size: int,
-        params_dtype: torch.dtype,
-        **extra_weight_attrs,
-    ):
-        """
-        Use the QuarkLinearScheme associated with the layer to create
-        the necessary parameters for the layer. See LinearMethodBase for param
-        details
-        """
-        weight_loader = extra_weight_attrs.get("weight_loader")
-        layer.scheme.create_weights(
-            layer=layer,
-            input_size=input_size,
-            input_size_per_partition=input_size_per_partition,
-            output_partition_sizes=output_partition_sizes,
-            output_size=output_size,
-            params_dtype=params_dtype,
-            weight_loader=weight_loader,
-        )
-
-    def apply(
-        self,
-        layer: torch.nn.Module,
-        x: torch.Tensor,
-        bias: Optional[torch.Tensor] = None,
-    ):
-        """
-        Use the output of create_weights and the QuarkLinearScheme
-        associated with the layer to apply the forward pass with the
-        layer input.  See LinearMethodBase for param details
-
-        """
-        scheme = layer.scheme
-        if scheme is None:
-            raise ValueError("A scheme must be defined for each layer")
-        return scheme.apply_weights(layer, x, bias=bias)
 
 
 class QuarkFusedMoEMethod(FusedMoEMethodBase):

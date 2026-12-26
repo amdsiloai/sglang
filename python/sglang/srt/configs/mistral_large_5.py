@@ -10,17 +10,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 5 (NemoChonk) configs, built from a Mistral-native ``params.json``.
+"""Mistral 5 configs parsed from Mistral-native ``params.json``.
 
-Mistral 5 is the Nemotron Shortcut architecture (GDP / sparse-MQA hybrid on a
-wide residual, latent shortcut MoE, Pixtral vision) with a multi-head FP8 DSA
-indexer. Its text config carries the Nemotron Shortcut attribute names, so the
-Nemotron Shortcut stack serves it; ``hybrid_layer_pattern`` is parsed into the
-same ``layer_types``.
-
-The checkpoint numbers its layers by sublayer: ``layers.N`` is the N-th
-character of ``hybrid_layer_pattern``, and an ``E`` (MoE) is stored under the
-mixer before it, so ``E`` positions have no layer of their own.
+Maps ``params.json`` onto the Nemotron Shortcut text layout and Pixtral vision
+config; ``E`` in ``hybrid_layer_pattern`` folds MoE into the preceding mixer,
+so ``checkpoint_layer_ids`` skips ``E`` positions.
 """
 
 from __future__ import annotations
@@ -84,6 +78,7 @@ class MistralLarge5TextConfig(PretrainedConfig):
         wide_residual_retention_max_forget: float = 0.1,
         residual_in_fp32: bool = False,
         num_nextn_predict_layers: int = 0,
+        mtp_fp8_kv_cache: bool = False,
         mtp_shortcut_moe: bool = False,
         lm_head_in_fp32: bool = False,
         tie_word_embeddings: bool = False,
@@ -125,6 +120,7 @@ class MistralLarge5TextConfig(PretrainedConfig):
         self.wide_residual_retention_max_forget = wide_residual_retention_max_forget
         self.residual_in_fp32 = residual_in_fp32
         self.num_nextn_predict_layers = num_nextn_predict_layers
+        self.mtp_fp8_kv_cache = mtp_fp8_kv_cache
         self.mtp_shortcut_moe = mtp_shortcut_moe
         self.lm_head_in_fp32 = lm_head_in_fp32
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
@@ -155,13 +151,14 @@ class MistralLarge5Config(PretrainedConfig):
         self.vision_config = vision_config
         self.image_token_index = image_token_index
         super().__init__(**kwargs)
+        if vision_config is None:
+            self.language_model_only = True
 
     def get_text_config(self, *args, **kwargs) -> MistralLarge5TextConfig:
         return self.text_config
 
 
 def is_mistral_large_5_params(params: dict[str, Any]) -> bool:
-    """A Mistral-native params.json of the Mistral 5 hybrid family."""
     return bool(params.get("gdp")) and bool(params.get("hybrid_layer_pattern"))
 
 
@@ -170,9 +167,7 @@ def is_mistral_large_5_text_config(config: PretrainedConfig) -> bool:
 
 
 def parse_hybrid_layer_pattern(pattern: str) -> tuple[list[str], list[int]]:
-    """``layer_types`` and the checkpoint layer id of each layer: a mixer, or
-    ``-`` (dense MLP), is a layer; ``E`` turns the mixer before it into a
-    shortcut-MoE layer."""
+    """Parse ``hybrid_layer_pattern`` into SGLang ``layer_types`` and checkpoint ids."""
     layer_types: list[str] = []
     checkpoint_ids: list[int] = []
     for index, symbol in enumerate(pattern):
@@ -260,9 +255,10 @@ def _text_config_dict(params: dict[str, Any]) -> dict[str, Any]:
         "wide_residual_retention_max_forget": float(
             wide_residual["retention"]["max_forget"]
         ),
-        # Served with BF16 wide-residual streams, as the reference serves them.
-        "residual_in_fp32": False,
+        # Accumulate the three streams in FP32, including the fused TP epilogue.
+        "residual_in_fp32": True,
         "num_nextn_predict_layers": mtp.get("depth", 0) if mtp.get("n_layers") else 0,
+        "mtp_fp8_kv_cache": bool((mtp.get("dsa") or {}).get("fp8_kv_cache")),
         "mtp_shortcut_moe": bool(mtp.get("shortcut_moe")),
         "lm_head_in_fp32": bool(params.get("unemb_logits_in_fp32")),
         "tie_word_embeddings": bool(params.get("tied_embeddings")),
@@ -279,8 +275,6 @@ def _vision_config_dict(vision: dict[str, Any]) -> dict[str, Any]:
 
 
 def _mxfp8_checkpoint_modules(model_path: str) -> list[str]:
-    """Mistral names of the modules stored as BF16 weights with MXFP8 block
-    scales (``qscale_weight``), from the checkpoint's index."""
     index_path = os.path.join(model_path, "consolidated.safetensors.index.json")
     if not os.path.isfile(index_path):
         return []
@@ -293,7 +287,6 @@ def _mxfp8_checkpoint_modules(model_path: str) -> list[str]:
 def mistral_large_5_config_dict(
     params: dict[str, Any], model_path: str
 ) -> dict[str, Any]:
-    """The MistralLarge5Config dict of a Mistral-native params.json."""
     text = _text_config_dict(params)
     mxfp8_modules = _mxfp8_checkpoint_modules(model_path)
     vision = params.get("vision_encoder")
@@ -316,10 +309,6 @@ def mistral_large_5_config_dict(
     }
     return config
 
-
-# ---------------------------------------------------------------------------
-# Checkpoint names
-# ---------------------------------------------------------------------------
 
 # Wide-residual connection tensors: Mistral suffix -> SGLang suffix.
 _CONNECTION_TENSORS = {
@@ -345,14 +334,12 @@ _EXPERT_PROJECTIONS = {"w1": "up_proj", "w2": "down_proj"}
 _GDP_PREFIX = "attention."
 _LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 _EXPERT_RE = re.compile(r"^experts\.(\d+)\.(w1|w2)\.(.+)$")
-# The text stack's prefix in the target model.
 TEXT_PREFIX = "model.language_model."
 
 
 def mistral_large_5_layer_index(
     text: dict[str, Any] | PretrainedConfig,
 ) -> dict[int, int]:
-    """Checkpoint layer id -> SGLang layer id."""
     ids = (
         text["checkpoint_layer_ids"]
         if isinstance(text, dict)
@@ -362,8 +349,7 @@ def mistral_large_5_layer_index(
 
 
 def map_block_tensor(name: str, layer_type: str) -> Optional[str]:
-    """SGLang name, relative to its layer, of a Mistral decoder-block tensor;
-    None for the GDP mixer tensors, which the loader assembles itself."""
+    """Map a Mistral block tensor suffix to its layer-relative SGLang name (None for fused GDP parts)."""
     shortcut = layer_type.startswith("shortcut_moe")
     if name.startswith("attention_connection."):
         tail = _CONNECTION_TENSORS[name.removeprefix("attention_connection.")]
@@ -403,8 +389,7 @@ def map_block_tensor(name: str, layer_type: str) -> Optional[str]:
 
 
 def mistral_large_5_module_names(module: str, text: dict[str, Any]) -> list[str]:
-    """SGLang module prefixes of a Mistral module, in the target model and in
-    the MTP draft."""
+    """Return SGLang target/MTP module prefixes for a Mistral checkpoint module."""
     if module == "mtp_linear":
         return ["mtp.eh_proj"]
     if module.startswith("mtp_layers.0."):

@@ -11,13 +11,14 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
     attn_tp_size_of,
     get_platform,
     num_dp_ranks_of,
 )
-from sglang.srt.utils.common import ceil_align, parse_connector_type
+from sglang.srt.utils.common import ceil_align, ceil_div, parse_connector_type
 
 logger = logging.getLogger(__name__)
 
@@ -25,40 +26,6 @@ logger = logging.getLogger(__name__)
 def handle_mega_moe(server_args: ServerArgs) -> None:
     handle_moe_runner_backend_alias(server_args)
     check_mega_moe_compat(server_args)
-
-
-def check_aiter_mega_moe_tp_compat(server_args: ServerArgs) -> None:
-    cfg = resolving_view(server_args)
-    if not cfg.enable_aiter_mega_moe_tp:
-        return
-    from sglang.srt.layers.moe.aiter_mega_moe_tp import comm_options
-
-    # TP > 8 and the token window are checked by the kernel when it is built.
-    unsupported = (
-        (not get_platform().is_hip, "a non-ROCm platform"),
-        (cfg.tp_size < 2, "--tp-size < 2 (the kernel fuses the TP all-reduce)"),
-        (cfg.ep_size > 1 or cfg.moe_dp_size > 1, "expert or MoE data parallelism"),
-        (cfg.moe_a2a_backend not in (None, "none"), "an MoE all-to-all backend"),
-        (cfg.pp_size > 1, "pipeline parallelism"),
-        (cfg.nnodes > 1, "multi-node TP (hipIpc symmetric memory is single-node)"),
-        (attn_dp_enabled_of(cfg) or cfg.attn_cp_size > 1, "attention DP or CP"),
-        (cfg.enable_attn_tp_input_scattered, "scattered attention TP input"),
-        (
-            cfg.enable_layernorm_sp,
-            "LayerNorm sequence parallelism (each TP rank holds its own token rows)",
-        ),
-        (cfg.enable_two_batch_overlap, "two-batch overlap"),
-        (cfg.enable_single_batch_overlap, "single-batch overlap"),
-        (cfg.enable_hierarchical_cache, "HiCache (its copy streams share the GPU)"),
-        (cfg.enable_lora, "LoRA (its MoE wrappers would be bypassed)"),
-        (cfg.speculative_algorithm is not None, "speculative decoding"),
-    )
-    for failed, reason in unsupported:
-        if failed:
-            raise ValueError(
-                f"--enable-aiter-mega-moe-tp is not supported with {reason}."
-            )
-    comm_options(envs.SGLANG_AITER_MEGA_MOE_TP_COMM_DTYPE.get())
 
 
 def check_mega_moe_compat(server_args: ServerArgs) -> None:
@@ -78,7 +45,7 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
         or platform.is_hip
     ):
         raise ValueError(
-            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 experts) "
+            "--moe-a2a-backend megamoe needs a CUDA SM90 GPU (block-FP8 / MXFP4 experts) "
             "or an SM100-class GPU (MXFP4 / NVFP4 experts); it runs DeepGEMM "
             "kernels over CUDA symmetric memory. On ROCm it runs aiter MegaMoEv2 "
             "(MegaMoEGfx1250 on gfx1250)."
@@ -124,10 +91,15 @@ def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
         return
     model_config = model_config_of(server_args)
     model_arch = model_config.hf_config.architectures[0]
-    if mega_moe_needs_token_budget(
+    sm90_mxfp4 = (
+        get_platform().is_sm90
+        and model_config.is_fp4_experts
+        and not envs.SGLANG_DSV4_FP4_DEQUANT.get()
+    )
+    if sm90_mxfp4 or mega_moe_needs_token_budget(
         model_arch, model_config.hf_quant_config, cfg.quantization
     ):
-        validate_mega_moe_token_budget(server_args, model_arch)
+        validate_mega_moe_token_budget(server_args, model_arch, sm90_mxfp4=sm90_mxfp4)
 
 
 # An automatically sized request pool holds at most this many requests per
@@ -209,6 +181,38 @@ def validate_flydsl_decode_capacity(server_args: ServerArgs) -> None:
         )
 
 
+def validate_flydsl_prefill_capacity(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    prefill_tokens = 0
+    if cfg.disaggregation_mode != "decode":
+        if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+            raise ValueError(
+                "MegaMoE on ROCm requires chunked prefill to be enabled. Set "
+                "--chunked-prefill-size to a positive value."
+            )
+        prefill_tokens = cfg.chunked_prefill_size
+        if cfg.enable_prefill_cp:
+            # The gate counts the rows of one CP rank's interleave shard, which
+            # is padded to a multiple of the CP size.
+            cp_size = cfg.attn_cp_size
+            prefill_tokens = ceil_align(ceil_div(prefill_tokens, cp_size), cp_size)
+    graph = cfg.cuda_graph_config.prefill if cfg.cuda_graph_config else None
+    if graph is not None and graph.backend != Backend.DISABLED:
+        # Prefill graph capture and replay skip the per-batch MegaMoE gate.
+        prefill_tokens = max(prefill_tokens, graph.max_bs or 0, max(graph.bs or [0]))
+    mtpr = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get()
+    attn_tp_size = attn_tp_size_of(cfg)
+    if prefill_tokens > mtpr * attn_tp_size:
+        raise ValueError(
+            "MegaMoE on ROCm cannot run a prefill forward larger than "
+            "SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR x attention TP size = "
+            f"{mtpr} x {attn_tp_size} = {mtpr * attn_tp_size} tokens, but "
+            "--chunked-prefill-size (per CP rank under prefill CP) or a prefill "
+            f"CUDA graph size allows {prefill_tokens}. Lower them or raise the "
+            "env var."
+        )
+
+
 def _gathered_buffer_required_of(cfg) -> bool:
     """dp_attention.require_gathered_buffer under the megamoe backend, read from
     the resolving config."""
@@ -282,11 +286,14 @@ def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:
     return rows
 
 
-def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) -> None:
+def validate_mega_moe_token_budget(
+    server_args: ServerArgs, model_label: str, *, sm90_mxfp4: bool = False
+) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
         return
     if get_platform().is_hip:
+        validate_flydsl_prefill_capacity(server_args)
         return
 
     max_tokens_per_rank = (
@@ -294,15 +301,14 @@ def validate_mega_moe_token_budget(server_args: ServerArgs, model_label: str) ->
     )
     if cfg.disaggregation_mode != "prefill":
         request_cap = cfg.max_running_requests
-        if model_label == ERNIE5_5_MOE_ARCH and request_cap is None:
+        if (sm90_mxfp4 or model_label == ERNIE5_5_MOE_ARCH) and request_cap is None:
             request_cap = _AUTO_MAX_REQUESTS_PER_WORKER * cfg.attn_dp_size
         decode_tokens = mega_moe_decode_tokens_per_rank(cfg)
-        if (
-            model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
-            and request_cap is not None
+        if request_cap is not None and (
+            sm90_mxfp4
+            or model_label in ("KimiK31ForConditionalGeneration", ERNIE5_5_MOE_ARCH)
         ):
-            # Kimi and ERNIE run every batch through MegaMoE: an eager decode or
-            # verify past the largest graph bucket has no fallback either.
+            # Repacked experts need the eager batch to fit even past the last graph.
             eager_requests = _requests_per_rank(cfg, request_cap)
             tokens_per_request = (
                 (cfg.speculative_num_draft_tokens or 1)

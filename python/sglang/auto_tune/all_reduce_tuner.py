@@ -29,6 +29,7 @@ from typing import List, Optional
 
 from sglang.auto_tune.round import (
     add_round_arguments,
+    check_supported_architecture,
     parse_checked,
     report_failures,
     resolve_round,
@@ -67,7 +68,7 @@ example:
         default="all_reduce_tune",
         help="The directory of this sweep, with the time it started added to the name. Everything the sweep writes "
         "goes inside it: the raw results of every run under --raw-results-dir, their stacks and bug reports, and "
-        "summary_<mode>.csv and champions_<mode>.csv at the end, so --raw-results-dir and --stack-dir name places "
+        "summary_<mode>.csv and summary_<mode>.json at the end, so --raw-results-dir and --stack-dir name places "
         "inside it and cannot be absolute. Default all_reduce_tune.",
     )
     parser.add_argument(
@@ -108,6 +109,7 @@ def _sweep_directory(args: argparse.Namespace) -> Path:
 
 def main(argv: Optional[List[str]] = None) -> None:
     args = parse_checked(create_parser(), argv)
+    check_supported_architecture()
     if args.n_rounds < 1:
         sys.exit("--n-rounds must be at least 1")
     if args.seeds is not None and len(args.seeds) != args.n_rounds:

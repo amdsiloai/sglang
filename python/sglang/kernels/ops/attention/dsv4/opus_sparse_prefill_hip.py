@@ -8,11 +8,16 @@ kernel.
 """
 
 import functools
-from typing import Optional, Tuple
+import importlib
+import inspect
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as package_version
+from typing import Callable, Optional, Tuple
 
 import torch
 import triton
 import triton.language as tl
+from packaging.version import InvalidVersion, Version
 
 # (int32 indices, int32 indptr [T + 1])
 Csr = Tuple[torch.Tensor, torch.Tensor]
@@ -71,25 +76,54 @@ def combined_to_csr(
     return csr, indptr
 
 
-@functools.cache
-def opus_sparse_prefill_available() -> bool:
+# The first aiter release whose pa_sparse_prefill_opus takes num_kv_splits.
+_NUM_KV_SPLITS_SINCE = Version("0.1.25")
+
+
+def _aiter_release_takes_num_kv_splits() -> bool:
     try:
-        from aiter.ops.pa_sparse_prefill_opus import (  # noqa: F401
-            pa_sparse_prefill_opus,
-        )
-    except ImportError:
+        return Version(package_version("amd-aiter")) >= _NUM_KV_SPLITS_SINCE
+    except (PackageNotFoundError, InvalidVersion):
         return False
-    return True
+
+
+def _takes_num_kv_splits(entry: Callable) -> bool:
+    try:
+        params = inspect.signature(entry).parameters.values()
+    except (TypeError, ValueError):
+        params = ()
+    if any(p.name == "num_kv_splits" for p in params):
+        return True
+    # aiter releases before 0.1.30 hide the signature behind a (*args, **kwargs)
+    # torch_compile_guard wrapper, and Python cannot read every callable's;
+    # then the release decides.
+    hidden = all(p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD) for p in params)
+    return hidden and _aiter_release_takes_num_kv_splits()
 
 
 @functools.cache
-def _mla_sparse_prefill():
-    """aiter's sink-optional entry (aiter >= 0.1.28), else None."""
-    try:
-        from aiter.ops.mla_sparse_prefill import mla_sparse_prefill
-    except ImportError:
-        return None
-    return mla_sparse_prefill
+def _sink_free_entry() -> Optional[Tuple[Callable, bool]]:
+    """aiter's entry for a sink-free call, and whether it takes attn_sink=None.
+
+    Such a call pins num_kv_splits=1, so an entry without that keyword (aiter
+    0.1.24's pa_sparse_prefill_opus) gives None.
+    """
+    for module, name, takes_no_sink in (
+        ("aiter.ops.mla_sparse_prefill", "mla_sparse_prefill", True),
+        ("aiter.ops.pa_sparse_prefill_opus", "pa_sparse_prefill_opus", False),
+    ):
+        try:
+            entry = getattr(importlib.import_module(module), name)
+        except (ImportError, AttributeError):
+            continue
+        if _takes_num_kv_splits(entry):
+            return entry, takes_no_sink
+    return None
+
+
+def opus_sparse_prefill_without_sink_available() -> bool:
+    """Whether opus_sparse_prefill can run with attn_sink=None."""
+    return _sink_free_entry() is not None
 
 
 @functools.cache
@@ -113,16 +147,22 @@ def opus_sparse_prefill(
     indices, indptr = csr
     splits = {}
     if attn_sink is None:
+        sink_free = _sink_free_entry()
+        if sink_free is None:
+            raise RuntimeError(
+                "this aiter's OPUS sparse prefill cannot run without a sink; "
+                "check opus_sparse_prefill_without_sink_available() first"
+            )
+        entry, takes_no_sink = sink_free
         # Rows with no keys (the DSA caller's padding rows) must give zeros;
         # aiter's split-key kernel can leave them non-finite.
         splits = {"num_kv_splits": 1}
-        mla_sparse_prefill = _mla_sparse_prefill()
-        if mla_sparse_prefill is not None:
+        if takes_no_sink:
             if extend_kv is None:
                 # an empty extend list, so aiter may pick a single-source kernel
                 extend_kv = kv[:1]
                 extend_csr = (indices[:0], torch.zeros_like(indptr))
-            return mla_sparse_prefill(
+            return entry(
                 q.contiguous(),
                 kv,
                 indices,

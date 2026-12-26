@@ -8,7 +8,6 @@ from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_TEXT_MODEL_TYPE
 from sglang.srt.configs.nemotron_shortcut import TEXT_MODEL_TYPE
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -26,17 +25,6 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     is_mistral_large_5 = text_config.model_type == MISTRAL_LARGE_5_TEXT_MODEL_TYPE
     cfg = resolving_view(server_args)
     defaults = {}
-    platform = get_platform()
-    mistral_rocm = is_mistral_large_5 and platform.is_hip
-    if mistral_rocm:
-        if not platform.is_gfx95:
-            raise ValueError("Mistral 5 on ROCm requires gfx950.")
-        if cfg.moe_runner_backend not in ("auto", "triton"):
-            raise ValueError(
-                "Mistral 5 on gfx950 requires --moe-runner-backend triton."
-            )
-        if cfg.speculative_algorithm is not None:
-            raise ValueError("Mistral 5 MTP is not supported on gfx950 yet.")
     quantization = cfg.quantization
     if quantization is None and not cfg._quantization_explicitly_unset:
         # The CuTe-DSL MoE check runs before the checkpoint's quantization is
@@ -49,15 +37,11 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
         # The experts' soft-clamped squared ReLU runs on CuTe-DSL (quantized) or
         # Triton (BF16); auto would pick flashinfer_trtllm, which lacks it.
         moe_runner_backend = (
-            "flashinfer_cutedsl"
-            if not mistral_rocm and quantization in _CUTEDSL_QUANTIZATIONS
-            else "triton"
+            "flashinfer_cutedsl" if quantization in _CUTEDSL_QUANTIZATIONS else "triton"
         )
         defaults["moe_runner_backend"] = moe_runner_backend
     if is_mistral_large_5:
         defaults.update(_mistral_large_5_defaults(cfg, text_config))
-        if mistral_rocm and cfg.kv_cache_dtype == "auto":
-            defaults["kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_algorithm is not None:
         defaults.update(
             _mtp_defaults(cfg, text_config, is_mistral_large_5=is_mistral_large_5)
@@ -68,19 +52,14 @@ def apply_nemotron_shortcut_launch_defaults(server_args: Any) -> None:
     _default_per_token_activation(moe_runner_backend, quantization)
 
 
-_MISTRAL_LARGE_5_BACKEND_FIELDS = (
-    "attention_backend",
-    "prefill_attention_backend",
-    "decode_attention_backend",
-)
-
-
 def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     defaults = {}
-    for field in _MISTRAL_LARGE_5_BACKEND_FIELDS:
-        backend = getattr(cfg, field)
+    for flag, backend in (
+        ("--attention-backend", cfg.attention_backend),
+        ("--prefill-attention-backend", cfg.prefill_attention_backend),
+        ("--decode-attention-backend", cfg.decode_attention_backend),
+    ):
         if backend not in (None, "sparse_mqa"):
-            flag = "--" + field.replace("_", "-")
             raise ValueError(
                 f"Mistral 5 attention runs on the sparse_mqa backend; got {flag} {backend}."
             )
@@ -92,19 +71,30 @@ def _mistral_large_5_defaults(cfg: Any, text_config: Any) -> dict:
     if cfg.kv_cache_dtype == "auto" and text_config.dsa_fp8_kv_cache:
         # Sparse MQA reads the checkpoint's fp8_ds_mla rows.
         defaults["kv_cache_dtype"] = "fp8_e4m3"
+    if cfg.reasoning_parser is None:
+        defaults["reasoning_parser"] = "auto"
+    if cfg.tool_call_parser is None:
+        defaults["tool_call_parser"] = "auto"
+    if cfg.speculative_draft_attention_backend not in (None, "sparse_mqa"):
+        raise ValueError("Mistral 5 MTP requires sparse_mqa draft attention.")
     if cfg.page_size is None:
         # The index keys live in DeepGEMM's 64-token pages.
         defaults["page_size"] = 64
+    elif cfg.page_size != 64:
+        raise ValueError("Sparse MQA requires --page-size 64 for the DSA index.")
     return defaults
 
 
 def _mtp_defaults(cfg: Any, text_config: Any, *, is_mistral_large_5: bool) -> dict:
-    """The MTP head ships in the target checkpoint with one repeated layer
-    trained for num_nextn_predict_layers chain steps; its experts are BF16
-    (Nemotron Shortcut) or MXFP4 (Mistral 5)."""
     defaults = {}
     if cfg.speculative_draft_model_path is None:
         defaults["speculative_draft_model_path"] = cfg.model_path
+    if (
+        is_mistral_large_5
+        and cfg.speculative_draft_kv_cache_dtype is None
+        and not text_config.mtp_fp8_kv_cache
+    ):
+        defaults["speculative_draft_kv_cache_dtype"] = "bfloat16"
     if cfg.speculative_moe_runner_backend is None:
         defaults["speculative_moe_runner_backend"] = (
             "flashinfer_cutedsl" if is_mistral_large_5 else "triton"

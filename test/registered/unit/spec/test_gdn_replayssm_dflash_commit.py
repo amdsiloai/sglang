@@ -14,11 +14,16 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
     Mamba2StateShape,
 )
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
@@ -36,8 +41,18 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
+_HOOK = "sglang.srt.arg_groups.attention_hook"
 DRAFT_TOKENS = 8
+
+
+def _model_config(hf_config):
+    """The hook reads the model config to route Mamba2 SSD and KDA models, and
+    "dummy" has none."""
+    return patch(
+        f"{_HOOK}.model_config_of",
+        return_value=SimpleNamespace(hf_config=hf_config, is_draft_model=False),
+    )
 
 
 def _gdn_cache_params(num_layers=2):
@@ -96,6 +111,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,
@@ -156,26 +172,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             req_pool_indices=req_rows,
         )
 
-    def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
-        """Under unified memory the ring rows are units of the request sub-pool
-        the verify resolved, not the request rows: the commit writes those."""
-        pool, state = _gdn_pool(), _spec_state()
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9]))
-        req_rows = torch.tensor([17, 23])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
-        ):
-            hybrid.linear_attn_backend.request_units = torch.tensor([3, 8])
-            hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=req_rows,
-            )
-        self.assertEqual(commit.call_args.kwargs["replay_indices"].tolist(), [3, 8])
-
     def test_pp_rows_and_forward_track_slots(self):
         pool, state = _gdn_pool(), _spec_state()
         hybrid = _hybrid_backend(
@@ -225,6 +221,9 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
         pool.get_speculative_mamba2_params_all_layers = lambda: spec_state
         router = target_worker.model_runner.token_to_kv_pool.layer_router
         router.part_view.return_value = pool
+        target_worker.model_runner.attn_backend.replayssm_dispatcher = (
+            GDNReplaySSMDispatcher
+        )
         # The smallest batch with enough request states, and one request fewer.
         value_heads = spec_state.temporal.shape[2]
         lazy_from = -(-REPLAYSSM_LAZY_FOLD_MIN_STATES // value_heads)
@@ -249,12 +248,7 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                     "sglang.srt.speculative.spec_utils.mambaish_config",
                     return_value={"some": "config"},
                 ),
-                patch(f"{_KERNELS}.commit_gdn_replayssm_spec") as advance,
-                patch(f"{_KERNELS}.commit_gdn_replayssm_circular"),
-                patch(
-                    "sglang.kernels.ops.mamba.mamba_state_scatter_triton."
-                    "fused_conv_window_scatter_with_mask"
-                ),
+                patch(_GDN_COMMIT) as commit,
                 patch(f"{_BACKEND}.commit_ple_states_after_verify"),
             ):
                 commit_mamba_states_after_verify(
@@ -267,7 +261,7 @@ class TestGDNReplaySSMGenericCommit(CustomTestCase):
                 )
 
                 self.assertIs(
-                    advance.call_args.kwargs["fold_every_commit"],
+                    commit.call_args.kwargs["fold_every_commit"],
                     not (lazy_fold and num_requests == lazy_from),
                 )
 
@@ -298,17 +292,10 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
             "DFLASH": dict(speculative_algorithm="DFLASH"),
         }
 
-        # The checks read the model config to route Mamba2 SSD models, and
-        # "dummy" has none.
-        def model_config():
-            return patch(
-                "sglang.srt.arg_groups.attention_hook.model_config_of",
-                return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(), is_draft_model=False
-                ),
-            )
-
-        with model_config(), envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True):
+        with (
+            _model_config(Qwen3NextConfig()),
+            envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(True),
+        ):
             handle_linear_attn_backend(ServerArgs(**served))
             for name, extra in refused.items():
                 with (
@@ -318,10 +305,36 @@ class TestGDNReplaySSMLazyFoldRefusal(CustomTestCase):
                     ),
                 ):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
-        with model_config():
+        with _model_config(Qwen3NextConfig()):
             for name, extra in refused.items():
                 with self.subTest(name, opt_in=False):
                     handle_linear_attn_backend(ServerArgs(**{**served, **extra}))
+
+    def test_kda_ignores_the_lazy_fold(self):
+        """The KDA commit folds every accepted window, so the GDN opt-in does not
+        refuse a KDA configuration or change its warning."""
+        from sglang.srt.arg_groups.attention_hook import handle_linear_attn_backend
+        from sglang.srt.server_args import ServerArgs
+
+        for algorithm, lazy_fold in itertools.product(
+            ("DSPARK", "DFLASH"), (False, True)
+        ):
+            with (
+                self.subTest(algorithm=algorithm, lazy_fold=lazy_fold),
+                _model_config(KimiLinearConfig()),
+                envs.SGLANG_OPT_GDN_REPLAYSSM_LAZY_FOLD.override(lazy_fold),
+                self.assertLogs(_HOOK, "WARNING") as logs,
+            ):
+                handle_linear_attn_backend(
+                    ServerArgs(
+                        model_path="dummy",
+                        enable_linear_replayssm_spec=True,
+                        mamba_ssm_dtype="bfloat16",
+                        linear_attn_decode_backend="triton",
+                        speculative_algorithm=algorithm,
+                    )
+                )
+                self.assertNotIn("would not fit", "\n".join(logs.output))
 
 
 class TestGDNRaggedVerifyRefusal(CustomTestCase):

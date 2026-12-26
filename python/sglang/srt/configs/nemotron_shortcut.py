@@ -95,7 +95,6 @@ def check_supported_text_config(text_config: PretrainedConfig) -> None:
 
 
 def is_nemotron_shortcut_text_config(config: PretrainedConfig) -> bool:
-    """Nemotron Shortcut, or Mistral 5 on the same stack."""
     return config.model_type == TEXT_MODEL_TYPE or is_mistral_large_5_text_config(
         config
     )
@@ -183,8 +182,6 @@ def sdsa_index_head_dim(hf_config: PretrainedConfig) -> Optional[int]:
 
 
 def uses_sparse_mqa(hf_config: PretrainedConfig) -> bool:
-    """Whether sparse MQA serves this model's attention: Mistral 5, target and
-    MTP draft (layers/attention/sparse_mqa_backend.py)."""
     return isinstance(hf_config, PretrainedConfig) and is_mistral_large_5_text_config(
         hf_config.get_text_config()
     )

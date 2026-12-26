@@ -3,6 +3,7 @@ and its fused decode routing."""
 
 import torch
 
+from sglang.kernels.ops.communication.inkling2_comm import all_reduce
 from sglang.kernels.ops.gemm import inkling2_marlin_sm90 as marlin_sm90
 from sglang.kernels.ops.gemm.inkling2_linear import linear_k_group_partials
 from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
@@ -47,8 +48,7 @@ def moe_forward(moe, x, combine):
         return forward_experts(moe.experts, x, weights, ids, False, route, quantized)
     out = forward_experts(moe.experts, x, weights, ids, True, route, quantized)
     if get_parallel().moe_tp_size > 1:
-        # all_reduce stages through NVLink multicast, which ROCm lacks.
-        out = get_parallel().moe_tp_group.all_reduce(out)
+        out = all_reduce(out, get_parallel().moe_tp_group)
     return out
 
 

@@ -24,7 +24,6 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.runner import get_is_capture_mode
-from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
     MlaQLatent,
@@ -39,6 +38,7 @@ from sglang.srt.models.deepseek_v2 import (
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
+from sglang.srt.utils import is_hip
 
 _LEROPE_ALPHA = "model.lerope_alpha"
 
@@ -74,9 +74,16 @@ class IdentityRotaryEmbedding(nn.Module):
         return query, key
 
 
-class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
-    use_rocm_q_latent_hook = True
+def _kv_readers_are_nope(config: PretrainedConfig, layer_id: int) -> bool:
+    # A provider's consumers attend through its attn_mqa, so all of them count.
+    return all(
+        layer_flag(config, "nope_layer_flags", reader)
+        for reader, source in enumerate(kv_source_layer_ids(config))
+        if source == layer_id
+    )
 
+
+class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def __init__(
         self,
         config: PretrainedConfig,
@@ -102,6 +109,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             quant_config=quant_config,
             prefix=prefix,
             skip_rope=skip_rope or not has_rope,
+            is_nope_layer=not has_rope and _kv_readers_are_nope(config, layer_id),
             **kwargs,
         )
         self.has_rope = has_rope
@@ -356,7 +364,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            hidden_states,
             positions,
             forward_batch,
         )
@@ -396,7 +404,9 @@ class MistralLarge4Model(DeepseekV2Model):
                 requires_grad=False,
             )
         self._share_provider_attention()
-        self._skip_rope_on_nope_indexers()
+        # On SM100 the Indexer builds these layers with skip_rope instead.
+        if not get_platform().is_sm100:
+            self._skip_rope_on_nope_indexers()
         self._configure_moe_layers()
 
     def forward(
@@ -495,36 +505,6 @@ _COMPILED_ML4_REMAPPING = tuple(
 )
 _EXPERT_WEIGHT_RE = re.compile(r"layers\.(\d+)\.experts\.(\d+)\.(w[123])\.(\w+)")
 _EXPERT_PROJ_MAP = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
-
-# A Quark export names modules by checkpoint tensor (``layers.1.attention.wq``) in
-# ``exclude`` and ``layer_quant_config``; QuarkConfig matches module prefixes, so
-# both are renamed to this model's modules. Names a rule leaves alone (MTP draft and
-# vision modules) are dropped: the draft ships BF16 and the vision tower is built
-# without a quant config.
-MISTRAL_LARGE_4_QUARK_MAPPER = WeightsMapper(
-    orig_to_new_substr={".attention.indexer.": ".self_attn.indexer."},
-    orig_to_new_prefix={
-        "layers.": "model.layers.",
-        "output": "lm_head",
-        "mtp_dspark.": None,
-        "vision_encoder.": None,
-        "patch_merger.": None,
-        "vision_language_adapter.": None,
-    },
-    orig_to_new_suffix={
-        ".attention.wq": ".self_attn.q_proj",
-        ".attention.wo": ".self_attn.o_proj",
-        ".attention.wkv_a_with_mqa": ".self_attn.kv_a_proj_with_mqa",
-        ".attention.wkv_b": ".self_attn.kv_b_proj",
-        ".feed_forward.w1": ".mlp.gate_proj",
-        ".feed_forward.w2": ".mlp.down_proj",
-        ".feed_forward.w3": ".mlp.up_proj",
-        ".shared_experts.w1": ".mlp.shared_experts.gate_proj",
-        ".shared_experts.w2": ".mlp.shared_experts.down_proj",
-        ".shared_experts.w3": ".mlp.shared_experts.up_proj",
-        ".gate": ".mlp.gate",
-    },
-)
 
 _ROUTED_EXPERTS = re.compile(r"layers\.(\d+)\.experts")
 _PACKED_SHARDS = {".gate_proj": ".gate_up_proj", ".up_proj": ".gate_up_proj"}
@@ -642,29 +622,8 @@ def _check_context_parallel_layout() -> None:
         )
 
 
-def _is_quark_checkpoint(hf_config: PretrainedConfig) -> bool:
-    text_config = getattr(hf_config, "text_config", None) or hf_config
-    quant_config = getattr(text_config, "quantization_config", None) or getattr(
-        hf_config, "quantization_config", None
-    )
-    if quant_config is not None and not isinstance(quant_config, dict):
-        quant_config = quant_config.to_dict()
-    return bool(quant_config) and quant_config.get("quant_method") == "quark"
-
-
 class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
     model_cls = MistralLarge4Model
-    # Fused modules a Quark config must unfuse to find the per-shard layer specs.
-    # Own dict: the DeepSeek base mutates its class-level mapping.
-    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
-
-    @classmethod
-    def get_hf_to_sglang_mapper(
-        cls, hf_config: PretrainedConfig
-    ) -> Optional[WeightsMapper]:
-        # ModelOpt and FP8 configs already carry this model's module names (see
-        # mistral_large_4_modelopt_layers and _remap_mistral_large_4_args).
-        return MISTRAL_LARGE_4_QUARK_MAPPER if _is_quark_checkpoint(hf_config) else None
 
     def __init__(
         self,
@@ -676,6 +635,11 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             raise NotImplementedError(
                 f"index_kv_dtype={config.index_kv_dtype!r} is not supported; "
                 "the DSA indexer cache is FP8."
+            )
+        if is_hip():
+            raise ValueError(
+                "Mistral Large 4 is not supported on ROCm: its KV-sharing "
+                "attention implements only the CUDA MLA path."
             )
         _check_context_parallel_layout()
         if isinstance(quant_config, ModelOptMixedPrecisionConfig):
@@ -720,10 +684,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
             and getattr(quant_config, "weight_block_size", None) is not None
         )
         mixed_precision = isinstance(quant_config, ModelOptMixedPrecisionConfig)
-        # Quark names every scale ``weight_scale``; block-FP8 modules (attention,
-        # shared experts, dense layer) keep theirs in ``weight_scale_inv``, while
-        # the routed MXFP4 experts keep ``weight_scale``.
-        is_block_fp8_layer = getattr(quant_config, "is_block_fp8_layer", None)
         for name, tensor in weights:
             target = mistral_large_4_weight_name(
                 name, kv_sources=kv_sources, block_quant=block_quant
@@ -740,14 +700,6 @@ class MistralLarge4ForCausalLM(DeepseekV3ForCausalLM):
                 # ModelOpt stores block-FP8 scales as [out_blocks, 1, in_blocks, 1].
                 target = target.removesuffix(".weight_scale") + ".weight_scale_inv"
                 tensor = tensor.squeeze(-1).squeeze(1)
-            if (
-                is_block_fp8_layer is not None
-                and target is not None
-                and target.endswith(".weight_scale")
-                and ".mlp.experts." not in target
-                and is_block_fp8_layer(target.removesuffix(".weight_scale"))
-            ):
-                target = target.removesuffix(".weight_scale") + ".weight_scale_inv"
             if target is not None:
                 loaded_names.add(target)
                 yield target, tensor

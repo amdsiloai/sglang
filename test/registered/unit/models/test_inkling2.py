@@ -3,7 +3,6 @@
 import base64
 import copy
 import io
-import json
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -16,19 +15,16 @@ from safetensors.torch import load, save
 from torch import nn
 
 from sglang.srt.configs.inkling2 import Inkling2ModelConfig
-from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_module
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_loader.utils import set_default_torch_dtype
-from sglang.srt.models import inkling2 as inkling2_model
 from sglang.srt.models.inkling2 import (
     Inkling2ForConditionalGeneration,
     Inkling2LogitsProcessor,
 )
 from sglang.srt.models.inkling2_vision import Inkling2VisionEncoder
-from sglang.srt.models.inkling_common import inkling2_expert_placement as placement
 from sglang.srt.models.inkling_common import inkling2_moe as moe
 from sglang.srt.models.inkling_common.inkling2_attn import (
     SLICED_QKVR_MIN_TOKENS,
@@ -42,12 +38,11 @@ from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
 from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
 from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
 
 # The released checkpoint's config.json.
@@ -470,6 +465,7 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
         spec_algorithm=None,
         chunked_req=SimpleNamespace(extend_end=1, origin_input_ids=[1, token_id]),
+        device="cpu",
     )
     assert batch.chunked_req_next_prompt_token == expected
 
@@ -520,77 +516,6 @@ def test_multiple_images_have_independent_attention(encoder):
     assert torch.isfinite(expected).all()
     assert torch.equal(expected[:1], actual[:1])
     assert not torch.equal(expected[1:], actual[1:])
-
-
-class _GatherGroup:
-    """One rank of a simulated attention TP group; `gathered` holds every rank's shard."""
-
-    def __init__(self, rank, world_size, gathered):
-        self.rank_in_group, self.world_size, self.gathered = rank, world_size, gathered
-        self.local = None
-
-    def all_gather_into_tensor(self, output, input_):
-        self.local = input_.clone()
-        if self.gathered is not None:
-            output.copy_(self.gathered)
-
-
-@pytest.mark.parametrize("world_size", [2, 3, 8])
-def test_data_parallel_image_encode_matches_per_image_encode(encoder, world_size):
-    """Every rank returns the per-image embeddings in item order, whichever rank encoded each."""
-    grids = [[[1, 1, 1]], [[1, 1, 2], [1, 2, 2]], [[1, 1, 1]], [[1, 2, 1]]]
-    items = [
-        SimpleNamespace(
-            feature=torch.randn(
-                sum(h * w for _, h, w in g), 2, 4, 4, 3, dtype=torch.bfloat16
-            ),
-            model_specific_data={"vision_grid_thw": torch.tensor(g)},
-        )
-        for g in grids
-    ]
-    all_grids = torch.cat(
-        [item.model_specific_data["vision_grid_thw"] for item in items]
-    )
-    stance = "force_eager" if is_host_cpu_arm64() else "default"
-    with torch.compiler.set_stance(stance), torch.inference_mode():
-        expected = torch.cat(
-            [
-                encoder(pixels, grid[None])
-                for item in items
-                for pixels, grid in zip(
-                    item.feature.split(
-                        [
-                            h * w
-                            for _, h, w in item.model_specific_data[
-                                "vision_grid_thw"
-                            ].tolist()
-                        ]
-                    ),
-                    item.model_specific_data["vision_grid_thw"],
-                )
-            ]
-        )
-
-        def encode(group):
-            return inkling2_model._encode_images_data_parallel(
-                visual=encoder,
-                items=items,
-                grids=all_grids,
-                hidden_size=24,
-                group=group,
-                device=torch.device("cpu"),
-            )
-
-        shards = []
-        for rank in range(world_size):
-            group = _GatherGroup(rank, world_size, gathered=None)
-            encode(group)
-            shards.append(group.local)
-        gathered = torch.cat(shards)
-        for rank in range(world_size):
-            assert torch.equal(
-                encode(_GatherGroup(rank, world_size, gathered)), expected
-            )
 
 
 def _processor():
@@ -1541,108 +1466,58 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                 )
 
 
-# ===== Static expert placement =====
-PLACE_EXPERTS, PLACE_EP, PLACE_HIDDEN, PLACE_TOPK = 16, 4, 8, 2
+def test_stack_into_rows_keeps_reloads_visible():
+    """Norm weights stacked after loading stay rows of the stack: a reload into a
+    parameter (param.data.copy_) updates the stack, which captured graphs read."""
+    from sglang.srt.models.inkling2 import _stack_into_rows
+
+    params = [nn.Parameter(torch.full((4,), float(i))) for i in range(3)]
+    stacked = _stack_into_rows(params)
+    assert torch.equal(stacked, torch.arange(3.0)[:, None].expand(3, 4))
+    params[2].data.copy_(torch.full((4,), 7.0))
+    assert torch.equal(stacked[2], torch.full((4,), 7.0))
+    assert params[1].data_ptr() == stacked[1].data_ptr()
 
 
-@pytest.fixture
-def placement_cache():
-    placement._load_placement.cache_clear()
-    yield
-    placement._load_placement.cache_clear()
+@pytest.mark.parametrize("pre_affine", [False, True])
+def test_rocm_prepare_loop_stacks_qkv_norms(monkeypatch, pre_affine):
+    """On ROCm, prepare_loop makes each global layer's q / k / v norm weights (and
+    pre-weights) rows of one tensor, which the attention residual reads as a view;
+    local layers are left alone."""
+    from sglang.srt.models import inkling2
+    from sglang.srt.models.inkling2 import Inkling2CausalLLM
 
+    # off gfx950: these layers have no attention for the gfx950 UA projection refresh
+    monkeypatch.setattr(inkling2, "is_gfx95_supported", lambda: False)
 
-# The model's experts in slot order: every rank's loaded rows, concatenated.
-def _placement_experts(full, slots):
-    rows = []
-    for rank in range(PLACE_EP):
-        shard = SimpleNamespace(
-            expert_slots=slots,
-            num_global_experts=PLACE_EXPERTS,
-            ep_size=PLACE_EP,
-            ep_rank=rank,
-        )
-        rows.append(moe.Inkling2Experts._local_expert_rows(shard, full))
-    return torch.cat(rows)
-
-
-# Reference routed MoE: top-k over biased gate scores, weighted sum of expert outputs.
-def _placement_moe(gate_weight, gate_bias, experts, x):
-    scores = x @ gate_weight.T + gate_bias
-    weights, ids = scores.softmax(-1).topk(PLACE_TOPK, dim=-1)
-    return torch.einsum(
-        "tk,tkd->td", weights, torch.einsum("tkdh,th->tkd", experts[ids], x)
-    )
-
-
-def test_placement_preserves_routed_output():
-    """Slot s must hold logical expert slots[s] in the gate weight, the gate bias,
-    and the expert shards; the inverse permutation anywhere routes to the wrong expert.
-    Loads through the loaders the gate attaches, so an unattached loader also fails."""
-    torch.manual_seed(0)
-    gate_weight = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN)
-    gate_bias = torch.randn(PLACE_EXPERTS)
-    experts = torch.randn(PLACE_EXPERTS, PLACE_HIDDEN, PLACE_HIDDEN)
-    x = torch.randn(32, PLACE_HIDDEN)
-    slots = torch.randperm(PLACE_EXPERTS)
-
-    config = SimpleNamespace(
-        num_experts_per_tok=PLACE_TOPK,
-        route_scale=1.0,
-        n_routed_experts=PLACE_EXPERTS,
-        hidden_size=PLACE_HIDDEN,
-        use_gate_bias=True,
-    )
-    gate = moe.Inkling2Gate(config, expert_slots=slots)
-    gate.weight.weight_loader(gate.weight, gate_weight)
-    gate.bias.weight_loader(gate.bias, gate_bias)
-
-    placed = _placement_moe(
-        gate.weight.data, gate.bias.data, _placement_experts(experts, slots), x
-    )
-    torch.testing.assert_close(
-        placed, _placement_moe(gate_weight, gate_bias, experts, x)
-    )
-
-
-def test_contiguous_when_unset(placement_cache):
-    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(None):
-        assert (
-            placement.expert_slots_for_layer(
-                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
-            )
-            is None
+    def norm(i):
+        return SimpleNamespace(
+            weight=nn.Parameter(torch.full((4,), float(i))),
+            pre_weight=nn.Parameter(torch.full((4,), 10.0 + i)) if pre_affine else None,
         )
 
-
-def test_rejects_non_permutation(tmp_path, placement_cache):
-    """A slot list that repeats or drops an expert would load silently and misroute."""
-    path = tmp_path / "placement.json"
-    order = list(range(PLACE_EXPERTS))
-    order[-1] = 0
-    path.write_text(json.dumps({"slots": {"0": order}}))
-    with envs.SGLANG_OPT_INKLING2_EXPERT_PLACEMENT_FILE.override(str(path)):
-        with pytest.raises(ValueError, match="not a permutation"):
-            placement.expert_slots_for_layer(
-                layer_id=0, num_experts=PLACE_EXPERTS, ep_size=PLACE_EP
-            )
-
-
-def test_balance_keeps_shard_size_and_lowers_max_load():
-    """Kernels assume E/ep experts per rank; balancing must hold that while it
-    lowers the most loaded rank of an index-correlated popularity."""
-    counts = [1000 // (e + 1) for e in range(PLACE_EXPERTS)]
-    slots = placement.balance_slots(counts, PLACE_EP)
-    per_rank = PLACE_EXPERTS // PLACE_EP
-    assert sorted(slots) == list(range(PLACE_EXPERTS))
-
-    def max_load(order):
-        return max(
-            sum(counts[e] for e in order[r * per_rank : (r + 1) * per_rank])
-            for r in range(PLACE_EP)
-        )
-
-    assert max_load(slots) < max_load(list(range(PLACE_EXPERTS)))
+    glob = SimpleNamespace(
+        is_local=False,
+        q_input_norm=norm(0),
+        k_input_norm=norm(1),
+        v_input_norm=norm(2),
+        _qkv_norm_weight=None,
+    )
+    local = SimpleNamespace(is_local=True, _qkv_norm_weight=None)
+    llm = SimpleNamespace(
+        layers=[local, glob], config=SimpleNamespace(loop_config=None)
+    )
+    with override_platform(is_hip=True, is_sm120=False):
+        Inkling2CausalLLM.prepare_loop(llm)
+    norms = (glob.q_input_norm, glob.k_input_norm, glob.v_input_norm)
+    stacked = glob._qkv_norm_weight
+    assert [n.weight.data_ptr() for n in norms] == [r.data_ptr() for r in stacked]
+    if pre_affine:
+        base = norms[0].pre_weight
+        assert [n.pre_weight.data_ptr() for n in norms] == [
+            base.data_ptr() + i * 4 * base.element_size() for i in range(3)
+        ]
+    assert local._qkv_norm_weight is None
 
 
 if __name__ == "__main__":

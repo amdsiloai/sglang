@@ -1,18 +1,9 @@
-# Adapted from the Triton sparse MQA kernels of Mistral's NemoChonk reference
-# implementation (https://github.com/mistral/Mistral5-NemoChonk-Preview).
-"""Triton sparse MQA over ``[K (256) | V (256)]`` rows, the FlashMLA SM100
-sparse-MQA fallback.
+# Adapted from https://github.com/mistral/Mistral5-NemoChonk-Preview
+"""Triton sparse MQA fallback kernels over BF16 and 528-byte ``fp8_ds_mla`` rows.
 
-- ``triton_sparse_mqa_fwd``: BF16 ``[K | V]`` rows.
-- ``triton_sparse_mqa_fp8_fwd``: 528-byte ``fp8_ds_mla`` rows
-  ``[K e4m3 (256) | V e4m3 (256) | 4 fp32 power-of-two scales]``.
-- ``triton_sparse_mqa_fp8_gather_bf16``: exact dequantization of selected FP8
-  rows into a BF16 ``[K | V]`` workspace.
-
-The attention kernels take 1..128 query heads, a per-row ``topk_length``, and
-mask ``-1`` / out-of-range indices without reading those rows; they return
-``(out, max_logits, lse)`` with a natural-log LSE (``+inf`` on empty rows).
-They run on SM90 and SM100. BF16 also runs on gfx950.
+Supports 1..128 query heads, per-row ``topk_length``, and ``-1`` / out-of-range
+index masking without reading masked rows; returns ``(out, max_logits, lse)``
+with natural-log LSE (``+inf`` on empty rows).
 """
 
 import functools
@@ -31,7 +22,7 @@ _MAX_NUM_HEADS = 128
 
 _BLOCK_N = 64
 _MERGE_BLOCK_DV = 128
-_KV_SPLITS_CANDIDATES = (1, 2, 4, 8, 16)
+_MAX_KV_SPLITS = 64
 _MIN_TOPK_PER_SPLIT = 128
 _MIN_TOPK_PER_EXTRA_SPLIT = 256
 
@@ -44,7 +35,6 @@ def _online_softmax_update(
     e_max: tl.tensor,
     e_sum: tl.tensor,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
-    """Exact online-softmax step in base-2 without a finite logit sentinel."""
     qk = tl.where(mask_h[:, None] & mask_kv[None, :], qk, -float("inf"))
     tile_max = tl.max(qk, axis=1)
     n_e_max = tl.maximum(tile_max, e_max)
@@ -141,13 +131,7 @@ def _compute_fp8_tile(
     BLOCK_N: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
 ) -> tuple[tl.tensor, tl.tensor, tl.tensor, tl.tensor]:
-    """Direct FP8 `fp8_ds_mla` sparse MQA loop.
-
-    Each 528-byte row holds `[K0(128) | K1(128) | V0(128) | V1(128) | 4 fp32
-    power-of-two scales]`. Factoring each 128-element group's scalar scale out
-    of the dot product avoids per-element dequantization of K and V tiles while
-    preserving exact power-of-two scaling.
-    """
+    # 528B row: [K0(128) | K1(128) | V0(128) | V1(128) | 4 FP32 pow2 scales]; factor scales out of dot.
     offs_g = tl.arange(0, GROUP_SIZE)
     q_base = q_ptr + cur_q * stride_q_token + cur_head[:, None] * stride_q_head
     q0 = tl.load(q_base + offs_g[None, :], mask=mask_h[:, None], other=0.0)
@@ -582,133 +566,46 @@ def _sparse_mqa_fp8_split_kernel(
     tl.store(mid_max_ptr + mlse_off, max_l, mask=mask_h)
 
 
-@triton.jit(do_not_specialize=["h_q"])
+@triton.jit
 def _sparse_mqa_merge_kernel(
-    mid_out_ptr: tl.tensor,
-    mid_lse_ptr: tl.tensor,
-    mid_max_ptr: tl.tensor,
-    out_ptr: tl.tensor,
-    max_logits_ptr: tl.tensor,
-    lse_ptr: tl.tensor,
-    h_q: tl.tensor,
-    stride_mid_token: tl.tensor,
-    stride_mid_head: tl.tensor,
-    stride_mid_split: tl.tensor,
-    stride_mlse_token: tl.tensor,
-    stride_mlse_head: tl.tensor,
-    stride_mlse_split: tl.tensor,
-    stride_out_token: tl.tensor,
-    stride_out_head: tl.tensor,
-    stride_lse_token: tl.tensor,
-    stride_lse_head: tl.tensor,
+    mid_out_ptr,
+    mid_lse_ptr,
+    mid_max_ptr,
+    out_ptr,
+    max_logits_ptr,
+    lse_ptr,
+    stride_out_token,
+    stride_out_head,
     NUM_KV_SPLITS: tl.constexpr,
-    BLOCK_H: tl.constexpr,
-    BLOCK_DV_TILE: tl.constexpr,
-) -> None:
-    cur_q = tl.program_id(0).to(tl.int64)
-    cur_head_group = tl.program_id(1)
-    cur_dv_tile = tl.program_id(2)
-    cur_head = cur_head_group * BLOCK_H + tl.arange(0, BLOCK_H)
-    mask_h = cur_head < h_q
-    offs_dv = cur_dv_tile * BLOCK_DV_TILE + tl.arange(0, BLOCK_DV_TILE)
-
-    e_max = tl.full([BLOCK_H], -float("inf"), dtype=tl.float32)
-    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
-    max_l = tl.full([BLOCK_H], -float("inf"), dtype=tl.float32)
-    acc = tl.zeros([BLOCK_H, BLOCK_DV_TILE], dtype=tl.float32)
-
-    mid_base = (
-        mid_out_ptr + cur_q * stride_mid_token + cur_head[:, None] * stride_mid_head
-    )
-    mlse_base = cur_q * stride_mlse_token + cur_head * stride_mlse_head
-
-    for s in tl.static_range(NUM_KV_SPLITS):
-        tv = tl.load(
-            mid_base + s * stride_mid_split + offs_dv[None, :],
-            mask=mask_h[:, None],
-            other=0.0,
-        )
-        tlogic = tl.load(
-            mid_lse_ptr + mlse_base + s * stride_mlse_split,
-            mask=mask_h,
-            other=-float("inf"),
-        )
-        tmax = tl.load(
-            mid_max_ptr + mlse_base + s * stride_mlse_split,
-            mask=mask_h,
-            other=-float("inf"),
-        )
-        max_l = tl.maximum(max_l, tmax)
-        n_e_max = tl.maximum(tlogic, e_max)
-        safe_max = tl.where(n_e_max == -float("inf"), 0.0, n_e_max)
-        old_scale = tl.exp(e_max - safe_max)
-        exp_logic = tl.exp(tlogic - safe_max)
-        acc = acc * old_scale[:, None] + exp_logic[:, None] * tv
-        e_sum = e_sum * old_scale + exp_logic
-        e_max = n_e_max
-
-    has_valid = e_sum > 0.0
-    e_sum_safe = tl.where(has_valid, e_sum, 1.0)
-
-    tl.store(
-        out_ptr
-        + cur_q * stride_out_token
-        + cur_head[:, None] * stride_out_head
-        + offs_dv[None, :],
-        tl.where(has_valid[:, None], acc / e_sum_safe[:, None], 0.0).to(
-            out_ptr.dtype.element_ty
-        ),
-        mask=mask_h[:, None],
-    )
-    if cur_dv_tile == 0:
-        lse = tl.where(
-            has_valid,
-            e_max + tl.log(e_sum_safe),
-            float("inf"),
-        )
-        lse_off = cur_q * stride_lse_token + cur_head * stride_lse_head
-        tl.store(lse_ptr + lse_off, lse, mask=mask_h)
-        tl.store(max_logits_ptr + lse_off, max_l, mask=mask_h)
-
-
-@triton.jit(
-    do_not_specialize=["s_kv", "num_rows"],
-    do_not_specialize_on_alignment=["rows_ptr"],
-)
-def _gather_mqa_fp8_rows_kernel(
-    kv_fp8_ptr: tl.tensor,
-    kv_u8_ptr: tl.tensor,
-    kv_row_stride: tl.tensor,
-    s_kv: tl.tensor,
-    rows_ptr: tl.tensor,
-    num_rows: tl.tensor,
-    out_ptr: tl.tensor,
-    out_row_stride: tl.tensor,
-    GROUP_SIZE: tl.constexpr,
-) -> None:
+    BLOCK_S: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_DV: tl.constexpr,
+):
+    # One CTA per head and value tile. Reduce all splits in parallel, including
+    # empty splits when the causal window is shorter than NUM_KV_SPLITS.
     row = tl.program_id(0).to(tl.int64)
-    if row >= num_rows:
-        return
-    idx = tl.load(rows_ptr + row)
-    valid = (idx >= 0) & (idx < s_kv)
-    src_off = idx.to(tl.int64) * kv_row_stride
-    dst_base = out_ptr + row * out_row_stride
-    cols = tl.arange(0, GROUP_SIZE)
-    scale_base = kv_u8_ptr + src_off + 4 * GROUP_SIZE
-    for g in tl.static_range(4):
-        scale = tl.load(
-            (scale_base + g * 4).to(tl.pointer_type(tl.float32)),
-            mask=valid,
-            other=0.0,
-        )
-        vals = tl.load(
-            kv_fp8_ptr + src_off + g * GROUP_SIZE + cols,
-            mask=valid,
-            other=0.0,
-        ).to(tl.float32)
+    head = tl.program_id(1)
+    tile = tl.program_id(2)
+    idx = row * tl.num_programs(1) + head
+    splits = tl.arange(0, BLOCK_S)
+    valid = splits < NUM_KV_SPLITS
+    offsets = idx * NUM_KV_SPLITS + splits
+    scores = tl.load(mid_lse_ptr + offsets, valid, -float("inf"))
+    peak = tl.max(scores, axis=0)
+    weights = tl.exp(scores - tl.where(peak == -float("inf"), 0.0, peak))
+    total = tl.sum(weights, axis=0)
+    weights /= tl.where(total > 0.0, total, 1.0)
+    cols = tile * BLOCK_DV + tl.arange(0, BLOCK_DV)
+    values = tl.load(
+        mid_out_ptr + offsets[:, None] * HEAD_DIM + cols[None, :], valid[:, None], 0.0
+    )
+    acc = tl.sum(weights[:, None] * values, axis=0)
+    tl.store(out_ptr + row * stride_out_token + head * stride_out_head + cols, acc)
+    if tile == 0:
+        maxima = tl.load(mid_max_ptr + offsets, valid, -float("inf"))
+        tl.store(max_logits_ptr + idx, tl.max(maxima, axis=0))
         tl.store(
-            dst_base + g * GROUP_SIZE + cols,
-            (vals * scale).to(tl.bfloat16),
+            lse_ptr + idx, tl.where(total > 0.0, peak + tl.log(total), float("inf"))
         )
 
 
@@ -719,9 +616,13 @@ def _choose_num_kv_splits(
     baseline = num_tokens * num_head_groups
     if baseline <= 0 or index_topk <= _MIN_TOPK_PER_SPLIT:
         return 1
+    # Tiny decode/verify batches leave a single head group per query.
+    # A 32-key tile exposes up to 64 independent CTAs for each such row.
+    if num_tokens <= 8:
+        return min(_MAX_KV_SPLITS, triton.next_power_of_2(index_topk // 32))
     max_useful = min(
         triton.next_power_of_2(max(1, index_topk // _MIN_TOPK_PER_SPLIT)),
-        max(_KV_SPLITS_CANDIDATES),
+        _MAX_KV_SPLITS,
     )
     num_splits = 1
     while num_splits < max_useful and (
@@ -814,25 +715,19 @@ def _run_sparse_mqa(
     if s_q == 0:
         return out, max_logits, lse
 
-    is_hip = torch.version.hip is not None
-    block_h = 16 if is_hip else _block_h_for(h_q)
-    block_n = 32 if is_hip else _BLOCK_N
+    block_h = _block_h_for(h_q)
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:
         sm_count = _num_sms(q.device.index)
         num_splits = _choose_num_kv_splits(s_q, num_head_groups, index_topk, sm_count)
     else:
-        num_splits = min(num_splits, max(_KV_SPLITS_CANDIDATES))
+        num_splits = min(num_splits, _MAX_KV_SPLITS)
 
     has_topk_length = topk_length is not None
     topk_len_arg = topk_length if topk_length is not None else q
     sm_scale_log2 = float(sm_scale) * LOG2E
     num_warps = 4 if block_h <= 32 else 8
-    # Match the gfx950 MFMA tile in vLLM's AMD sparse MQA reference.
-    bf16_options = (
-        {"num_stages": 1, "matrix_instr_nonkdim": 16} if is_hip else {"num_stages": 2}
-    )
 
     if num_splits == 1:
         grid = (s_q, num_head_groups)
@@ -888,12 +783,12 @@ def _run_sparse_mqa(
                 lse.stride(1),
                 sm_scale_log2,
                 BLOCK_H=block_h,
-                BLOCK_N=block_n,
+                BLOCK_N=_BLOCK_N,
                 HEAD_DIM=_HEAD_DIM,
                 HAS_TOPK_LENGTH=has_topk_length,
                 LOGE2_VAL=LOGE2,
                 num_warps=num_warps,
-                **bf16_options,
+                num_stages=2,
             )
         return out, max_logits, lse
 
@@ -902,6 +797,7 @@ def _run_sparse_mqa(
     )
     mid_lse = torch.empty((s_q, h_q, num_splits), dtype=torch.float32, device=q.device)
     mid_max = torch.empty((s_q, h_q, num_splits), dtype=torch.float32, device=q.device)
+    split_n = 32 if index_topk <= 32 * num_splits else _BLOCK_N
     split_grid = (s_q, num_head_groups, num_splits)
     if is_fp8:
         _sparse_mqa_fp8_split_kernel[split_grid](
@@ -929,7 +825,7 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=_BLOCK_N,
+            BLOCK_N=split_n,
             GROUP_SIZE=_GROUP_SIZE,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
@@ -961,36 +857,28 @@ def _run_sparse_mqa(
             sm_scale_log2,
             NUM_KV_SPLITS=num_splits,
             BLOCK_H=block_h,
-            BLOCK_N=block_n,
+            BLOCK_N=split_n,
             HEAD_DIM=_HEAD_DIM,
             HAS_TOPK_LENGTH=has_topk_length,
             LOGE2_VAL=LOGE2,
             num_warps=num_warps,
-            **bf16_options,
+            num_stages=2,
         )
 
     num_dv_tiles = _HEAD_DIM // _MERGE_BLOCK_DV
-    _sparse_mqa_merge_kernel[(s_q, num_head_groups, num_dv_tiles)](
+    _sparse_mqa_merge_kernel[(s_q, h_q, num_dv_tiles)](
         mid_out,
         mid_lse,
         mid_max,
         out,
         max_logits,
         lse,
-        h_q,
-        mid_out.stride(0),
-        mid_out.stride(1),
-        mid_out.stride(2),
-        mid_lse.stride(0),
-        mid_lse.stride(1),
-        mid_lse.stride(2),
         out.stride(0),
         out.stride(1),
-        lse.stride(0),
-        lse.stride(1),
         NUM_KV_SPLITS=num_splits,
-        BLOCK_H=block_h,
-        BLOCK_DV_TILE=_MERGE_BLOCK_DV,
+        BLOCK_S=triton.next_power_of_2(num_splits),
+        HEAD_DIM=_HEAD_DIM,
+        BLOCK_DV=_MERGE_BLOCK_DV,
         num_warps=4,
     )
     return out, max_logits, lse
@@ -1042,52 +930,3 @@ def triton_sparse_mqa_fp8_fwd(
         num_splits,
         is_fp8=True,
     )
-
-
-def triton_sparse_mqa_fp8_gather_bf16(
-    kv: torch.Tensor,
-    rows: torch.Tensor,
-    out: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Dequantize selected 528-byte FP8 sparse MQA rows into BF16 `[K | V]`
-    rows, writing zeros for row indices outside `[0, kv.shape[0])`."""
-    assert kv.ndim == 3 and kv.shape[1] == 1 and kv.shape[2] == FP8_ROW_BYTES, (
-        f"Expected kv shape (S_kv, 1, {FP8_ROW_BYTES}), got {tuple(kv.shape)}"
-    )
-    assert kv.dtype == torch.uint8, f"Expected uint8 FP8 kv cache, got {kv.dtype}"
-    assert kv.stride(-1) == 1 and kv.data_ptr() % 4 == 0 and kv.stride(0) % 4 == 0, (
-        f"Expected 4-byte aligned FP8 kv with contiguous rows, got "
-        f"ptr%4={kv.data_ptr() % 4} and strides {kv.stride()}"
-    )
-    assert rows.ndim == 1 and rows.dtype == torch.int32 and rows.stride(-1) == 1, (
-        f"Expected contiguous 1D int32 rows, got {rows.dtype} shape "
-        f"{tuple(rows.shape)} strides {rows.stride()}"
-    )
-    num_rows = rows.shape[0]
-    if out is None:
-        out = torch.empty(
-            (num_rows, 1, 2 * _HEAD_DIM), dtype=torch.bfloat16, device=kv.device
-        )
-    else:
-        assert out.shape == (num_rows, 1, 2 * _HEAD_DIM), (
-            f"Expected out shape {(num_rows, 1, 2 * _HEAD_DIM)}, got {tuple(out.shape)}"
-        )
-        assert out.dtype == torch.bfloat16, f"Expected bfloat16 out, got {out.dtype}"
-        assert out.stride(-1) == 1, (
-            f"Expected contiguous last dim on out, got strides {out.stride()}"
-        )
-    if num_rows == 0:
-        return out
-    _gather_mqa_fp8_rows_kernel[(num_rows,)](
-        kv.view(torch.float8_e4m3fn),
-        kv,
-        kv.stride(0),
-        kv.shape[0],
-        rows,
-        num_rows,
-        out,
-        out.stride(0),
-        GROUP_SIZE=_GROUP_SIZE,
-        num_warps=2,
-    )
-    return out

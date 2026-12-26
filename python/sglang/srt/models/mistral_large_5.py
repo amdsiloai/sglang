@@ -10,15 +10,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mistral 5 (NemoChonk): the Nemotron Shortcut text stack and MTP head with
-the Mistral-native Pixtral vision encoder, loaded from Mistral-native
-checkpoints (``consolidated-*.safetensors``).
+"""Mistral 5 model and MTP draft on Nemotron Shortcut and Pixtral vision.
 
-The checkpoint's names are mapped onto the Nemotron Shortcut module tree. Its
-GDP projections are head-major ([heads, householder, dim]) and are reordered
-into the fused ``in_proj`` / ``conv1d`` rows (householder slot major). MXFP8
-trunk modules arrive as BF16 weights with power-of-two block-32 scales and are
-quantized to E4M3 here.
+Maps Mistral ``consolidated-*.safetensors`` onto the Nemotron Shortcut tree,
+reordering head-major GDP projections into Householder-slot-major ``in_proj`` /
+``conv1d`` rows and quantizing BF16 + block-32 scale trunk linears to MXFP8.
 """
 
 from __future__ import annotations
@@ -48,19 +44,23 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from sglang.srt.managers.mm_utils import general_mm_embed_routine, pad_mm_tokens
+from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.nemotron_shortcut import (
     NemotronShortcutModel,
     _check_parallel_layout,
+    forward_shortcut_generation,
     gdp_head_sharded_params,
     load_nemotron_shortcut_weight,
     nemotron_shortcut_expert_params_mapping,
     warn_unloaded_params,
 )
-from sglang.srt.models.nemotron_shortcut_mtp import NemotronShortcutMTPLayer
+from sglang.srt.models.nemotron_shortcut_mtp import (
+    NemotronShortcutMTPLayer,
+    mtp_logits,
+)
 from sglang.srt.models.pixtral import (
     PATCH_MERGE,
     PatchMerger,
@@ -85,6 +85,10 @@ _MTP_NAMES = {
     "mtp_norm.weight": "mtp.final_layernorm.weight",
 }
 _MTP_LAYER = "mtp_layers.0."
+_ONLINE_UPDATE_ERROR = (
+    "Mistral 5 online weight updates cannot refresh captured residual gates "
+    "and packed expert scales. Restart the server to load new weights."
+)
 _QSCALE = ".qscale_weight"
 # GDP mixer tensors the loader fuses: in_proj rows and conv1d channels.
 _GDP_IN_PROJ = ("wo_gate", "wv", "wk", "wq", "w_beta", "w_decay")
@@ -97,16 +101,10 @@ _GDP_DIRECT = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Weight conversion
-# ---------------------------------------------------------------------------
-
-
 def quantize_mxfp8(
     weight: torch.Tensor, scale: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """A BF16 [out, in] weight and its FP32 power-of-two [out, in / 32] block
-    scales as an E4M3 weight and UE8M0 (uint8) scales."""
+    """Quantize a BF16 weight and FP32 block-32 pow2 scales to E4M3 + UE8M0."""
     device = torch.cuda.current_device()
     weight = weight.to(device)
     scale = scale.to(device, torch.float32)
@@ -119,7 +117,6 @@ def quantize_mxfp8(
 
 
 def _householder_major(weight: torch.Tensor, heads: int, householder: int):
-    """[heads * householder * d, ...] -> [householder * heads * d, ...]."""
     rest = weight.shape[1:]
     return (
         weight.reshape(heads, householder, -1, *rest)
@@ -131,9 +128,7 @@ def _householder_major(weight: torch.Tensor, heads: int, householder: int):
 def gdp_fused_weights(
     parts: dict[str, torch.Tensor], config: PretrainedConfig
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The full-size ``in_proj`` weight, rows [z, V_0..V_n-1, K_0..K_n-1, Q,
-    b_0..b_n-1, a], and ``conv1d`` weight, channels [V slots, K slots, Q], of
-    one GDP mixer from its Mistral tensors."""
+    """Fuse head-major Mistral GDP projections into slot-major ``in_proj`` and ``conv1d``."""
     heads, n = config.gdp_num_heads, config.gdp_num_householder
     in_proj = torch.cat(
         [
@@ -158,9 +153,7 @@ def gdp_fused_weights(
 
 
 class MistralLarge5WeightMapper:
-    """Maps a stream of Mistral checkpoint tensors to (SGLang name, tensor):
-    MXFP8 weight/scale pairs are quantized once both have arrived, and a GDP
-    mixer's projections and convolutions are fused once all have arrived."""
+    """Pair MXFP8 scales, fuse GDP/indexer projections, and map Mistral names."""
 
     def __init__(self, config: PretrainedConfig, quant_config, *, mtp: bool):
         self.config = config
@@ -168,6 +161,7 @@ class MistralLarge5WeightMapper:
         self.mtp = mtp
         self.layer_index = mistral_large_5_layer_index(config)
         self.pending_mxfp8: dict[str, dict[str, torch.Tensor]] = {}
+        self.pending_index: dict[str, torch.Tensor] = {}
         self.pending_gdp: dict[int, dict[str, torch.Tensor]] = {}
 
     def map(self, name: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
@@ -182,11 +176,26 @@ class MistralLarge5WeightMapper:
         if isinstance(mapped, tuple):
             layer_id, part = mapped
             return self._gdp_part(layer_id, part, tensor)
+        if mapped.endswith((".indexer.wk.weight", ".indexer.weights_proj.weight")):
+            prefix, _, part = mapped.rpartition(".indexer.")
+            key = prefix + ".indexer.wk_weights.weight"
+            other = self.pending_index.pop(key, None)
+            if other is None:
+                self.pending_index[key] = tensor
+                return []
+            k, weights = (tensor, other) if part == "wk.weight" else (other, tensor)
+            pad = -weights.shape[0] % 32
+            weights = torch.nn.functional.pad(weights, (0, 0, 0, pad))
+            return [(key, torch.cat((k, weights)))]
         if mapped.endswith(".weight") and self._is_mxfp8(mapped):
             return self._pair_mxfp8(name.removesuffix(".weight"), "weight", tensor)
         return [(mapped, tensor)]
 
     def finish(self) -> None:
+        if self.pending_index:
+            raise ValueError(
+                f"Incomplete indexer projection: {next(iter(self.pending_index))}"
+            )
         if self.pending_mxfp8 or self.pending_gdp:
             raise ValueError(
                 "Mistral 5 checkpoint is missing tensors: MXFP8 "
@@ -200,7 +209,6 @@ class MistralLarge5WeightMapper:
         )
 
     def _map_name(self, name: str):
-        """SGLang name; (layer id, part) for a fused GDP tensor; None to skip."""
         if self.mtp:
             return self._map_mtp_name(name)
         if name.startswith(("mtp_", "mtp_layers.")):
@@ -262,11 +270,6 @@ class MistralLarge5WeightMapper:
         ]
 
 
-# ---------------------------------------------------------------------------
-# Vision
-# ---------------------------------------------------------------------------
-
-
 def _vision_encoder_args(vision_config: PretrainedConfig) -> VisionEncoderArgs:
     config = vision_config.to_dict()
     if config.get("rope_parameters"):
@@ -276,8 +279,7 @@ def _vision_encoder_args(vision_config: PretrainedConfig) -> VisionEncoderArgs:
 
 
 class MistralLarge5Vision(nn.Module):
-    """Pixtral encoder, pre-projector RMSNorm, 2x2 patch merger and the
-    two-layer GELU adapter, under the checkpoint's top-level names."""
+    """Pixtral encoder, pre-projector RMSNorm, 2x2 patch merger, and GELU adapter."""
 
     def __init__(self, vision_config: PretrainedConfig, text_hidden: int):
         super().__init__()
@@ -315,12 +317,8 @@ class MistralLarge5Vision(nn.Module):
         return self.vision_language_adapter(features)
 
 
-# ---------------------------------------------------------------------------
-# Target model
-# ---------------------------------------------------------------------------
-
-
 class MistralLarge5ForConditionalGeneration(nn.Module):
+    _derived_weight_cache_error = _ONLINE_UPDATE_ERROR
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(
@@ -341,7 +339,6 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
         )
         self.has_vision = config.vision_config is not None
         if self.has_vision:
-            # The vision tower runs unsharded, outside the quantized trunk.
             self.vision = MistralLarge5Vision(
                 config.vision_config, text_config.hidden_size
             )
@@ -375,19 +372,8 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
         input_embeds: Optional[torch.Tensor] = None,
         **kwargs,
     ):
-        if self.has_vision and input_embeds is None:
-            hidden_states = general_mm_embed_routine(
-                input_ids=input_ids,
-                forward_batch=forward_batch,
-                language_model=self.model.language_model,
-                multimodal_model=self,
-            )
-        else:
-            hidden_states = self.model.language_model(
-                input_ids, forward_batch, input_embeds
-            )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return forward_shortcut_generation(
+            self, input_ids, positions, forward_batch, input_embeds
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
@@ -405,6 +391,10 @@ class MistralLarge5ForConditionalGeneration(nn.Module):
                 if name.startswith("vision.")
             },
         )
+        self.post_load_weights()
+
+    def post_load_weights(self) -> None:
+        self.model.language_model.prepare_inference_gates()
 
 
 def _load_mistral_large_5_weights(
@@ -440,15 +430,10 @@ def _load_mistral_large_5_weights(
     warn_unloaded_params(params_dict, loaded)
 
 
-# ---------------------------------------------------------------------------
-# MTP draft
-# ---------------------------------------------------------------------------
-
-
 class MistralLarge5MTP(nn.Module):
-    """The checkpoint's one MTP layer, repeated for every draft step; its
-    attention is sparse MQA with the layer's own indexer, as the target's."""
+    """Single repeated MTP layer with sparse MQA attention and its own indexer."""
 
+    _derived_weight_cache_error = _ONLINE_UPDATE_ERROR
     packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     def __init__(
@@ -477,7 +462,6 @@ class MistralLarge5MTP(nn.Module):
             prefix=add_prefix("mtp", prefix),
             shortcut=text_config.mtp_shortcut_moe,
         )
-        # Adopted from the target in set_lm_head_from_target.
         self.lm_head: Optional[nn.Module] = None
         self.logits_processor = LogitsProcessor(text_config)
 
@@ -503,8 +487,13 @@ class MistralLarge5MTP(nn.Module):
         hidden_states = self.mtp(
             input_embeds, forward_batch.spec_info.hidden_states, forward_batch
         )
-        return self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
+        return mtp_logits(
+            self.logits_processor,
+            input_ids,
+            input_embeds,
+            hidden_states,
+            self.lm_head,
+            forward_batch,
         )
 
     def get_embed_and_head(self):
@@ -522,7 +511,6 @@ class MistralLarge5MTP(nn.Module):
         params_dict = {
             name: param
             for name, param in self.named_parameters()
-            # Shared with the target in set_embed_and_head.
             if not name.startswith("embed_tokens.")
         }
         _load_mistral_large_5_weights(

@@ -45,9 +45,6 @@ class DraftBackendFactory:
         self.qsa_profile = qsa_profile
         # The draft runner's own backend, not the process-wide config.
         self.draft_attn_backend = draft_model_runner.draft_attention_backend
-        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
-
-        self.sparse_mqa = uses_sparse_mqa(draft_model_runner.model_config.hf_config)
 
     def _create_backend(
         self,
@@ -93,14 +90,13 @@ class DraftBackendFactory:
 
         if self.qsa_profile is not None:
             return self._create_qwen_qsa_decode_backend()
-        if self.sparse_mqa:
-            return self._create_sparse_mqa_decode_backend()
 
         # Returns a per-step CONTAINER, not an AttentionBackend, so
         # attn_backend_wrapper_for_draft_extend cannot give it a conv sidecar.
         _assert_draft_needs_no_conv_sidecar(self.draft_model_runner)
 
         backend_map = {
+            "mlu": self._create_mlu_decode_backend,
             "flashinfer": self._create_flashinfer_decode_backend,
             "triton": self._create_triton_decode_backend,
             "intel_amx": self._create_intel_amx_decode_backend,
@@ -112,6 +108,7 @@ class DraftBackendFactory:
             "trtllm_mla": self._create_trtllm_mla_decode_backend,
             "cutedsl_mla": self._create_cutedsl_mla_decode_backend,
             "dsa": self._create_dsa_decode_backend,
+            "sparse_mqa": self._create_sparse_mqa_decode_backend,
             "ascend": self._create_ascend_decode_backend,
             "fa4": self._create_fa4_decode_backend,
             "dsv4": self._create_dsv4_decode_backend,
@@ -128,10 +125,9 @@ class DraftBackendFactory:
     def create_draft_extend_backend(self):
         if self.qsa_profile is not None:
             return self._create_qwen_qsa_draft_extend_backend()
-        if self.sparse_mqa:
-            return self._create_sparse_mqa_draft_extend_backend()
 
         backend_map = {
+            "mlu": self._create_mlu_prefill_backend,
             "flashinfer": self._create_flashinfer_prefill_backend,
             "triton": self._create_triton_prefill_backend,
             "intel_amx": self._create_intel_amx_prefill_backend,
@@ -144,6 +140,7 @@ class DraftBackendFactory:
             # cute-dsl MLA only supports decode; draft-extend falls back to trtllm-gen.
             "cutedsl_mla": self._create_trtllm_mla_prefill_backend,
             "dsa": self._create_dsa_prefill_backend,
+            "sparse_mqa": self._create_sparse_mqa_draft_extend_backend,
             "ascend": self._create_ascend_prefill_backend,
             "fa4": self._create_fa4_prefill_backend,
             "dsv4": self._create_dsv4_prefill_backend,
@@ -174,10 +171,19 @@ class DraftBackendFactory:
             wrapped.decode_attention_backend_str = backend.decode_attention_backend_str
         return wrapped
 
-    @staticmethod
-    def _stamp_sparse_mqa(backend) -> None:
-        backend.prefill_attention_backend_str = "sparse_mqa"
-        backend.decode_attention_backend_str = "sparse_mqa"
+    def _create_mlu_decode_backend(self):
+        from sglang.srt.hardware_backend.mlu.attention.multi_step_backend import (
+            MLUMultiStepDraftBackend,
+        )
+
+        return "mlu", MLUMultiStepDraftBackend(
+            self.draft_model_runner, self.topk, self.speculative_num_steps
+        )
+
+    def _create_mlu_prefill_backend(self):
+        from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
+
+        return ("mlu", ATTENTION_BACKENDS["mlu"](self.draft_model_runner))
 
     def _create_sparse_mqa_draft_extend_backend(self):
         from sglang.srt.layers.attention.sparse_mqa_backend import (
@@ -186,22 +192,16 @@ class DraftBackendFactory:
 
         # The draft is full-attention only: give it a sparse MQA backend of its
         # own instead of the hybrid wrapper whose linear side has no draft layers.
-        backend = SparseMqaAttnBackend(self.draft_model_runner)
-        self._stamp_sparse_mqa(backend)
-        return backend
+        return "sparse_mqa", SparseMqaAttnBackend(self.draft_model_runner)
 
     def _create_sparse_mqa_decode_backend(self):
         from sglang.srt.layers.attention.sparse_mqa_backend import (
             SparseMqaMultiStepDraftBackend,
         )
 
-        backend = SparseMqaMultiStepDraftBackend(
+        return "sparse_mqa", SparseMqaMultiStepDraftBackend(
             self.draft_model_runner, self.topk, self.speculative_num_steps
         )
-        self._stamp_sparse_mqa(backend)
-        for child in backend.attn_backends:
-            self._stamp_sparse_mqa(child)
-        return backend
 
     @staticmethod
     def _stamp_qsa(backend) -> None:

@@ -71,6 +71,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsa.utils import dsa_use_prefill_cp
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -93,6 +94,7 @@ from sglang.srt.layers.attention.dsv4.metadata import (
     PagedIndexerMetadata,
     copy_metadata,
     maybe_copy_inplace,
+    unpadded_batch,
 )
 from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
     SparsePrefillChunkCache,
@@ -114,11 +116,13 @@ from sglang.srt.mem_cache.dsv41_request_window import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     rebind_eager_tail_moe_counts,
 )
 from sglang.srt.runtime_context import (
     get_exec,
+    get_flags,
     get_parallel,
     get_spec,
 )
@@ -140,7 +144,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_DSPARK_DRAFT_RAW_METADATA = envs.SGLANG_HIP_DSPARK_DRAFT_RAW_METADATA.get()
+_IS_HIP_BUILD = torch.version.hip is not None
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
@@ -894,14 +898,11 @@ class DeepseekV4HipRadixBackend(
     tbo_supports_cuda_graph = False
     supports_prefill_cuda_graph_max_context_size = True
     supports_ragged_verify_graph: bool = True
+    folds_encoder_swa_replay: bool = True
     # each bucket keeps one metadata object; the captured segments read the SWA store target by address
     use_captured_forward_metadata_for_breakable_cuda_graph: bool = True
 
     forward = DeepseekV4AttnBackend.forward
-
-    @property
-    def folds_encoder_swa_replay(self) -> bool:
-        return envs.SGLANG_HIP_FOLD_ENCODER_SWA_REPLAY.get()
 
     # the ratio-1/2 compressor and indexer orchestration is the CUDA backend's, taken
     # unbound; HIP differs only in the paged top-k (_low_ratio_index_topk below)
@@ -910,6 +911,8 @@ class DeepseekV4HipRadixBackend(
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
+    # Read by the borrowed forward_low_ratio_sources; HIP has no decode DP under prefill CP.
+    enable_decode_dp_for_prefill_cp: bool = False
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
     can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph
@@ -2062,7 +2065,7 @@ class DeepseekV4HipRadixBackend(
                 mode="constant",
                 value=0,
             )
-            if _DSPARK_DRAFT_RAW_METADATA:
+            if _IS_HIP_BUILD:
                 temp_metadata = DSV4RawDSparkDraftMetadata(
                     req_pool_indices=req_pool_indices,
                     seq_lens=seq_lens,
@@ -2252,12 +2255,32 @@ class DeepseekV4HipRadixBackend(
         self.forward_metadata = self._build_forward_metadata(forward_batch)
         self.init_forward_metadata_in_graph(forward_batch)
         self._refresh_fp4_prefill_workspace(forward_batch)
+        metadata = self.forward_metadata
+        if self._builds_low_ratio_extend_rows(
+            metadata=metadata, forward_batch=forward_batch
+        ):
+            metadata.low_ratio_req_indices = token_req_indices(
+                forward_batch, num_tokens=forward_batch.positions.shape[0]
+            )
+            metadata.low_ratio_pos_i64 = forward_batch.positions.to(torch.int64)
         self.tail_forward_metadata = (
             self._build_late_layer_tail_metadata(forward_batch)
             if self.enable_decoder_swa_bounded_replay
             and not self.is_draft_worker
             and forward_batch.forward_mode.is_extend_without_speculative()
             else None
+        )
+
+    @staticmethod
+    def _builds_low_ratio_extend_rows(*, metadata, forward_batch: ForwardBatch) -> bool:
+        return (
+            isinstance(metadata, DSV4Metadata)
+            and bool(metadata.core_metadata.low_ratios)
+            and forward_batch.forward_mode.is_extend_without_speculative()
+            and not dsa_use_prefill_cp(forward_batch)
+            # A captured graph would bind these rows by address.
+            and not get_is_capture_mode()
+            and not get_flags().dp.capturing_prefill_graph
         )
 
     def late_layer_num_tokens(self, forward_batch: ForwardBatch) -> Optional[int]:
@@ -2678,8 +2701,9 @@ class DeepseekV4HipRadixBackend(
         # rebind would pin one live-width build per bucket): only the target, which
         # the captured stores read by address, is refreshed in place.
         max_seq_len = self._graph_metadata_max_seq_len(forward_batch)
+        # DP attention pads the live batch; the breaks read only its live rows.
         live = self._prefill_metadata_for_batch(
-            forward_batch, max_seq_len_override=max_seq_len
+            unpadded_batch(forward_batch), max_seq_len_override=max_seq_len
         )
         self.prefill_graph_replay_batch = forward_batch
         self.forward_metadata = live
@@ -2804,8 +2828,7 @@ class DeepseekV4HipRadixBackend(
             4: win + self.index_topk,
             128: win + ctx // 128,
         }
-        if envs.SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL.get():
-            runtime.fp8_decode_split_table(self.device)
+        runtime.fp8_decode_split_table(self.device)
         if runtime.prepare_fp8_hca_persist(self.device, self._fp8_decode_num_heads):
             logger.info(
                 "DSV4 fp8 decode: HCA layers on the persistent asm kernel "
@@ -3879,11 +3902,7 @@ class DeepseekV4HipRadixBackend(
                 swa_replay_start = _cuda_backend._pad_rows(
                     self.encoder_row_floor, num_rows=raw_positions.shape[0]
                 )
-            if (
-                direct_window
-                and not self.encoder_replay
-                and envs.SGLANG_HIP_REQUEST_WINDOW_DIRECT.get()
-            ):
+            if direct_window and not self.encoder_replay:
                 rows_per_request = max(1, self.target_verify_num_draft_tokens or 1)
                 assert window.capacity >= SWA_WINDOW + rows_per_request - 1, (
                     f"ring capacity {window.capacity} cannot hold a {SWA_WINDOW}-row "

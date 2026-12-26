@@ -26,6 +26,7 @@ from sglang.srt.configs.model_config import (
     dsa_layer_skips_topk,
     get_dsa_index_head_dim,
     get_dsa_index_kpool,
+    get_dsa_index_kpool_compress,
     get_minimax_sparse_attention_config,
     get_minimax_sparse_disable_value_layer_ids,
     get_minimax_sparse_layer_ids,
@@ -59,11 +60,15 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
     resolve_compress_state_ring_size,
     uses_draft_swa_ring,
 )
+from sglang.srt.mem_cache.draft_kv_budget import draft_window_at_full_capacity
 from sglang.srt.mem_cache.kv.alloc.demand import (
     window_retire_interval,
     window_retirement,
 )
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    kv_cache_dtype_skip_layers_swa_dtype,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.memory_pool import (
     DSATokenToKVPool,
     get_minimax_sparse_index_dtype,
@@ -156,6 +161,58 @@ def _dflash_draft_cell_size(kvc: KVCacheConfigurator) -> int:
     return int(cell_size) * kvc.dflash_draft_loc_space_scale
 
 
+def _dspark_hybrid_draft_cell_sizes(
+    kvc: KVCacheConfigurator, cell_size: int, *, unified_virtual_ids: bool
+) -> tuple[int, int]:
+    """Split a DSPARK draft's bytes/token into what its pool holds per full token
+    and what it holds per sliding-window token, priced as the pool is built;
+    (cell_size, 0) when the draft is not a split full/window pool."""
+    unsplit = (cell_size, 0)
+    if (
+        not _is_hip
+        or not envs.SGLANG_ROCM_ENABLE_DSPARK_HYBRID_DRAFT_KV_BUDGET.get()
+        or not kvc.spec_algorithm.is_dspark()
+        or kvc.dflash_draft_loc_space_scale != 1
+    ):
+        return unsplit
+    aux = kvc.spec_aux_config
+    draft = aux.draft_model_config
+    num_layers = aux.dflash_draft_num_layers or 0
+    if draft is None or draft.attention_arch != AttentionArch.MHA:
+        return unsplit
+    full = set(draft.full_attention_layer_ids or ())
+    window = set(draft.swa_attention_layer_ids or ())
+    if (
+        not full
+        or not window
+        or full & window
+        or (full | window) != set(range(num_layers))
+    ):
+        return unsplit
+    tp_size = kvc.draft_attn_tp_size
+    full_row = draft.get_num_kv_heads(tp_size) * (draft.head_dim + draft.v_head_dim)
+    # Only the compress layouts hand their window layers a geometry of their own.
+    window_row = full_row
+    if draft.is_hybrid_swa_compress:
+        window_row = draft.get_swa_num_kv_heads(tp_size) * (
+            draft.swa_head_dim + draft.swa_v_head_dim
+        )
+    # cell_size is uniform over the layers, which also carries the KV dtype.
+    dtype_size, remainder = divmod(cell_size, num_layers * full_row)
+    if remainder:
+        return unsplit
+    full_bytes = dtype_size * full_row * len(full)
+    window_bytes = dtype_size * window_row * len(window)
+    # A DSPARK draft runs every layer of its checkpoint, so it never owns a depth.
+    if draft_window_at_full_capacity(
+        owns_its_depth=False,
+        swa_full_capacity=False,
+        unified_virtual_ids=unified_virtual_ids,
+    ):
+        return full_bytes + window_bytes, 0
+    return full_bytes, window_bytes
+
+
 def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     """KV dtype a private EAGLE/MTP draft pool resolves: the target's, unless
     --speculative-draft-kv-cache-dtype gives the draft its own."""
@@ -197,6 +254,52 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     return draft_kv_cache_dtype
 
 
+def _int8_kv_overhead(row_elements: int, scales_per_row: int, num_layers: int) -> int:
+    """FP32 scales per layer and one shared BF16 dequantization row per pool."""
+    if not num_layers:
+        return 0
+    scale_bytes = scales_per_row * torch.float32.itemsize * num_layers
+    workspace_bytes = row_elements * torch.bfloat16.itemsize
+    return scale_bytes + workspace_bytes
+
+
+def _dense_draft_cell_size(kvc: KVCacheConfigurator, num_layers: int) -> int:
+    """Size a private draft pool independently of the int8 target's workspace."""
+    from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+    draft_model = kvc.spec_aux_config.draft_model_config
+    model = draft_model or kvc.model_config
+    spec = get_spec()
+    draft_flag = spec.speculative_draft_kv_cache_dtype
+    _, dtype = configure_kv_cache_dtype(
+        server_args_kv_cache_dtype=kvc.kv_cache_dtype_str,
+        speculative_draft_kv_cache_dtype=draft_flag,
+        quant_config=(
+            _draft_quant_config(draft_model)
+            if draft_flag == "auto" and draft_model is not None
+            else None
+        ),
+        model_dtype=draft_model.dtype if draft_model is not None else kvc.model_dtype,
+        is_draft_worker=True,
+        is_dflash=False,
+        speculative_draft_attention_backend=spec.speculative_draft_attention_backend,
+        model_config=model,
+    )
+    if model.attention_arch == AttentionArch.MLA:
+        row_elements = model.kv_lora_rank + model.qk_rope_head_dim
+        scales_per_row = 1
+    else:
+        heads = model.get_num_kv_heads(kvc.draft_attn_tp_size)
+        row_elements = heads * (model.head_dim + model.v_head_dim)
+        scales_per_row = 2 * heads
+
+    cell_size = row_elements * dtype.itemsize * num_layers
+    if dtype == torch.int8:
+        cell_size += _int8_kv_overhead(row_elements, scales_per_row, num_layers)
+    return cell_size
+
+
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     """Whether the target sizes its compact-window DFLASH draft pool per
     sliding-window token (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV). The draft's whole
@@ -231,6 +334,12 @@ def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
         )
         return False
     return True
+
+
+def _get_dsa_pool_cls() -> type[DSATokenToKVPool]:
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.get_kv_pool_cls(kind="dsa") or DSATokenToKVPool
 
 
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
@@ -414,8 +523,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             is_draft_worker=kvc.is_draft_worker,
         )
 
-        # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
-        # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -437,7 +544,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # host-expanded logical IDs.  Account for the entire dense
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
-                if is_deepseek_dsa(kvc.model_config.hf_config):
+                from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+                if uses_sparse_mqa(kvc.model_config.hf_config):
+                    from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
+                        SparseMqaTokenToKVPool,
+                    )
+
+                    # The repeated MTP block owns one KV layer, even at depth three.
+                    self._cell_size += SparseMqaTokenToKVPool.bytes_per_token(
+                        dtype=_eagle_draft_kv_cache_dtype(kvc), num_layers=1
+                    )
+                elif is_deepseek_dsa(kvc.model_config.hf_config):
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if (
                         self._fused_sparse_kv
@@ -493,6 +611,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_kv_size *= dcp_size
                     draft_indexer_size *= dcp_size
                     self._cell_size += draft_kv_size + draft_indexer_size
+                elif self.kv_cache_dtype_str == "int8":
+                    draft_kv_size = _dense_draft_cell_size(kvc, draft_num_layers)
+                    self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
                 else:
                     # Under DCP a non-DSA draft pool spans the allocator's widened
                     # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
@@ -502,6 +623,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         if dcp_size > 1
                         else self._cell_size
                     )
+                    # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
+                    # which holds for EAGLE/MTP drafts that reuse the target's attention config.
                     draft_kv_size = int(
                         draft_cell_size * draft_num_layers / int(num_layers)
                     )
@@ -611,13 +734,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim,
             )
 
-            per_layer_bytes = (
-                calculate_mla_kv_cache_dim(
-                    model_config=model_config,
-                    kv_cache_dtype=kv_cache_dtype,
-                )
-                * kv_size
+            kv_cache_dim = calculate_mla_kv_cache_dim(
+                model_config=model_config,
+                kv_cache_dtype=kv_cache_dtype,
             )
+            per_layer_bytes = kv_cache_dim * kv_size
             cell_size = per_layer_bytes * effective_num_layers
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
@@ -642,6 +763,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
+            elif self.kv_cache_dtype_str == "int8":
+                # One FP32 scale covers the entire latent row, including RoPE.
+                cell_size += _int8_kv_overhead(kv_cache_dim, 1, effective_num_layers)
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 
@@ -742,12 +866,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             return main_bytes + index_bytes
         else:
             n = model_config.get_num_kv_heads(tp_size, dcp_size)
-            cell_size = (
-                n
-                * (model_config.head_dim + model_config.v_head_dim)
-                * effective_num_layers
-                * kv_size
-            )
+            kv_row_elements = n * (model_config.head_dim + model_config.v_head_dim)
+            cell_size = kv_row_elements * effective_num_layers * kv_size
 
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
@@ -774,6 +894,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     model_config.head_dim,
                     effective_num_layers,
                     kv_size,
+                )
+            elif self.kv_cache_dtype_str == "int8":
+                # K and V each have one FP32 scale per token and local KV head.
+                cell_size += _int8_kv_overhead(
+                    kv_row_elements, 2 * n, effective_num_layers
                 )
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
@@ -848,8 +973,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
+        pool_cls = _get_dsa_pool_cls()
         indexer_size_per_token = ceil_div(
-            DSATokenToKVPool.index_bytes_per_token_for(
+            pool_cls.index_bytes_per_token_for(
                 index_head_dim,
                 get_exec().kernel.enable_fp4_indexer
                 or get_exec().kernel.enable_dsa_fp4_indexer,
@@ -857,7 +983,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
         element_size = torch._utils._element_size(
-            DSATokenToKVPool.index_k_with_scale_buffer_dtype
+            pool_cls.index_k_with_scale_buffer_dtype
         )
         dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
@@ -865,6 +991,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 resolve_npu_kv_capability,
             )
             from sglang.srt.mem_cache.kv_cache_dtype import (
+                QUANT_MODE_MXFP4,
+                QUANT_MODE_MXFP8,
+                QUANT_MODE_TOKEN_FP8,
                 QUANT_MODE_TOKEN_INT8,
                 resolve_indexer_quant_mode,
             )
@@ -872,11 +1001,29 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             # GPU sizing above assumes FP8 indexers; NPU also needs BF16 sizing.
             if dtype != torch.float8_e4m3fn:
                 indexer_quant_mode = resolve_indexer_quant_mode(
-                    kvc.server_args.indexer_kv_cache_dtype, dtype
+                    kvc.server_args.indexer_kv_cache_dtype,
+                    dtype,
+                    kpool_compressed=get_dsa_index_kpool(kvc.model_config.hf_config) > 1
+                    and get_dsa_index_kpool_compress(kvc.model_config.hf_config),
                 )
                 if dtype == torch.int8 or indexer_quant_mode == QUANT_MODE_TOKEN_INT8:
                     indexer_size_per_token = ceil_div(
                         index_head_dim + torch._utils._element_size(torch.float16),
+                        get_dsa_index_kpool(kvc.model_config.hf_config),
+                    )
+                    element_size = 1
+                elif indexer_quant_mode in (
+                    QUANT_MODE_TOKEN_FP8,
+                    QUANT_MODE_MXFP8,
+                    QUANT_MODE_MXFP4,
+                ):
+                    # Explicit v2 recipe over a non-FP8 main store: fp8 keys
+                    # (packed fp4 for mode 5) plus the per-token scale (FP32
+                    # for mode 1, E8M0 (d/64, 2) for modes 3/5).
+                    indexer_size_per_token = ceil_div(
+                        index_head_dim
+                        // (2 if indexer_quant_mode == QUANT_MODE_MXFP4 else 1)
+                        + 4,
                         get_dsa_index_kpool(kvc.model_config.hf_config),
                     )
                     element_size = 1
@@ -1038,6 +1185,16 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         model_config = kvc.model_config
         kv_cache_dtype = kvc.kv_cache_dtype
         kv_size = torch._utils._element_size(kv_cache_dtype)
+        # --kv-cache-dtype-skip-layers keeps sliding-window rows in the model
+        # dtype, so they are priced at their own element size.
+        swa_dtype = kv_cache_dtype_skip_layers_swa_dtype(
+            kv_cache_dtype=kv_cache_dtype,
+            model_dtype=kvc.model_dtype,
+            is_draft_worker=kvc.is_draft_worker,
+        )
+        swa_kv_size = (
+            kv_size if swa_dtype is None else torch._utils._element_size(swa_dtype)
+        )
         tp_size = get_parallel().attn_tp_size
 
         self._full_layers_num = len(kvc.layer_info.full_attention_layer_ids)
@@ -1061,41 +1218,39 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 calculate_mla_kv_cache_dim,
             )
 
-            self._full_per_token = (
-                calculate_mla_kv_cache_dim(
-                    model_config=model_config,
-                    kv_cache_dtype=kv_cache_dtype,
-                )
-                * kv_size
+            full_kv_elements = calculate_mla_kv_cache_dim(
+                model_config=model_config,
+                kv_cache_dtype=kv_cache_dtype,
             )
+            swa_kv_elements = (
+                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
+            )
+            self._full_per_token = full_kv_elements * kv_size
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
+                pool_cls = _get_dsa_pool_cls()
                 index_elements = ceil_div(
-                    DSATokenToKVPool.index_bytes_per_token_for(
+                    pool_cls.index_bytes_per_token_for(
                         index_head_dim, get_exec().kernel.enable_fp4_indexer
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
                 self._full_per_token += index_elements * torch._utils._element_size(
-                    DSATokenToKVPool.index_k_with_scale_buffer_dtype
+                    pool_cls.index_k_with_scale_buffer_dtype
                 )
-            self._swa_per_token = (
-                model_config.swa_kv_lora_rank + model_config.swa_qk_rope_head_dim
-            ) * kv_size
+            self._swa_per_token = swa_kv_elements * kv_size
         else:
-            # Full layer per-token memory (bytes)
-            self._full_per_token = (
-                model_config.get_num_kv_heads(tp_size)
-                * (model_config.head_dim + model_config.v_head_dim)
-                * kv_size
+            full_kv_elements = model_config.get_num_kv_heads(tp_size) * (
+                model_config.head_dim + model_config.v_head_dim
             )
+            swa_kv_elements = model_config.get_swa_num_kv_heads(tp_size) * (
+                model_config.swa_head_dim + model_config.swa_v_head_dim
+            )
+            # Full layer per-token memory (bytes)
+            self._full_per_token = full_kv_elements * kv_size
 
             # SWA layer per-token memory (bytes)
-            self._swa_per_token = (
-                model_config.get_swa_num_kv_heads(tp_size)
-                * (model_config.swa_head_dim + model_config.swa_v_head_dim)
-                * kv_size
-            )
+            self._swa_per_token = swa_kv_elements * swa_kv_size
             self._full_per_token += _step5_index_key_bytes_per_token(model_config)
 
         if self.kv_cache_dtype_str == "mxfp8":
@@ -1124,6 +1279,14 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                 * (model_config.swa_head_dim + model_config.swa_v_head_dim)
                 * bf16_size
             )
+
+        # Draft rows are priced at the draft's own KV dtype, set below. It is
+        # the cache dtype unless --speculative-draft-kv-cache-dtype changes it:
+        # --kv-cache-dtype-skip-layers covers the target model only.
+        self._draft_full_per_token = self._full_per_token
+        self._draft_swa_per_token = self._swa_per_token + swa_kv_elements * (
+            kv_size - swa_kv_size
+        )
 
         # Draft KV tensors use full, SWA, or full-capacity SWA geometry.
         self._draft_full_layers_num = 0
@@ -1164,6 +1327,35 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
                     - self._draft_swa_layers_num
                     - self._draft_swa_full_layers_num
                 )
+                draft_kv_size = torch._utils._element_size(
+                    _eagle_draft_kv_cache_dtype(kvc)
+                )
+                # A draft with its own checkpoint brings its own head geometry.
+                draft_full_kv_elements = full_kv_elements
+                draft_swa_kv_elements = swa_kv_elements
+                draft_model_config = getattr(
+                    kvc.spec_aux_config, "draft_model_config", None
+                )
+                if (
+                    draft_model_config is not None
+                    and draft_model_config.attention_arch != AttentionArch.MLA
+                    and model_config.attention_arch != AttentionArch.MLA
+                ):
+                    draft_full_kv_elements = draft_model_config.get_num_kv_heads(
+                        tp_size
+                    ) * (draft_model_config.head_dim + draft_model_config.v_head_dim)
+                    draft_swa_kv_elements = draft_model_config.get_swa_num_kv_heads(
+                        tp_size
+                    ) * (
+                        draft_model_config.swa_head_dim
+                        + draft_model_config.swa_v_head_dim
+                    )
+                self._draft_full_per_token += (
+                    draft_full_kv_elements * draft_kv_size - full_kv_elements * kv_size
+                )
+                self._draft_swa_per_token += (
+                    draft_swa_kv_elements * draft_kv_size - swa_kv_elements * kv_size
+                )
 
         self._draft_cell_size = _dflash_draft_cell_size(kvc)
         self._fused_full_entry = kvc.fused_entry_bytes("full")
@@ -1185,6 +1377,14 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._draft_follows_swa:
             self._draft_swa_cell_size = self._draft_cell_size
             self._draft_cell_size = 0
+        elif self._draft_cell_size and self._full_layers_num:
+            self._draft_cell_size, self._draft_swa_cell_size = (
+                _dspark_hybrid_draft_cell_sizes(
+                    kvc,
+                    self._draft_cell_size,
+                    unified_virtual_ids=self._enable_unified_memory,
+                )
+            )
 
         self._recompute_cell_size()
 
@@ -1194,7 +1394,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._fused_full_entry is not None:
             return self._fused_full_entry
         return (
-            self._full_per_token * (self._full_layers_num + self._draft_full_layers_num)
+            self._full_per_token * self._full_layers_num
+            + self._draft_full_per_token * self._draft_full_layers_num
             + self._full_dequant_per_token
         )
 
@@ -1202,7 +1403,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         if self._fused_swa_entry is not None:
             return self._fused_swa_entry
         return (
-            self._swa_per_token * (self._swa_layers_num + self._draft_swa_layers_num)
+            self._swa_per_token * self._swa_layers_num
+            + self._draft_swa_per_token * self._draft_swa_layers_num
             + self._swa_dequant_per_token
             + self._draft_swa_cell_size
         )
@@ -1214,23 +1416,23 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._cell_size = (
                 self._swa_per_token * self._swa_layers_num
                 + self._swa_dequant_per_token
-                + self._full_per_token * self._draft_full_layers_num
-                + self._swa_per_token * self._draft_swa_layers_num
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_full_per_token * self._draft_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
             )
         else:
             self._cell_size = (
                 self._full_cell_bytes()
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._swa_full_tokens_ratio * self._swa_cell_bytes()
                 + self._draft_cell_size
             )
 
     def _draft_pool_bytes_per_token(self) -> int:
         return int(
-            self._full_per_token * self._draft_full_layers_num
-            + self._swa_per_token
+            self._draft_full_per_token * self._draft_full_layers_num
+            + self._draft_swa_per_token
             * (self._draft_swa_layers_num + self._draft_swa_full_layers_num)
             + self._draft_cell_size
         )
@@ -1461,7 +1663,7 @@ class SWARequestCapPoolConfigurator(HybridSWAPoolConfigurator):
         else:
             full_cell_size = (
                 self._full_cell_bytes()
-                + self._swa_per_token * self._draft_swa_full_layers_num
+                + self._draft_swa_per_token * self._draft_swa_full_layers_num
                 + self._draft_cell_size
             )
             full_tokens = (

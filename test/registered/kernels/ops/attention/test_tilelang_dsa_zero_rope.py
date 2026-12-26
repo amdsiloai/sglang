@@ -19,6 +19,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 register_amd_ci(est_time=180, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
@@ -266,7 +267,7 @@ class TestTileLangDSABatchInvariant(CustomTestCase):
 
         torch.manual_seed(11)
         heads, d_v = 64, 256
-        # 2,112 = GLM-5.3's 2,048 selected keys plus its padded tail columns: 33 blocks.
+        # 2,112 = GLM-5.3-Flash's 2,048 selected keys plus its padded tail columns: 33 blocks.
         for topk, use_fp8 in itertools.product((2048, 2112), (False, True)):
             with (
                 self.subTest(topk=topk, use_fp8=use_fp8),

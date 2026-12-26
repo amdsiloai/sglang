@@ -12,6 +12,12 @@ from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.utils import is_hip
 
 _is_hip = is_hip()
+# gfx950's 160 KB LDS fits every stage count the router reaches, so when every
+# visible GPU is gfx950 the launch keeps its stages without reading device metadata.
+_all_gfx95 = _is_hip and all(
+    "gfx95" in torch.cuda.get_device_properties(i).gcnArchName
+    for i in range(torch.cuda.device_count())
+)
 
 
 @triton.jit
@@ -156,36 +162,46 @@ def _k_group_blocks(m, n):
     )
 
 
-@functools.lru_cache(maxsize=1)
-def _lds_bytes() -> int:
-    """Shared memory one workgroup may use. gfx950 and NVIDIA have more than
-    gfx942's 64 KB, and the K-group tiles below are sized for the larger
-    budget."""
-    try:
-        return int(torch.cuda.get_device_properties(0).shared_memory_per_block)
-    except Exception:
-        return 64 * 1024
+@functools.cache
+def lds_layout(device: int) -> tuple[int, bool]:
+    """(LDS bytes, whether Triton's stream pipeliner stages global loads through
+    registers rather than async copies straight into LDS)."""
+    props = triton.runtime.driver.active.utils.get_device_properties(device)
+    return props["max_shared_mem"], props["arch"].startswith("gfx94")
 
 
-def _fit_block_k(block_m, block_n, block_k, stages, itemsize):
-    """Largest block_k <= the requested one whose staged tiles fit in LDS.
+def fit_num_stages(num_stages: int, stage_bytes: int, device: torch.device) -> int:
+    """num_stages, lowered on ROCm until the pipelined operand tiles (stage_bytes per
+    stage) fit in device's LDS. gfx942 keeps num_stages - 1 copies in its 64 KB (at
+    least one: a single stage still holds a tile); gfx950 keeps num_stages copies in
+    its 160 KB. The stage count does not change the accumulation order, so results
+    stay bitwise identical. Raises if even one stage does not fit."""
+    if not _is_hip:
+        return num_stages
+    limit, via_registers = lds_layout(device.index)
 
-    _linear_k_group_partials stages an x tile and a weight tile per pipeline
-    step, needing (block_m + block_n) * block_k * itemsize * stages bytes. At
-    the defaults, a (32, 32) tile needs 98304 -- fine on gfx950, but 50% over
-    gfx942's 65536, where it aborts the whole server with
+    def lds_bytes(stages):
+        return max(1, stages - via_registers) * stage_bytes
 
-        triton.runtime.errors.OutOfResources: out of resource: shared memory,
-        Required: 98304, Hardware limit: 65536
+    while num_stages > 1 and lds_bytes(num_stages) > limit:
+        num_stages -= 1
+    if lds_bytes(num_stages) > limit:
+        raise ValueError(
+            f"A {stage_bytes}-byte operand stage does not fit the {limit}-byte LDS "
+            f"of {device}; use a smaller tile"
+        )
+    return num_stages
 
-    during prefill CUDA-graph capture of the router GEMM. Halving block_k only
-    changes how many K elements are staged per step, not the accumulation, so
-    the result is unchanged; on gfx950 the loop never triggers.
-    """
-    limit = _lds_bytes()
-    while block_k > 32 and (block_m + block_n) * block_k * itemsize * stages > limit:
-        block_k //= 2
-    return block_k
+
+@functools.cache
+def _k_group_partials_stages(
+    block_m, block_n, block_k, element_size, device, num_stages=3
+):
+    return fit_num_stages(
+        min(num_stages, 2) if block_n == 128 else num_stages,
+        (block_m + block_n) * block_k * element_size,
+        device,
+    )
 
 
 def _launch_k_group_partials(
@@ -194,8 +210,6 @@ def _launch_k_group_partials(
     m, n, k = x.shape[0], weight.shape[0], weight.shape[1]
     block_m, block_n = _k_group_blocks(m, n)
     wide = block_n == 128
-    stages = min(num_stages, 2) if wide else num_stages
-    block_k = _fit_block_k(block_m, block_n, block_k, stages, x.element_size())
     _linear_k_group_partials[
         (triton.cdiv(m, block_m), triton.cdiv(n, block_n), grid_groups)
     ](
@@ -213,7 +227,15 @@ def _launch_k_group_partials(
         x2,
         weight2,
         num_warps=8 if wide else 4,
-        num_stages=stages,
+        num_stages=(
+            _k_group_partials_stages(
+                block_m, block_n, block_k, x.element_size(), x.device, num_stages
+            )
+            if _is_hip and not _all_gfx95
+            else min(num_stages, 2)
+            if wide
+            else num_stages
+        ),
         enable_fp_fusion=False,
         **({"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}),
     )

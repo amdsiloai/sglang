@@ -1,5 +1,6 @@
 """gfx950 component checks for GLM-5.3 shared-expert AITER fusion."""
 
+import importlib.util
 import unittest
 
 import aiter
@@ -20,7 +21,7 @@ from sglang.srt.layers.moe.moe_runner.aiter import (
 )
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.utils import is_gfx95_supported, is_hip
-from sglang.srt.utils.aiter import aiter_block_fp8_moe_applies_swiglu_limit
+from sglang.srt.utils.aiter import aiter_moe_advertises_block_fp8_clamp
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, empty_gpu_cache
 
@@ -439,14 +440,21 @@ class TestGlm53SharedExpertFusion(CustomTestCase):
         return ((actual.float() - expected).norm() / expected.norm()).item()
 
     @torch.inference_mode()
-    def test_tp2_dispatch_clamps_exactly_where_aiter_reports_it(self):
+    def test_tp2_dispatch_clamps_where_aiter_advertises_it(self):
         """At TP2 fusion moves the shared expert, which the separate path clamps
         at swiglu_limit, into expert 288 of the production fused_moe dispatch.
-        The gate fuses only where aiter_block_fp8_moe_applies_swiglu_limit()
-        holds. With the routed experts weighted 0 the output is the shared
-        expert alone: clamped where that function holds, unclamped where it
-        does not."""
-        aiter_clamps = aiter_block_fp8_moe_applies_swiglu_limit()
+        With the routed experts weighted 0 the output is the shared expert alone:
+        clamped where AITER advertises the clamp, unclamped on a build before
+        ROCm/aiter#7019 (no `aiter.ops.moe_limits`)."""
+        if aiter_moe_advertises_block_fp8_clamp():
+            aiter_clamps = True
+        elif importlib.util.find_spec("aiter.ops.moe_limits") is None:
+            aiter_clamps = False
+        else:
+            self.skipTest(
+                "this AITER may clamp without listing it (ROCm/aiter#7019 "
+                "before #7361), so which reference applies is unknown"
+            )
         fused_info, _, shared = self._shared_expert_clamp_case(tp_size=2)
         runner = AiterRunnerCore(MoeRunnerConfig(activation="silu"))
         for tokens in self.TOKEN_BUCKETS:
@@ -471,9 +479,9 @@ class TestGlm53SharedExpertFusion(CustomTestCase):
         """Where the gate fuses at TP2, the production fused_moe dispatch must
         match the separate path with the routed experts active, and replay
         under a CUDA graph with the shared expert clamped."""
-        if not aiter_block_fp8_moe_applies_swiglu_limit():
+        if not aiter_moe_advertises_block_fp8_clamp():
             self.skipTest(
-                "this AITER's block-FP8 MoE ignores swiglu_limit, so the gate "
+                "this AITER does not advertise a block-FP8 clamp, so the gate "
                 "keeps the TP2 shared expert separate"
             )
         fused_info, routed_info, shared = self._shared_expert_clamp_case(tp_size=2)

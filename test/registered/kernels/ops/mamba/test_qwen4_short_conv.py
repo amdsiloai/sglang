@@ -17,11 +17,10 @@ from sglang.kernels.ops.mamba.qwen4_short_conv import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.models import qwen4_exp
 from sglang.srt.models.qwen4_exp import _use_qwen4_varlen_prefill
-from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
-register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 requires_cuda = unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 
@@ -133,7 +132,7 @@ class TestQwen4ShortConv(CustomTestCase):
         layer.hidden_size = channels
         layer.hc_count = 1
         layer._prefetch_state = None
-        layer.ple_embedding = Mock(return_value=2 * x, enable_ple_fusion=True)
+        layer.ple_embedding = Mock(return_value=2 * x)
         layer.key_proj = layer.value_proj = lambda value: (value, None)
         layer.norm_key = layer.norm_query = layer.norm_conv = torch.nn.Identity()
         layer.short_conv_dilation = 1
@@ -379,27 +378,15 @@ class TestQwen4ShortConv(CustomTestCase):
                 x.float(), weight, state, metadata[3], *metadata[:3], 4
             )
         )
-        with patch.object(
-            qwen4_exp.envs.SGLANG_ENABLE_QWEN4_PLE_FUSION,
-            "get",
-            return_value=False,
-        ):
+        self.assertFalse(
+            _use_qwen4_varlen_prefill(ForwardMode.EXTEND, None, *dispatch_args)
+        )
+        with patch.object(qwen4_exp, "is_cuda", return_value=False, create=True):
             self.assertFalse(
                 _use_qwen4_varlen_prefill(
                     ForwardMode.EXTEND, metadata[0], *dispatch_args
                 )
             )
-        for hip in (False, True):
-            with (
-                patch.object(qwen4_exp, "is_cuda", return_value=False),
-                patch.object(qwen4_exp, "is_hip", return_value=hip),
-            ):
-                self.assertEqual(
-                    _use_qwen4_varlen_prefill(
-                        ForwardMode.EXTEND, metadata[0], *dispatch_args
-                    ),
-                    hip,
-                )
 
 
 if __name__ == "__main__":

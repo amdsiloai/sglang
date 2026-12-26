@@ -52,7 +52,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_world_size,
     get_world_size,
 )
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     join_seqs,
     shard_like,
@@ -75,7 +75,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
@@ -88,7 +88,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.mrope import (
     FluxPosEmbed as Flux2PosEmbed,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -104,7 +104,6 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 )
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
-_is_rocm = current_platform.is_rocm()
 
 _get_qkv_projections = get_qkv_projections
 
@@ -954,15 +953,6 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
                 allow_inplace=True,
             )
 
-        # On ROCm, pass a caller-owned output buffer to opt in to the Triton
-        # head merge, which writes only into a given buffer; without one, the
-        # merge stays on the default path. The joint output is split into
-        # text and image afterwards, so any [B, S_local, H, D] buffer serves.
-        attn_output = None
-        if _is_rocm:
-            attn_output = query.new_empty(
-                (*query.shape[:2], self.local_heads, self.head_dim)
-            )
         hidden_states = self.attn(
             query,
             key,
@@ -970,7 +960,6 @@ class Flux2Attention(torch.nn.Module, AttentionModuleMixin):
             attn_mask=attn_mask,
             attn_mask_meta=attn_mask_meta,
             num_replicated_prefix=num_replicated_prefix,
-            output=attn_output,
         )
 
         hidden_states = hidden_states.flatten(2, 3)
@@ -1178,16 +1167,13 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
             self.mlp_act_fn(mlp_hidden_states, out=gemm_input[..., attn_dim:])
 
         attn_out = None
-        if packed_input:
+        if packed_input and attn_mask is None and attn_mask_meta is None:
             attn_out = gemm_input[..., :attn_dim].unflatten(
                 -1, (self.local_heads, self.head_dim)
             )
-        if (
-            attn_out is None
-            or attn_mask is not None
-            or attn_mask_meta is not None
-            or not self.attn.forward_into(query, key, value, attn_out)
-        ):
+            if not self.attn.forward_into(query, key, value, attn_out):
+                attn_out = None
+        if attn_out is None:
             hidden_states = self.attn(
                 query,
                 key,
@@ -1195,11 +1181,10 @@ class Flux2ParallelSelfAttention(torch.nn.Module, AttentionModuleMixin):
                 attn_mask=attn_mask,
                 attn_mask_meta=attn_mask_meta,
                 num_replicated_prefix=num_replicated_prefix,
-                output=attn_out,
             )
             hidden_states = hidden_states.flatten(2, 3)
             hidden_states = hidden_states.to(query.dtype)
-            if packed_input and hidden_states.data_ptr() != gemm_input.data_ptr():
+            if packed_input:
                 gemm_input[..., :attn_dim].copy_(hidden_states)
 
         if packed_input:

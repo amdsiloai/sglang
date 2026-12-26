@@ -102,7 +102,7 @@ _BATCH_INVARIANT_MAX_GROUPS = 4
 
 def _batch_invariant_inner_iter(ni: int) -> int:
     """The smallest divisor of ni that leaves at most _BATCH_INVARIANT_MAX_GROUPS
-    groups (ni is 33 for GLM-5.3's 2,048 + tail index columns, so not a power of 2)."""
+    groups (ni is 33 for GLM-5.3-Flash's 2,048 + tail index columns, so not a power of 2)."""
     lowest = -(-ni // _BATCH_INVARIANT_MAX_GROUPS)
     return next(d for d in range(lowest, ni + 1) if ni % d == 0)
 
@@ -1385,6 +1385,22 @@ def tilelang_sparse_fwd(
                 sm_scale=sm_scale,
                 block_I=32,
                 head_tile=16,
+            )
+        elif (
+            current_arch().is_sm(10)
+            and d_v == 512
+            and tail_dim == 64
+            and num_heads > 32
+        ):
+            # SM10x has no wgmma, so a 64-head tile with 64-row KV tiles needs 231680
+            # bytes of shared memory, above the 231424 it can use; 32-row tiles fit.
+            kernel = sparse_attention_fwd_kernel_v2(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                block_I=32,
             )
         elif (
             _is_sm90

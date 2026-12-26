@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -30,6 +31,13 @@ class TestBuildDumpPlan(unittest.TestCase):
             with open(os.path.join(tmp_dir, f"manifest_{r:05d}.json"), "w") as f:
                 json.dump(m, f)
 
+    def _four_rank_plan(self, tmp, manifests):
+        self._write_manifests(tmp, manifests)
+        plan = PreshardedModelLoader._build_dump_plan(
+            world_size=4, tmp_dir=tmp, max_file_bytes=10**12
+        )
+        return plan
+
     def test_dedup_across_ranks(self):
         # Same content (same checksum) on all 4 ranks → single file marked common.
         with tempfile.TemporaryDirectory() as tmp:
@@ -40,10 +48,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 "shape": [256],
             }
             manifests = {r: {"shared.weight": shared} for r in range(4)}
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4, tmp_dir=tmp, max_file_bytes=10**12
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         self.assertEqual(len(plan["files"]), 1)
         self.assertTrue(plan["files"][0]["is_common"])
         self.assertIn("common", plan["files"][0]["filename"])
@@ -72,10 +77,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 }
                 for r in range(4)
             }
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4, tmp_dir=tmp, max_file_bytes=10**12
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         self.assertEqual(len(plan["files"]), 4)
         for f in plan["files"]:
             self.assertFalse(f["is_common"])
@@ -154,12 +156,7 @@ class TestBuildDumpPlan(unittest.TestCase):
                 for i in range(4)
             }
             manifests = {r: dict(tensors) for r in range(4)}
-            self._write_manifests(tmp, manifests)
-            plan = PreshardedModelLoader._build_dump_plan(
-                world_size=4,
-                tmp_dir=tmp,
-                max_file_bytes=10**12,
-            )
+            plan = self._four_rank_plan(tmp, manifests)
         # 4 tensors, 4 writers, 4 files (one per writer).
         self.assertEqual(len(plan["files"]), 4)
         writers = sorted(f["writer_rank"] for f in plan["files"])
@@ -367,6 +364,19 @@ class TestBuildDumpPlan(unittest.TestCase):
             )
 
 
+def _no_quantization():
+    return mock.patch(
+        "sglang.srt.model_loader.loader._get_quantization_config", return_value=None
+    )
+
+
+def _mock_default_dtype():
+    return mock.patch(
+        "sglang.srt.model_loader.loader.set_default_torch_dtype",
+        return_value=mock.MagicMock(__enter__=mock.Mock(), __exit__=mock.Mock()),
+    )
+
+
 class TestStructuralSignature(unittest.TestCase):
     """The structural signature is the long-term fix for the underlying
     problem `moe_dense_tp_size` was an instance of: instead of hand-
@@ -397,20 +407,12 @@ class TestStructuralSignature(unittest.TestCase):
         loader = object.__new__(PreshardedModelLoader)
         loader.load_config = SimpleNamespace()
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=_init_stub,
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             sig_ab = loader._compute_local_structural_signature(
                 SimpleNamespace(
@@ -478,20 +480,12 @@ class TestStructuralSignature(unittest.TestCase):
             return nn.Linear(4, model_config.width, bias=False)
 
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=_initialize_model_stub,
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             loader_narrow = FakeModelLoader(width=2)
             loader_wide = FakeModelLoader(width=8)
@@ -528,20 +522,12 @@ class TestStructuralSignature(unittest.TestCase):
         loader.load_config = SimpleNamespace()
 
         with (
-            mock.patch(
-                "sglang.srt.model_loader.loader._get_quantization_config",
-                return_value=None,
-            ),
+            _no_quantization(),
             mock.patch(
                 "sglang.srt.model_loader.loader._initialize_model",
                 side_effect=RuntimeError("simulated init failure"),
             ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.set_default_torch_dtype",
-                return_value=mock.MagicMock(
-                    __enter__=mock.Mock(), __exit__=mock.Mock()
-                ),
-            ),
+            _mock_default_dtype(),
         ):
             result = loader._compute_structural_signature(
                 SimpleNamespace(quantization=None, dtype=torch.float32)
@@ -645,7 +631,7 @@ class TestShardConfig(unittest.TestCase):
     ):
         from sglang.srt.layers.quantization import fp4_utils
 
-        loader = object.__new__(PreshardedModelLoader)
+        loader = PreshardedModelLoader(LoadConfig())
         model_config = SimpleNamespace(quantization=quantization, dtype=torch.bfloat16)
         saved = fp4_utils.FP4_GEMM_RUNNER_BACKEND
         self.addCleanup(setattr, fp4_utils, "FP4_GEMM_RUNNER_BACKEND", saved)

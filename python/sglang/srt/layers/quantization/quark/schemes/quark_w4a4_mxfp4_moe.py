@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
@@ -19,7 +18,6 @@ from sglang.srt.layers.quantization.dequantization import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import (
-    _aiter_situ_uses_a4w4,
     _aiter_situ_uses_gu_interleaved_weights,
 )
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
@@ -125,6 +123,33 @@ _is_consumer_rdna = _arch.startswith(("gfx11", "gfx120"))
 # gfx942 (CDNA3) has no FP4 MoE kernel (FP4 instances are gfx950-only), so it
 # runs the MXFP4 MoE through the same W4A16 upcast path as consumer RDNA.
 _use_triton_w4a16 = _is_consumer_rdna or _arch == "gfx942"
+
+
+def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
+    """Expert-major routing for the W4A16 grouped GEMMs.
+
+    On gfx942, within the fused kernel's slot limit, this is the one-launch Triton
+    routing; otherwise (consumer RDNA, or a batch past the limit) it is the PyTorch
+    stable-argsort fallback. Both return identical
+    ``(combine, gather, gammas, counts)``. Kept as a module-level helper so the
+    production Triton/PyTorch switch is unit-testable without the grouped GEMMs.
+    """
+    import sglang.kernels.ops.moe.w4a16_expert_routing as _routing
+
+    if arch == "gfx942" and _routing.can_use_w4a16_expert_routing(topk_ids):
+        return _routing.w4a16_expert_routing(topk_ids, topk_weights, num_experts)
+    top_k = topk_ids.shape[-1]
+    flat_ids = torch.where(
+        topk_ids.reshape(-1) >= 0, topk_ids.reshape(-1), num_experts
+    ).to(torch.int64)
+    combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
+    gather = torch.div(combine, top_k, rounding_mode="trunc")
+    counts = torch.zeros(num_experts + 1, dtype=torch.int32, device=topk_ids.device)
+    counts.scatter_add_(0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32))
+    gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+    return combine, gather, gammas, counts
+
+
 _TRITON_W4A16_NUM_WARPS = 8
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
@@ -202,10 +227,15 @@ _GFX942_W4A16_TOKEN_BUCKETS = (
 )
 
 
-def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
+def _w4a16_opt_flags_table(
+    num_experts: int, hidden_size: int, intermediate_size: int
+) -> dict | None:
     if _arch != "gfx942":
-        return {}
-    table = _GFX942_W4A16_OPT_FLAGS.get(shape_key)
+        return None
+    return _GFX942_W4A16_OPT_FLAGS.get((num_experts, hidden_size, intermediate_size))
+
+
+def _w4a16_opt_flags(table: dict | None, gemm: str, num_tokens: int) -> dict:
     if table is None:
         return {}
     for upper, bucket in _GFX942_W4A16_TOKEN_BUCKETS:
@@ -214,17 +244,36 @@ def _w4a16_opt_flags(shape_key, gemm: str, num_tokens: int) -> dict:
     return table[gemm][16384]
 
 
-def _w4a16_opt_flags_scope(shape_key, gemm: str, num_tokens: int):
-    flags = _w4a16_opt_flags(shape_key, gemm, num_tokens)
-    if not flags:
-        return contextlib.nullcontext()
+def _w4a16_tuned_matmuls(matmul, table: dict, num_tokens: int):
+    """Return the w13 and w2 matmuls, each scoped to its table entry if it has one."""
+    w13_flags = _w4a16_opt_flags(table, "w13", num_tokens)
+    w2_flags = _w4a16_opt_flags(table, "w2", num_tokens)
+    if not (w13_flags or w2_flags):
+        return matmul, matmul
     try:
-        from triton_kernels.matmul_details.opt_flags import (
-            scoped_opt_flags_constraints,
-        )
-    except ImportError:
-        return contextlib.nullcontext()
-    return scoped_opt_flags_constraints(flags)
+        from triton_kernels.matmul_details import opt_flags as tk_opt_flags
+
+        scoped_constraints = tk_opt_flags.scoped_opt_flags_constraints
+        outer_flags = tk_opt_flags._opt_flags.get()
+        outer_constraints = tk_opt_flags._get_opt_flags_constraints()
+    except (ImportError, AttributeError):
+        return matmul, matmul
+    # The caller's flags or constraints win: mixing them with an entry can trip a
+    # triton_kernels assert or overflow gfx942's 64 KiB LDS.
+    if outer_flags is not None or outer_constraints:
+        return matmul, matmul
+
+    def tuned(flags):
+        if not flags:
+            return matmul
+
+        def run(*args, **kwargs):
+            with scoped_constraints(flags):
+                return matmul(*args, **kwargs)
+
+        return run
+
+    return tuned(w13_flags), tuned(w2_flags)
 
 
 def _clamped_swiglu_oai(
@@ -324,6 +373,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
+        # Set by process_weights_after_loading when it preshuffles w13 gate/up-interleaved.
+        layer.w13_gu_interleaved = False
         original_weight_loader = extra_weight_attrs.get("weight_loader")
 
         # Handle source-checkpoint -> MXFP4 requantization at load time. The
@@ -1069,19 +1120,75 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         layer.w2_weight = torch.nn.Parameter(qw2_weight, requires_grad=False)
 
-    def _shuffle_a16w4(self, layer: torch.nn.Module, gate_up: bool) -> None:
-        """Preshuffle for the A16W4 / A8W4 kernels: w13 gate/up-interleaved
-        when ``gate_up`` (A8W4), separated otherwise (A16W4).
+    def _runs_aiter_deterministic_moe(self, layer: torch.nn.Module) -> bool:
+        """Whether deterministic mode runs these experts through AITER's
+        fused_moe(deterministic=True), which takes gate/up-interleaved weights: on
+        the AITER runner, without expert parallelism, with bf16 output and shapes
+        within its limits. Other layers keep the default layout and path."""
+        from sglang.srt.layers.moe.moe_runner.aiter import (
+            aiter_deterministic_moe_covers,
+            aiter_deterministic_moe_fits,
+            deterministic_inference_enabled,
+        )
+
+        return (
+            deterministic_inference_enabled()
+            and _is_gfx95
+            and self._owns_moe_runner
+            # the standard dispatcher builds its expert mask at the first dispatch
+            and layer.moe_ep_size == 1
+            and layer.dispatcher.expert_mask_gpu is None
+            and layer.moe_runner_config.params_dtype == torch.bfloat16
+            and aiter_deterministic_moe_covers(layer.moe_runner_config)
+            and aiter_deterministic_moe_fits(
+                layer.w13_weight,
+                layer.w2_weight,
+                # the same pads apply_weights passes (NVFP4-source layers set none)
+                hidden_pad=getattr(layer, "hidden_pad", 0),
+                intermediate_pad=self._aiter_intermediate_pad(
+                    layer, layer.moe_runner_config
+                ),
+                # apply_weights passes no expert biases to the runner
+                has_b13=False,
+                has_b2=False,
+            )
+            and self._aiter_stage2_runs_deterministic(layer)
+        )
+
+    def _aiter_stage2_runs_deterministic(self, layer: torch.nn.Module) -> bool:
+        """The runtime check also keeps layers with a stage-2 activation scale or a
+        scattered stage-2 output on the default path; read both from the quant info
+        apply_weights builds, so the load-time and runtime rules match."""
+        quant_info = self._aiter_quant_info(layer)
+        return (
+            quant_info.a2_scale is None
+            and (quant_info.fused_moe_kwargs or {}).get("stage2_scatter") is None
+        )
+
+    def _aiter_intermediate_pad(
+        self, layer: torch.nn.Module, config: MoeRunnerConfig
+    ) -> int:
+        from sglang.srt.layers.moe.moe_runner.aiter import aiter_swiglu_oai_limit
+
+        # The pad rows are zero-filled, so computing them is exact; declaring them
+        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
+        # layout (ROCm/aiter#3862).
+        if aiter_swiglu_oai_limit(config) is not None:
+            return 0
+        return getattr(layer, "intermediate_pad", 0)
+
+    def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
+        """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
 
         Scales stay 2-D; opus_moe rejects the 3-D form the a4w4 path keeps.
         """
         num_experts = layer.w13_weight_scale.shape[0]
 
-        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, gate_up)
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
         w13_weight_scale = shuffle_scale_a16w4(
             layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
             num_experts,
-            gate_up,
+            True,
         )
         layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
         w2_weight_scale = shuffle_scale_a16w4(
@@ -1094,8 +1201,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # and aiter's fused_moe selects the preshuffle_on kernel family.
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
-        # apply_weights then passes INTERLEAVE, so AITER reads w13 in this layout.
-        layer.situ_gate_up_interleaved = gate_up
 
         layer.w13_weight_scale = torch.nn.Parameter(
             w13_weight_scale, requires_grad=False
@@ -1139,19 +1244,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             assert layer.w13_weight_scale.dtype == torch.uint8
             assert layer.w2_weight_scale.dtype == torch.uint8
 
-        # AITER picks the SiTUv2 activation dtype at runtime. A8W4 reads the
-        # GU-interleaved layout and the A16W4 default the separated one, both
-        # with 2-D scales from _shuffle_a16w4. A4W4 takes the generic path
-        # below. The mxfp4 MoE method agrees.
+        # AITER picks the SiTUv2 activation dtype at runtime: A8W4 and the
+        # A16W4 default read the preshuffled GU-interleaved layout, only A4W4
+        # reads the separated layout below. The mxfp4 MoE method agrees.
         if (
             _is_shuffle_moe_mxfp4
             and not _is_gfx1250
             and layer.moe_runner_config.activation == "situ"
-            and not _aiter_situ_uses_a4w4()
+            and _aiter_situ_uses_gu_interleaved_weights()
         ):
-            self._shuffle_a16w4(
-                layer, gate_up=_aiter_situ_uses_gu_interleaved_weights()
-            )
+            self._shuffle_gu_interleaved(layer)
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     build_dispatcher_quant_config(
@@ -1160,6 +1262,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                         AiterQuantType.PER_1X32,
                         gate_up_interleaved=_is_gfx1250,
                     )
+                )
+            return
+
+        if (
+            _is_shuffle_moe_mxfp4
+            and not _is_gfx1250
+            and self._runs_aiter_deterministic_moe(layer)
+        ):
+            self._shuffle_gu_interleaved(layer)
+            layer.w13_gu_interleaved = True
+            if hasattr(layer, "dispatcher"):
+                layer.dispatcher.set_quant_config(
+                    {"weight_dtype": torch.float4_e2m1fn_x2}
                 )
             return
 
@@ -1261,8 +1376,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         dispatch_output: StandardDispatchOutput,
     ) -> CombineInput:
         if _use_triton_w4a16:
-            return self._apply_triton_w4a16(layer, dispatch_output)
+            return self._apply_triton_w4a16(dispatch_output)
 
+        return self.runner.run(dispatch_output, self._aiter_quant_info(layer))
+
+    def _aiter_quant_info(self, layer: torch.nn.Module):
+        """The quant info apply_weights passes to the AITER runner; the load-time
+        check in _runs_aiter_deterministic_moe reads the same object."""
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
@@ -1288,11 +1408,12 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             from aiter.ops.flydsl.moe_common import GateMode
 
             # Quark checkpoints store gate and up projections as separate
-            # contiguous row ranges; only the A8W4 SiTU preshuffle interleaves them.
+            # contiguous row ranges. Keep that ordering for correctness, unless the
+            # weights were preshuffled GU-interleaved (deterministic mode).
             _fused_moe_kwargs = {
                 "gate_mode": (
                     GateMode.INTERLEAVE.value
-                    if getattr(layer, "situ_gate_up_interleaved", False)
+                    if layer.w13_gu_interleaved
                     else GateMode.SEPARATED.value
                 )
             }
@@ -1300,12 +1421,6 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             _fused_moe_kwargs = None
 
         swiglu_oai_limit = aiter_swiglu_oai_limit(self.moe_runner_config)
-        # The pad rows are zero-filled, so computing them is exact; declaring them
-        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
-        # layout (ROCm/aiter#3862).
-        intermediate_pad = (
-            0 if swiglu_oai_limit is not None else getattr(layer, "intermediate_pad", 0)
-        )
 
         quant_info = AiterMoeQuantInfo(
             w13_weight=w13_weight,
@@ -1315,13 +1430,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_scale=layer.w2_weight_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
-            intermediate_pad=intermediate_pad,
+            intermediate_pad=self._aiter_intermediate_pad(
+                layer, self.moe_runner_config
+            ),
             swiglu_limit=(
                 swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
             ),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
-        return self.runner.run(dispatch_output, quant_info)
+        return quant_info
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
         from triton_kernels.matmul import FlexCtx, PrecisionConfig
@@ -1370,6 +1487,9 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
+        self._w4a16_tile_table = _w4a16_opt_flags_table(
+            self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
+        )
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1395,17 +1515,13 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         torch.cuda.empty_cache()
 
     def _apply_triton_w4a16(
-        self, layer: torch.nn.Module, dispatch_output: StandardDispatchOutput
+        self, dispatch_output: StandardDispatchOutput
     ) -> CombineInput:
         from sgl_kernel import silu_and_mul
         from triton_kernels.matmul import matmul
         from triton_kernels.reduce import reduce
         from triton_kernels.tensor import make_ragged_tensor_metadata
 
-        from sglang.kernels.ops.moe.w4a16_expert_routing import (
-            can_use_w4a16_expert_routing,
-            w4a16_expert_routing,
-        )
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         x = dispatch_output.hidden_states
@@ -1425,34 +1541,25 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # gets no GEMM rows, and is zeroed before the top_k reduction.
         valid = topk_ids.reshape(-1) >= 0
         # The one-kernel routing is validated on gfx942; consumer RDNA keeps torch.
-        if _arch == "gfx942" and can_use_w4a16_expert_routing(topk_ids):
-            combine, gather, gammas, counts = w4a16_expert_routing(
-                topk_ids, topk_weights, self.num_experts
-            )
-        else:
-            flat_ids = torch.where(valid, topk_ids.reshape(-1), self.num_experts)
-            flat_ids = flat_ids.to(torch.int64)
-            combine = torch.argsort(flat_ids, stable=True).to(torch.int32)
-            gather = torch.div(combine, top_k, rounding_mode="trunc")
-            counts = torch.zeros(
-                self.num_experts + 1, dtype=torch.int32, device=x.device
-            )
-            counts.scatter_add_(
-                0, flat_ids, torch.ones_like(flat_ids, dtype=torch.int32)
-            )
-            gammas = topk_weights.reshape(-1).to(torch.float32)[combine]
+        combine, gather, gammas, counts = _route_w4a16_experts(
+            _arch, topk_ids, topk_weights, self.num_experts
+        )
         ragged = make_ragged_tensor_metadata(counts[:-1], num_tokens * top_k)
 
-        shape_key = (self.num_experts, x.shape[-1], self.intermediate_size)
-        with _w4a16_opt_flags_scope(shape_key, "w13", num_tokens):
-            gate_up = matmul(
-                x,
-                self.w13_triton_weight,
-                None,
-                a_ragged_metadata=ragged,
-                gather_indx=gather,
-                precision_config=self.w13_precision_config,
+        w13_matmul = w2_matmul = matmul
+        if self._w4a16_tile_table is not None:
+            w13_matmul, w2_matmul = _w4a16_tuned_matmuls(
+                matmul, self._w4a16_tile_table, num_tokens
             )
+
+        gate_up = w13_matmul(
+            x,
+            self.w13_triton_weight,
+            None,
+            a_ragged_metadata=ragged,
+            gather_indx=gather,
+            precision_config=self.w13_precision_config,
+        )
         if self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
@@ -1467,16 +1574,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 device=x.device,
             )
             silu_and_mul(gate_up.view(-1, 2 * self.intermediate_size), act)
-        with _w4a16_opt_flags_scope(shape_key, "w2", num_tokens):
-            out = matmul(
-                act,
-                self.w2_triton_weight,
-                None,
-                a_ragged_metadata=ragged,
-                scatter_indx=combine,
-                gammas=gammas,
-                precision_config=self.w2_precision_config,
-            )
+        out = w2_matmul(
+            act,
+            self.w2_triton_weight,
+            None,
+            a_ragged_metadata=ragged,
+            scatter_indx=combine,
+            gammas=gammas,
+            precision_config=self.w2_precision_config,
+        )
         # The scatter writes row i to flat slot combine[i] (num_tokens * top_k
         # rows) without reducing over top_k, so reduce here, in one kernel that
         # skips the other ranks' slots and writes x.dtype.
