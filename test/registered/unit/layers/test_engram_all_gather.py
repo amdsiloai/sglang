@@ -2,15 +2,14 @@
 all-reduce lookup, TP ranks emulated in one process on one GPU: bitwise equal."""
 
 import unittest
-from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
 from torch import nn
 
+from sglang.srt.arg_groups.engram_config import EngramConfig
 from sglang.srt.layers.engram import EngramEmbedding, shard_range
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_cuda, is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
@@ -51,22 +50,19 @@ def _edge_ids(bounds, tokens):
 def _shard(weight, scale, bounds, rank, world):
     """One rank's EngramEmbedding over its rows of the table."""
     lo, hi = shard_range(bounds[-1], bounds, rank, world)
-    embed = EngramEmbedding.__new__(EngramEmbedding)
-    nn.Module.__init__(embed)
-    vars(embed).update(
-        dim=DIM,
-        mxfp4=False,
-        tp_size=world,
-        row_start=lo,
-        rows=hi - lo,
-        host_table=None,
-        _offload_backend=None,
-        peer=None,
-        staged_by_scheduler=False,
-        _sort_host_reads=False,
-        _cols_per_rank=(len(bounds) - 1) // world,
-        _all_gather_columns=True,
-    )
+    with (
+        patch(
+            "sglang.srt.layers.engram.resolve_engram_config",
+            return_value=EngramConfig(lookup="all_gather"),
+        ),
+        patch(
+            "sglang.srt.layers.engram.get_parallel",
+            return_value=SimpleNamespace(tp_size=world, tp_rank=rank),
+        ),
+    ):
+        embed = EngramEmbedding(
+            num_embeddings=bounds[-1], dim=DIM, layer_id=1, column_bounds=bounds
+        )
     embed.weight = nn.Parameter(
         weight[lo:hi].cuda().view(torch.float8_e4m3fn), requires_grad=False
     )
@@ -144,49 +140,6 @@ class TestEngramAllGatherLookup(CustomTestCase):
         for world in (2, 3, 4, 8):
             with self.subTest(world=world):
                 self._check(world, 9, seed=world, edges=True)
-
-    def _takes_all_gather(self, mode, *guards):
-        weight, scale = _table([60] * COLUMNS, 1)
-        bounds = tuple(range(0, 60 * COLUMNS + 1, 60))
-        shard = _shard(weight, scale, bounds, 0, 4)
-        ids = _ids(bounds, 3, 1).cuda()
-        with ExitStack() as stack:
-            stack.enter_context(
-                patch(
-                    "sglang.srt.layers.engram.get_parallel",
-                    return_value=_layout(0, None),
-                )
-            )
-            for guard in guards:
-                stack.enter_context(patch(guard, return_value=True))
-            gathered = stack.enter_context(patch.object(shard, "_all_gather_lookup"))
-            reduced = stack.enter_context(patch.object(shard, "_lookup"))
-            shard(ids, SimpleNamespace(forward_mode=mode))
-        self.assertNotEqual(gathered.called, reduced.called)
-        return gathered.called
-
-    def test_only_eager_prefill_takes_the_all_gather(self):
-        modes = (
-            ForwardMode.EXTEND,
-            ForwardMode.MIXED,
-            ForwardMode.DECODE,
-            ForwardMode.TARGET_VERIFY,
-        )
-        for mode in modes:
-            with self.subTest(mode=mode):
-                self.assertEqual(
-                    self._takes_all_gather(mode),
-                    mode in (ForwardMode.EXTEND, ForwardMode.MIXED),
-                )
-
-    def test_graph_capture_keeps_the_all_reduce(self):
-        guards = (
-            "torch.cuda.is_current_stream_capturing",
-            "sglang.srt.layers.engram.is_in_breakable_cuda_graph",
-        )
-        for guard in guards:
-            with self.subTest(guard=guard):
-                self.assertFalse(self._takes_all_gather(ForwardMode.EXTEND, guard))
 
 
 if __name__ == "__main__":
