@@ -22,6 +22,7 @@ from typing import (
 import torch
 
 from sglang.srt.configs.load_config import LoadConfig
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.model_loader.loader import (
     DefaultModelLoader,
     ShardedStateLoader,
@@ -42,7 +43,6 @@ from sglang.srt.utils import (
     dynamic_import,
     get_available_gpu_memory,
     init_custom_process_group,
-    is_gfx942_supported,
 )
 from sglang.srt.utils.network import NetworkAddress
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
@@ -59,47 +59,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def _gfx942_group32_fp8_local_reason(model: torch.nn.Module) -> Optional[str]:
-    """This rank's local gfx942 group32 FP8 rejection, if its shard sets it.
-
-    See ``Fp8LinearMethod.process_weights_after_loading_block_quant``.
-    """
-    for module in model.modules():
-        if getattr(module, "_gfx942_group32_fp8_requires_pp_broadcast", False):
-            reason = getattr(module, "_derived_weight_cache_error", None)
-            if reason is not None:
-                return reason
-    return None
-
-
-def _share_gfx942_group32_fp8_rejection(
-    local_reason: Optional[str],
-) -> Optional[str]:
-    """Share the gfx942 group32 FP8 rejection with every PP rank.
-
-    This rejection is not rank-uniform on its own: a PP stage whose linears
-    are all ``ignored_layers`` never instantiates a group32 FP8 layer and
-    never sees the restriction locally, while a sibling stage that does hold
-    one correctly rejects. Left unchecked, that stage would accept and write
-    an online update while the others keep their old weights.
-
-    Collective: every PP rank must call this at the same point in startup
-    (see ``WeightUpdater.agree_gfx942_group32_fp8_rejection``). It is never
-    called on the weight-update path, so a request that stage 0 handles
-    before forwarding cannot block on it.
-    """
-    pp_group = get_parallel().pp_group
-    if pp_group.world_size == 1:
-        return local_reason
-    for reason in pp_group.all_gather_object(local_reason):
-        if reason is not None:
-            return reason
-    return None
-
-
 def _unsupported_derived_weight_cache_error(
     model: Optional[torch.nn.Module] = None,
-    gfx942_pp_reason: Optional[str] = None,
 ) -> Optional[str]:
     """Reject online weight updates that derived-weight caches cannot survive.
 
@@ -109,14 +70,7 @@ def _unsupported_derived_weight_cache_error(
     Reject before writing weights to avoid serving stale cached values,
     including references retained by captured CUDA graphs. These constraints
     must be startup-determined and rank-uniform so all workers reject together.
-
-    ``gfx942_pp_reason`` is the group32 FP8 verdict agreed across PP ranks at
-    startup. It is passed in, not recomputed, so this function never runs a
-    collective and never walks the model for it on the update path.
     """
-    if gfx942_pp_reason is not None:
-        return gfx942_pp_reason
-
     if model is not None and any(
         getattr(module, "_hc_attn_tf32_parts", None) is not None
         or getattr(module, "_hc_ffn_tf32_parts", None) is not None
@@ -195,34 +149,6 @@ class WeightUpdater:
     # owning runner's model scope (its MoE choices included); none without one.
     weight_scope: Callable[[], ContextManager[None]] = contextlib.nullcontext
     _model_update_group: dict = field(default_factory=dict)
-    # Set once at startup by agree_gfx942_group32_fp8_rejection; None until then.
-    _gfx942_pp_reason: Optional[str] = None
-
-    def agree_gfx942_group32_fp8_rejection(self) -> None:
-        """Agree the gfx942 group32 FP8 verdict across PP ranks, once.
-
-        Call on every PP rank at the same point in startup, after the model
-        is loaded. Every rank reaches the collective here, before any request
-        is handled, so no update can block on it.
-        """
-        if not is_gfx942_supported():
-            # Only gfx942 has group32 FP8 FNUZ layers; the platform is the same on
-            # every stage, so skipping here skips on all stages together.
-            return
-        # WeightUpdater is a frozen dataclass; object.__setattr__ caches the agreed
-        # verdict in the slot without tripping FrozenInstanceError.
-        object.__setattr__(
-            self,
-            "_gfx942_pp_reason",
-            _share_gfx942_group32_fp8_rejection(
-                _gfx942_group32_fp8_local_reason(self.get_model())
-            ),
-        )
-
-    def _derived_cache_rejection(self) -> Optional[str]:
-        return _unsupported_derived_weight_cache_error(
-            self.get_model(), self._gfx942_pp_reason
-        )
 
     def init_weights_update_group(
         self,
@@ -293,9 +219,10 @@ class WeightUpdater:
             assert_weight_cache_inactive(op)
         except RuntimeError as e:
             return str(e)
-        return self._derived_cache_rejection()
+        return _unsupported_derived_weight_cache_error(self.get_model())
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_disk(
         self: WeightUpdater,
         model_path: str,
@@ -305,9 +232,23 @@ class WeightUpdater:
     ) -> tuple[bool, str]:
         """Update engine weights in-place from the disk."""
         assert_weight_cache_inactive("update_weights_from_disk")
-        error = self._derived_cache_rejection()
+        error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
+
+        recapture = recapture_cuda_graph and (
+            self.device in ("cuda", "musa", "mlu")
+            or (
+                current_platform.is_out_of_tree()
+                and current_platform.capabilities.graph_capture
+            )
+        )
+        if recapture:
+            from sglang.srt.kv_canary.gate import decode_graph_recapture_refusal
+
+            refusal = decode_graph_recapture_refusal(self.get_model_runner())
+            if refusal is not None:
+                return False, refusal
 
         logger.info(
             f"Update engine weights online from disk begin. "
@@ -429,15 +370,7 @@ class WeightUpdater:
             load_config=load_config,
         )
 
-        if recapture_cuda_graph and (
-            self.device == "cuda"
-            or self.device == "musa"
-            or self.device == "mlu"
-            or (
-                current_platform.is_out_of_tree()
-                and current_platform.capabilities.graph_capture
-            )
-        ):
+        if recapture:
             self.recapture_cuda_graph()
 
         logger.info("Update weights end.")
@@ -505,6 +438,7 @@ class WeightUpdater:
         return bucket.reconstruct_tensors()
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def begin_weight_update(self: WeightUpdater) -> None:
         model = self.get_model()
         DefaultModelLoader.restore_weights_before_loading(
@@ -515,6 +449,7 @@ class WeightUpdater:
         _discard_pending_weight_halves(model)
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
         """Finish the session; return why the update is incomplete, or None."""
         model = self.get_model()
@@ -527,11 +462,12 @@ class WeightUpdater:
         return err
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def load_weights_from_distributed(
         self: WeightUpdater, named_tensors: List[Tuple[str, torch.Tensor]]
     ) -> Tuple[bool, str]:
         assert_weight_cache_inactive("update_weights_from_distributed")
-        error = self._derived_cache_rejection()
+        error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
         try:
@@ -548,12 +484,13 @@ class WeightUpdater:
         return True, "Succeeded to update parameter online."
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_tensor(
         self: WeightUpdater,
         named_tensors: List[Tuple[str, Union[torch.Tensor, LocalSerializedTensor]]],
         load_format: Optional[str] = None,
     ):
-        error = self._derived_cache_rejection()
+        error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is None and load_format == "direct":
             error = _direct_weight_update_error(self.get_model())
         if error is not None:
@@ -637,10 +574,11 @@ class WeightUpdater:
         return True, "Success"
 
     @_in_weight_scope
+    @mark_stage(Stage.WEIGHTS)
     def update_weights_from_ipc(self: WeightUpdater, recv_req):
         """Update weights from IPC for checkpoint-engine integration."""
         assert_weight_cache_inactive("update_weights_from_ipc")
-        error = self._derived_cache_rejection()
+        error = _unsupported_derived_weight_cache_error(self.get_model())
         if error is not None:
             return False, error
 

@@ -17,6 +17,9 @@ from einops import rearrange
 
 from sglang.kernels.fused_op import BaseFusedOp
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.ops.quantization.fp8_kernel import (
+    create_per_token_group_quant_fp8_output_scale,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -85,7 +88,6 @@ def rms_norm_ref(
     activation="swish",
 ):
     dtype = x.dtype
-    N = x.shape[-1]
     weight = weight.float()
     bias = bias.float() if bias is not None else None
     if upcast:
@@ -107,7 +109,9 @@ def rms_norm_ref(
     return out.to(dtype)
 
 
-@triton.jit
+# M only bounds the row masks and the Mean/Rstd offsets; specialized, it would
+# compile a variant per row-count class (1, multiple of 16, other) while serving.
+@triton.jit(do_not_specialize=["M"])
 def _layer_norm_fwd_1pass_kernel(
     X,  # pointer to the input
     Y,  # pointer to the output
@@ -138,6 +142,11 @@ def _layer_norm_fwd_1pass_kernel(
     S=None,
     QUANT: tl.constexpr = False,
     STORE_STATS: tl.constexpr = True,
+    QUANT_BLOCK: tl.constexpr = False,
+    QUANT_HEADS: tl.constexpr = 1,
+    SCALE_UE8M0: tl.constexpr = False,
+    stride_s_tok=0,
+    stride_s_grp=0,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -233,7 +242,38 @@ def _layer_norm_fwd_1pass_kernel(
         elif ACTIVATION == "sigmoid":
             y *= tl.sigmoid(z)
 
-    if QUANT:  # the block is one token: per-token FP8 as _per_token_group_quant_8bit
+    if QUANT_BLOCK:
+        # Match the standalone quantizer after the gate rounds to BF16.
+        y = tl.where(mask, y.to(X.dtype.element_ty).to(tl.float32), 0.0)
+        amax = tl.maximum(tl.max(tl.abs(y), axis=1), 1e-10)
+        raw_s = amax * (1.0 / 448.0)
+        if SCALE_UE8M0:
+            bits = raw_s.to(tl.uint32, bitcast=True)
+            exp = (bits >> 23) & 0xFF
+            mant = bits & 0x7FFFFF
+            ue8m0_exp = tl.where(mant != 0, exp + 1, exp)
+            inv_s = ((254 - ue8m0_exp) << 23).to(tl.float32, bitcast=True)
+            y_q = tl.clamp(y * inv_s[:, None], -448.0, 448.0).to(Q.dtype.element_ty)
+            tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
+            # ROWS_PER_BLOCK == 4 and QUANT_HEADS % 4 == 0 guarantee all 4 rows
+            # belong to the same token and 4 consecutive groups.
+            shifts = (tl.arange(0, 4) * 8).to(tl.uint32)
+            packed = tl.sum((ue8m0_exp.to(tl.uint32) & 0xFF) << shifts, axis=0).to(
+                tl.int32
+            )
+            tok = row_start // QUANT_HEADS
+            pack_idx = (row_start % QUANT_HEADS) // 4
+            tl.store(S + tok * stride_s_tok + pack_idx * stride_s_grp, packed)
+        else:
+            quant_scale = 448.0 / amax
+            y_q = tl.clamp(y * quant_scale[:, None], -448.0, 448.0).to(
+                Q.dtype.element_ty
+            )
+            tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
+            tok = rows // QUANT_HEADS
+            grp = rows % QUANT_HEADS
+            tl.store(S + tok * stride_s_tok + grp * stride_s_grp, raw_s, mask=rows < M)
+    elif QUANT:  # the block is one token: per-token FP8 as _per_token_group_quant_8bit
         y = tl.where(mask, y.to(Y.dtype.element_ty).to(tl.float32), 0.0)
         y_s = tl.maximum(tl.max(tl.abs(y)), 1e-10) / 448.0
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(Q.dtype.element_ty)
@@ -257,11 +297,15 @@ def _get_sm_count(device: torch.device) -> int:
     return props.multi_processor_count
 
 
-def calc_rows_per_block(M: int, device: torch.device) -> int:
+def _rows_per_block_is_fixed() -> bool:
     # Use a constant value when the row count must not affect kernel numerics.
-    if is_batch_invariant_mode_enabled() or check_cuda_graph_backend(
+    return is_batch_invariant_mode_enabled() or check_cuda_graph_backend(
         Phase.PREFILL, Backend.TC_PIECEWISE
-    ):
+    )
+
+
+def calc_rows_per_block(M: int, device: torch.device) -> int:
+    if _rows_per_block_is_fixed():
         return MAX_ROWS_PER_BLOCK
     sm_count = _get_sm_count(device)
     rows_per_block = next_power_of_2(cdiv(M, 2 * sm_count))
@@ -282,6 +326,9 @@ def _layer_norm_fwd(
     activation: str = "swish",
     quant_heads: int = 0,
     return_stats: bool = True,
+    block_fp8_quant: bool = False,
+    scale_ue8m0: bool = False,
+    scale_transposed: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -303,7 +350,9 @@ def _layer_norm_fwd(
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
     # allocate output
-    if out is not None:
+    if block_fp8_quant:
+        out = x  # QUANT_BLOCK writes only Q and S.
+    elif out is not None:
         assert out.shape == x.shape
     else:
         out = torch.empty_like(x)
@@ -325,13 +374,41 @@ def _layer_norm_fwd(
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
-    # heuristics for number of warps
-    num_warps = min(max(BLOCK_N // 256, 1), 8)
     # Calculate rows per block based on SM count
-    rows_per_block = calc_rows_per_block(M, x.device)
+    rows_per_block = (
+        4 if block_fp8_quant and scale_ue8m0 else calc_rows_per_block(M, x.device)
+    )
+    num_warps = rows_per_block if block_fp8_quant else min(max(BLOCK_N // 256, 1), 8)
     quant = {}
-    # quant_heads: one block per token, same per-warp row split (rows round identically), FP8 (q, scale) out
-    if quant_heads:
+    if block_fp8_quant:
+        assert quant_heads > 0 and ngroups == 1 and N == 128 and M % quant_heads == 0
+        assert not scale_ue8m0 or (scale_transposed and quant_heads % 4 == 0)
+        q = torch.empty(
+            (M // quant_heads, quant_heads * N),
+            dtype=torch.float8_e4m3fn,
+            device=x.device,
+        )
+        s = create_per_token_group_quant_fp8_output_scale(
+            x_shape=q.shape,
+            device=x.device,
+            group_size=128,
+            column_major_scales=scale_transposed,
+            scale_tma_aligned=scale_transposed,
+            scale_ue8m0=scale_ue8m0,
+        )
+        if M == 0:
+            return (q, s), mean, rstd
+        quant = {
+            "Q": q,
+            "S": s,
+            "QUANT_BLOCK": True,
+            "QUANT_HEADS": quant_heads,
+            "SCALE_UE8M0": scale_ue8m0,
+            "stride_s_tok": s.stride(0),
+            "stride_s_grp": s.stride(1),
+        }
+    elif quant_heads:
+        # Per-token FP8 uses one block per token.
         assert ngroups == 1 and M % quant_heads == 0
         # at most 1024 threads (16 wave64s) per block; each row still reduces inside one warp
         num_warps = min(num_warps * quant_heads // rows_per_block, 16)
@@ -360,38 +437,69 @@ def _layer_norm_fwd(
         if x.device.type == "xpu" and torch.compiler.is_compiling()
         else device_context(x.device)
     )
+    args = (
+        x,
+        out,
+        weight,
+        bias,
+        z,
+        mean,
+        rstd,
+        x.stride(0),
+        out.stride(0),
+        z.stride(0) if z is not None and not z_is_3d else 0,
+        z.stride(0) if z_is_3d else 0,
+        z.stride(1) if z_is_3d else 0,
+        M,
+        group_size,
+        eps,
+    )
+    kwargs = {
+        "BLOCK_N": BLOCK_N,
+        "ROWS_PER_BLOCK": rows_per_block,
+        "HAS_BIAS": bias is not None,
+        "HAS_Z": z is not None,
+        "Z_IS_3D": z_is_3d,
+        "Z_HEADS": z.shape[1] if z_is_3d else 1,
+        "NORM_BEFORE_GATE": norm_before_gate,
+        "IS_RMS_NORM": is_rms_norm,
+        "num_warps": num_warps,
+        "ACTIVATION": activation,
+        "STORE_STATS": return_stats,
+        **pdl_kwargs,
+        **quant,
+    }
     with device_ctx:
-        _layer_norm_fwd_1pass_kernel[grid](
-            x,
-            out,
-            weight,
-            bias,
-            z,
-            mean,
-            rstd,
-            x.stride(0),
-            out.stride(0),
-            z.stride(0) if z is not None and not z_is_3d else 0,
-            z.stride(0) if z_is_3d else 0,
-            z.stride(1) if z_is_3d else 0,
-            M,
-            group_size,
-            eps,
-            BLOCK_N=BLOCK_N,
-            ROWS_PER_BLOCK=rows_per_block,
-            HAS_BIAS=bias is not None,
-            HAS_Z=z is not None,
-            Z_IS_3D=z_is_3d,
-            Z_HEADS=z.shape[1] if z_is_3d else 1,
-            NORM_BEFORE_GATE=norm_before_gate,
-            IS_RMS_NORM=is_rms_norm,
-            num_warps=num_warps,
-            ACTIVATION=activation,
-            STORE_STATS=return_stats,
-            **pdl_kwargs,
-            **quant,
-        )
+        kernel = _layer_norm_fwd_1pass_kernel[grid](*args, **kwargs)
+        if (
+            not torch.compiler.is_compiling()
+            and not quant_heads
+            and kernel not in _kernels_with_every_level
+        ):
+            _compile_every_level(kernel, args, kwargs)
     return ((q, s) if quant_heads else out), mean, rstd
+
+
+# Compiled variants of _layer_norm_fwd_1pass_kernel whose ROWS_PER_BLOCK levels
+# are all compiled and loaded.
+_kernels_with_every_level = set()
+
+
+def _compile_every_level(kernel, args, kwargs):
+    # ROWS_PER_BLOCK follows the row count, so e.g. a long prefill after the short
+    # warm-up prefill would compile and load another level while serving.
+    if _rows_per_block_is_fixed():
+        return
+    _kernels_with_every_level.add(kernel)
+    level = 1
+    while level <= MAX_ROWS_PER_BLOCK:
+        compiled = _layer_norm_fwd_1pass_kernel.warmup(
+            *args, grid=(1,), **{**kwargs, "ROWS_PER_BLOCK": level}
+        )
+        if compiled is not None:  # None under TRITON_INTERPRET or a jit_cache_hook
+            compiled._init_handles()
+        _kernels_with_every_level.add(compiled)
+        level *= 2
 
 
 if _is_npu:

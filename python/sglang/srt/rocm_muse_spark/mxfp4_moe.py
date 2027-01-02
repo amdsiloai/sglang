@@ -9,6 +9,10 @@ with input scale before the route-weighted sum, which a combining MoE epilogue c
 * a4w4 (``SGLANG_ROCM_MUSE_A4W4_MOE``): prefill batches of at least ``A4W4_MIN_ROWS`` rows run aiter's FlyDSL
   stage-1 / stage-2 MXFP4 kernels on weights shuffled once at load into aiter's preshuffle layout (an extra copy
   beside the native one); stage 1 writes MXFP4 + sorted scales itself.
+
+gfx942 (MI300X / MI325X) has no FP4 matrix instructions and runs the experts with BF16 activations: batches of up
+to ``GFX942_W4A16_MAX_ROWS`` rows in the FlyDSL ``muse_w4a16_experts_gfx942`` on the checkpoint weights as
+stored, larger ones in Triton.
 """
 
 from __future__ import annotations
@@ -47,6 +51,9 @@ _HAS_FLYDSL = (
 COMPACT_A4_ENABLED = envs.SGLANG_ROCM_MUSE_COMPACT_A4_VERIFY.get() and _HAS_FLYDSL
 A4W4_ENABLED = envs.SGLANG_ROCM_MUSE_A4W4_MOE.get() and _HAS_FLYDSL
 A4W4_MIN_ROWS = 256
+# Batches gfx942 runs in muse_w4a16_experts_gfx942: on MI325X it measured at least 1.1x faster than Triton
+# at EP4 and EP8 up to this many rows, even with it at 256 and slower from 384.
+GFX942_W4A16_MAX_ROWS = 192
 _USE_TLX_SORT_QUANT = envs.SGLANG_USE_TLX_MOE_SORT_QUANT.get()
 
 
@@ -59,21 +66,44 @@ def _is_gfx1250() -> bool:
 
 # gfx1250 has no gfx950 a4w4 / compact A4 kernels; aiter's A8W4 TDM fused MoE runs all MXFP4 expert batches.
 GFX1250_A8W4 = envs.SGLANG_ROCM_MUSE_GFX1250_A8W4.get() and _is_gfx1250()
-if GFX1250_A8W4:
-    # aiter keys its grouped-MoE CSV on topk=-1 under an EP mask and on the real topk without one; the local-id
-    # calls below run without the mask, so this file repeats the TP8/EP8 tuned rows up to 256 tokens under topk=8.
-    # It also holds the EP row for 16384 tokens (8193..16384-token prefill chunks), faster than aiter's default tile.
-    # Up to 512 tokens both CSVs keep num_buffer_stage2 = 3: with 2 stage-2 LDS buffers the stage-2 output's
-    # LDS + TDM store occasionally wrote stale LDS bytes (single non-finite elements, then NaN rows after the
-    # per-expert norm) under verify load, the gfx1250 TDM-store pattern of ROCm/aiter#7202 / #7203.
-    _LOCAL_IDS_CSV = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "configs",
-        "gfx1250_tp8_ep8_a8w4_local_ids_fmoe.csv",
-    )
-    os.environ["AITER_CONFIG_GROUPED_FMOE"] = os.pathsep.join(
-        p for p in (os.environ.get("AITER_CONFIG_GROUPED_FMOE"), _LOCAL_IDS_CSV) if p
-    )
+# aiter keys its grouped-MoE CSV on topk=-1 under an EP mask and on the real topk without one; the local-id
+# calls below run without the mask, so this file repeats the TP8/EP8 tuned rows up to 256 tokens under topk=8.
+# It also holds the EP row for 16384 tokens (8193..16384-token prefill chunks), faster than aiter's default tile.
+# Up to 512 tokens both CSVs keep num_buffer_stage2 = 3: with 2 stage-2 LDS buffers the stage-2 output's
+# LDS + TDM store occasionally wrote stale LDS bytes (single non-finite elements, then NaN rows after the
+# per-expert norm) under verify load, the gfx1250 TDM-store pattern of ROCm/aiter#7202 / #7203.
+_LOCAL_IDS_CSV = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    "configs",
+    "gfx1250_tp8_ep8_a8w4_local_ids_fmoe.csv",
+)
+
+
+def _add_gfx1250_a8w4_fmoe_rows() -> None:
+    """Add this model's grouped-MoE rows to the tables aiter searches, beside the ones it already searches.
+
+    AITER_CONFIG_GROUPED_FMOE, once set, replaces aiter's own tuned table and its per-model tables for the whole
+    process. So this runs when a Muse Spark model prepares its gfx1250 experts, not at import (every server on
+    gfx1250 imports this module, and the other models would lose their tuned tiles), and an unset variable is
+    first resolved to the tables aiter would have read."""
+    paths = [
+        p
+        for p in os.environ.get("AITER_CONFIG_GROUPED_FMOE", "").split(os.pathsep)
+        if p
+    ]
+    if _LOCAL_IDS_CSV in paths:
+        return
+    if not paths:
+        from aiter.jit.core import AITER_CONFIGS
+
+        paths = [
+            p
+            for p in str(AITER_CONFIGS.AITER_CONFIG_GROUPED_FMOE_FILE).split(os.pathsep)
+            if p
+        ]
+    os.environ["AITER_CONFIG_GROUPED_FMOE"] = os.pathsep.join(paths + [_LOCAL_IDS_CSV])
+
+
 # Stage-1 launch (tile_n, async copy, waves per EU), MI355X prefill widths.
 _S1_TILE_N = 128
 _S1_ASYNC = True
@@ -88,9 +118,12 @@ __all__ = [
     "COMPACT_A4_ENABLED",
     "COMPACT_A4_MAX_ROWS",
     "prepare_a4w4_weights",
+    "prepare_gfx942_w4a16",
     "quantize_rows",
     "run_a4w4",
     "run_compact_a4",
+    "run_gfx942_w4a16",
+    "gfx942_w4a16_possible",
 ]
 
 
@@ -157,6 +190,20 @@ def _compact_a4_operands(experts):
     )
 
 
+def gfx942_w4a16_possible(experts) -> bool:
+    """Whether ``prepare_gfx942_w4a16`` turns its kernel on here for weights it covers; the same on every rank."""
+    from sglang.kernels.ops.moe.muse_w4a16_experts_gfx942 import MAX_EXPERTS
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    return (
+        _has_module("flydsl")
+        and experts.num_local_experts <= MAX_EXPERTS
+        and not batch_invariant_or_deterministic()
+    )
+
+
 @torch.no_grad()
 def prepare_a4w4_weights(experts, *, keep_native: bool = True) -> None:
     """Shuffle the MXFP4 expert weights and scales into aiter's FlyDSL preshuffle layout: a second copy, or
@@ -183,6 +230,48 @@ def prepare_a4w4_weights(experts, *, keep_native: bool = True) -> None:
         for param in (w13, w2, s13, s2):
             param.data = param.data.new_empty(0)
         experts.native_dropped = True
+
+
+def prepare_gfx942_w4a16(experts) -> str | None:
+    """Turn on the gfx942 small-batch kernel for one layer's experts; returns why not, or None when it is on."""
+    from sglang.kernels.ops.moe import muse_w4a16_experts_gfx942 as kernel
+    from sglang.srt.layers.quantization.mxfp8_input import (
+        batch_invariant_or_deterministic,
+    )
+
+    experts.gfx942_w4a16 = False
+    # Its sums follow the batch's routing.
+    if batch_invariant_or_deterministic():
+        return "deterministic inference"
+    weights = (
+        experts.w13_weight.data,
+        experts.w13_weight_scale.data,
+        experts.w2_weight.data,
+        experts.w2_weight_scale.data,
+    )
+    reason = kernel.rejection(*weights)
+    if reason is None and not kernel.supported(weights[0].device):
+        reason = "the kernels cannot be built here"
+    experts.gfx942_w4a16 = reason is None
+    return reason
+
+
+def run_gfx942_w4a16(x, scores, ids, experts, local_start, norm_weight, eps, gain, has_norm):  # fmt: skip
+    """gfx942 experts of this rank for up to ``GFX942_W4A16_MAX_ROWS`` rows, finalized."""
+    from sglang.kernels.ops.moe.muse_w4a16_experts_gfx942 import (
+        muse_w4a16_experts_gfx942,
+    )
+    from sglang.srt.rocm_muse_spark.muse_moe_triton import finalize_norm_weighted_sum
+
+    ids = ids.to(torch.int32).contiguous()
+    y = muse_w4a16_experts_gfx942(
+        x, ids, local_start, experts.w13_weight, experts.w13_weight_scale,
+        experts.w2_weight, experts.w2_weight_scale,
+    )  # fmt: skip
+    return finalize_norm_weighted_sum(
+        y, scores.to(torch.float32).contiguous(), ids, local_start,
+        experts.num_local_experts, norm_weight, eps, gain, has_norm,
+    )  # fmt: skip
 
 
 def quantize_rows(x):
@@ -278,6 +367,8 @@ def prepare_gfx1250_a8w4_weights(experts) -> None:
     """gfx1250: shuffle the MXFP4 experts into aiter's gfx1250 layout (GU-interleaved w13, n32k4 scales) and drop
     the stored copy; every expert batch then runs ``run_gfx1250_a8w4``."""
     from aiter.ops.shuffle import moe_shuffle_scale, moe_shuffle_weight
+
+    _add_gfx1250_a8w4_fmoe_rows()
 
     e = experts.num_local_experts
     w13 = moe_shuffle_weight(

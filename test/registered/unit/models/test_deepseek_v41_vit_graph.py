@@ -1,15 +1,18 @@
+import sys
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sglang.srt.models.deepseek_v41_vit import (
-    ViT,
-    assemble_image_span,
-    get_vision_cos_sin,
+from sglang.srt.environ import envs
+from sglang.srt.models import deepseek_v41_vit
+from sglang.srt.models.deepseek_v4 import (
+    DeepseekV4ForCausalLM,
+    _encode_dsv41_image_features,
 )
-from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
+from sglang.srt.models.deepseek_v41_vit import ViT, get_vision_cos_sin
 from sglang.srt.multimodal.deepseek_v41_vit_cuda_graph_runner import (
     DeepseekV41ViTCudaGraphRunner,
 )
@@ -19,26 +22,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize(("n_llm_h", "n_llm_w"), [(1, 1), (3, 5), (20, 19)])
-def test_assemble_image_span_matches_token_types(n_llm_h, n_llm_w):
-    d = 8
-    features = torch.randn(n_llm_h * n_llm_w, d)
-    start, newline, end = torch.randn(3, d).unbind(0)
-    types = image_token_types(n_llm_h, n_llm_w)
-    expected = torch.empty(len(types), d)
-    expected[types == 0] = start
-    expected[types == 1] = features
-    expected[types == 2] = newline
-    expected[types == 3] = end
-
-    span = assemble_image_span(features, n_llm_h, n_llm_w, start, newline, end)
-
-    assert torch.equal(span, expected)
-
-
 def test_vision_inputs_are_cached_per_grid():
-    # A capture reads the tensors the runner built just before it, so the
-    # second lookup of a grid must hit the cache.
+    # Repeated lookups of a grid reuse its device tensors.
     vit = SimpleNamespace(
         rope_dim=8, rope_theta=100.0, _geometry_cache=BoundedVisionGeometryCache()
     )
@@ -57,7 +42,7 @@ def test_vision_inputs_are_cached_per_grid():
 
 class _FakeGraph:
     def __init__(self):
-        self.replay_fn = None
+        self.replay_fn = lambda: None
 
     def replay(self):
         self.replay_fn()
@@ -66,7 +51,7 @@ class _FakeGraph:
 @pytest.fixture
 def fake_cuda_graph(monkeypatch):
     """CPU stand-in: encode() registers what replay() recomputes in place."""
-    state = {"graph": None}
+    state = {"graph": None, "stream": "caller"}
 
     @contextmanager
     def graph_context(graph, pool=None, capture_error_mode=None):
@@ -79,12 +64,18 @@ def fake_cuda_graph(monkeypatch):
     monkeypatch.setattr(torch.cuda, "CUDAGraph", _FakeGraph)
     monkeypatch.setattr(torch.cuda, "graph", graph_context)
     monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: state["graph"] is not None
+    )
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _device: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: state["stream"])
+    monkeypatch.setattr(
+        torch.cuda, "set_stream", lambda stream: state.update(stream=stream)
+    )
 
     calls = {"eager": 0, "capture": 0}
 
-    def encode(patches, n_h, n_w):
+    def encode(patches, n_h, n_w, inputs=None):
         out = patches * 2
         graph = state["graph"]
         if graph is None:
@@ -112,8 +103,8 @@ def test_graph_runner_captures_on_second_sighting(fake_cuda_graph):
     assert list(runner.graphs) == [(2, 3)]
 
 
-def test_graph_runner_returned_spans_do_not_alias(fake_cuda_graph):
-    # Spans are kept in the multimodal embedding cache across later replays.
+def test_graph_runner_returned_outputs_do_not_alias(fake_cuda_graph):
+    # Callers may keep a result across later replays.
     encode, _ = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(encode, lambda *_: None, min_hits=1)
     first_patches, second_patches = torch.randn(2, 6, 4).unbind(0)
@@ -129,7 +120,7 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     encode, calls = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(encode, lambda *_: None, min_hits=1)
     attempts = []
-    spans = []
+    outputs = []
 
     @contextmanager
     def failing_graph(graph, pool=None, capture_error_mode=None):
@@ -141,13 +132,105 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     patches = torch.randn(6, 4)
 
     for _ in range(3):
-        spans.append(runner.run(patches, 2, 3))
+        outputs.append(runner.run(patches, 2, 3))
 
     assert attempts == [True]
     assert calls["eager"] == 3
     assert runner.failed_keys == {(2, 3)}
     assert not runner.graphs
-    assert all(torch.equal(span, patches * 2) for span in spans)
+    assert all(torch.equal(out, patches * 2) for out in outputs)
+
+
+@pytest.mark.parametrize("error", [RuntimeError, TypeError])
+def test_graph_runner_restores_stream_when_capture_exit_raises(
+    fake_cuda_graph, monkeypatch, error
+):
+    encode, _ = fake_cuda_graph
+    streams = []
+
+    def traced_encode(*args):
+        streams.append(torch.cuda.current_stream())
+        return encode(*args)
+
+    @contextmanager
+    def graph_failing_on_exit(graph, pool=None, capture_error_mode=None):
+        # torch.cuda.graph restores the stream only after capture_end() returns.
+        torch.cuda.set_stream("capture")
+        yield
+        raise error("capture_end failed")
+
+    monkeypatch.setattr(torch.cuda, "graph", graph_failing_on_exit)
+    runner = DeepseekV41ViTCudaGraphRunner(traced_encode, lambda *_: None, min_hits=1)
+    patches = torch.randn(6, 4)
+
+    if error is RuntimeError:
+        assert torch.equal(runner.run(patches, 2, 3), patches * 2)
+        assert streams == ["capture", "caller"]
+        assert runner.failed_keys == {(2, 3)}
+    else:
+        # Not a capture or device failure: no eager retry.
+        with pytest.raises(error):
+            runner.run(patches, 2, 3)
+        assert streams == ["capture"]
+    assert torch.cuda.current_stream() == "caller"
+    assert not runner.graphs
+
+
+@pytest.mark.parametrize(("graph_memory_saving", "captures"), [(True, 0), (False, 1)])
+def test_graph_runner_stays_eager_under_graph_memory_saving(
+    fake_cuda_graph, graph_memory_saving, captures
+):
+    # A cuda_graph release cannot reach this runner's captures.
+    encode, calls = fake_cuda_graph
+    with envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.override(graph_memory_saving):
+        runner = DeepseekV41ViTCudaGraphRunner(
+            encode, lambda *_: None, min_hits=1, enable_memory_saver=True
+        )
+    patches = torch.randn(6, 4)
+
+    for _ in range(3):
+        assert torch.equal(runner.run(patches, 2, 3), patches * 2)
+
+    assert calls["capture"] == captures
+    assert len(runner.graphs) == captures
+
+
+def test_graph_capture_does_not_rebuild_rejected_geometry(fake_cuda_graph, monkeypatch):
+    # The cache does not store an entry over its byte cap, and building the
+    # tensors during capture would record a host-to-device copy.
+    built_in_capture = []
+    build = deepseek_v41_vit.get_vision_cos_sin
+
+    def traced_build(*args):
+        built_in_capture.append(torch.cuda.is_current_stream_capturing())
+        return build(*args)
+
+    monkeypatch.setattr(deepseek_v41_vit, "get_vision_cos_sin", traced_build)
+    vit = SimpleNamespace(
+        rope_dim=8,
+        rope_theta=100.0,
+        _geometry_cache=BoundedVisionGeometryCache(max_entry_bytes=0),
+        patch_embed=lambda x: x,
+        blocks=[],
+        norm=deepseek_v41_vit._rms_norm(4),
+    )
+    vit.inputs = partial(ViT.inputs, vit)
+    zeros = torch.zeros(4)
+    model = SimpleNamespace(
+        vision=partial(ViT.forward, vit),
+        aligner=lambda features, n_h, n_w: features,
+        config=SimpleNamespace(vision_downsample_ratio=1),
+        image_start=zeros,
+        image_newline=zeros,
+        image_end=zeros,
+    )
+    encode = partial(DeepseekV4ForCausalLM._encode_image, model)
+    runner = DeepseekV41ViTCudaGraphRunner(encode, vit.inputs, min_hits=1)
+
+    runner.run(torch.randn(6, 4), 2, 3)
+
+    assert built_in_capture == [False]
+    assert list(runner.graphs) == [(2, 3)]
 
 
 def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
@@ -163,3 +246,39 @@ def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
 
     assert list(runner.graphs) == [(1, 1), (1, 2)]
     assert calls == {"eager": 3, "capture": 2}
+
+
+@pytest.mark.parametrize("with_runner", [False, True])
+def test_image_features_go_through_the_graph_runner(with_runner):
+    # Local spans, the DP gather and the owner broadcast all encode here.
+    graph_out = torch.randn(6, 4)
+    calls = []
+    model = SimpleNamespace(
+        vit_graph_runner=None,
+        _encode_image=lambda patches, n_h, n_w: patches * 2,
+    )
+    if with_runner:
+        model.vit_graph_runner = SimpleNamespace(
+            run=lambda patches, n_h, n_w: calls.append((n_h, n_w)) or graph_out
+        )
+    pixels = torch.randn(6, 4)
+    item = SimpleNamespace(
+        reconstruct=lambda device_index: None,
+        n_vit_h=2,
+        n_vit_w=3,
+        feature=pixels,
+        model_specific_data={},
+    )
+
+    features = _encode_dsv41_image_features(
+        model, item, torch.device("cpu"), torch.float32
+    )
+
+    if with_runner:
+        assert features is graph_out and calls == [(2, 3)]
+    else:
+        assert torch.equal(features, pixels * 2) and calls == []
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -632,6 +632,68 @@ def test_rel_verify_gate_sink_in_combine(batch, ext):
         assert torch.equal(a, b)
 
 
+@pytest.mark.parametrize(
+    "prefixes, context_len",
+    [
+        ([140000, 3000, 70000, 140000, 5000, 90000], None),
+        ([140000, 3000, 70000, 140000, 5000, 90000], 140000),  # 32 splits
+        ([524_289, 3000, 262_145, 0, 37, 140000], None),  # up to 128 splits
+        ([524_288, 3000, 262_145, 0, 37, 140000], 524_288),  # 64 splits
+    ],
+    ids=["uncapped", "capped-32", "uncapped-long", "capped-64"],
+)
+def test_long_kv_verify_deep_pipeline_is_bitwise_equal(prefixes, context_len):
+    """With the long-KV split on, the deeper load pipeline for long split programs
+    changes the load schedule only: o and lse equal the default loop's, bitwise, at
+    every split count the context length allows, and so does y when the combine also
+    applies gate_sink (the fused target verify)."""
+    from sglang.kernels.ops.attention.inkling2_attn_hip import rel_verify_attention
+    from sglang.srt.environ import envs
+    from sglang.srt.utils import is_gfx95_supported
+
+    if not is_gfx95_supported():
+        pytest.skip("the long-KV verify split is gfx950's")
+    torch.manual_seed(0)
+    ext = 8
+    batch = len(prefixes)
+    pool = sum(prefixes) + 7
+    k_buf = torch.randn(pool, HKV, D, device="cuda").bfloat16()
+    v_buf = torch.randn_like(k_buf)
+    kv_indices = torch.randperm(pool, device="cuda")[: sum(prefixes)].long()
+    kv_indptr = torch.tensor(
+        [0, *torch.tensor(prefixes).cumsum(0).tolist()],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    qo_indptr = torch.arange(0, batch * ext + 1, ext, device="cuda", dtype=torch.int32)
+    tokens = batch * ext
+    q = torch.randn(tokens, H, D, device="cuda").bfloat16()
+    k_ext = torch.randn(tokens, HKV, D, device="cuda").bfloat16()
+    v_ext = torch.randn_like(k_ext)
+    bias = torch.randn(tokens, H, 1024, device="cuda").bfloat16()
+    proj = torch.randn(tokens, H * D + H + 4, device="cuda").bfloat16()
+    gate, sinks = proj[:, : H * D], proj[:, H * D : H * D + H]
+
+    def run(lstages, fused):
+        o = torch.empty_like(q)
+        lse = torch.empty(tokens, H, device="cuda")
+        y = torch.empty(tokens, H * D, device="cuda", dtype=q.dtype)
+        with (
+            envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.override(True),
+            envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.override(lstages),
+        ):
+            rel_verify_attention(
+                q, k_ext, v_ext, k_buf, v_buf, bias, o, lse, qo_indptr, kv_indptr,
+                kv_indices, ext, D**-0.5, context_len=context_len,
+                gate_sink=(gate, sinks, y) if fused else None,
+            )  # fmt: skip
+        return (o, lse, y) if fused else (o, lse)
+
+    for fused in (False, True):
+        for a, b in zip(run(4, fused), run(0, fused)):
+            assert torch.equal(a, b), fused
+
+
 @pytest.mark.parametrize("bs", [1, 64])
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
 @pytest.mark.parametrize("window", [None, 4096])
@@ -943,6 +1005,45 @@ def test_ua_padded_request_slots(prefix, ext, pad, local):
     assert torch.equal(y_padded[rows:], torch.zeros_like(y_padded[rows:]))
 
 
+@pytest.mark.skipif(not _is_gfx950(), reason="the UA-Gluon fork is gfx950-only")
+@pytest.mark.parametrize("poison", [float("nan"), float("inf"), float("-inf")])
+def test_ua_global_extend_ignores_stale_rows_past_the_sequence(poison):
+    """Global layers read whole pages of the pool, and a recycled page keeps stale rows past a
+    request's end, possibly non-finite. The last 64-key tile reads them: with those K and V rows
+    poisoned, the gated output, o and LSE are finite and bitwise the clean run's. Last tiles of
+    17 real rows (in the first and the second half of a page), 1, 63 and 64 (a full tile)."""
+    from sglang.kernels.ops.attention import inkling2_ua_hip as ua
+
+    page = ua.PAGE_GLOBAL
+    prefix, ext = (0, 1500, 3000, 600, 300, 0), (17, 565, 1177, 425, 83, 704)
+    (q, _, _, kc, vc, qo, _, _, seq_lens, r, proj_t, gate, sinks,
+     block_table) = _ua_problem(prefix, ext, None)  # fmt: skip
+    stale = torch.zeros(kc.shape[0], dtype=torch.bool, device="cuda")
+    for b, n in enumerate(seq_lens.tolist()):
+        last = block_table[b, (n - 1) // page].item() * page
+        stale[last + (n - 1) % page + 1 : last + page] = True
+    k_poisoned, v_poisoned = kc.clone(), vc.clone()
+    k_poisoned[stale] = poison
+    v_poisoned[stale] = poison
+
+    def run(k_pool, v_pool, write_o):
+        o = torch.empty(q.shape, device="cuda", dtype=torch.float32)
+        lse = torch.empty(q.shape[:2], device="cuda", dtype=torch.float32)
+        y = ua.ua_global_extend(q=q, k_pool=k_pool, v_pool=v_pool, block_table=block_table,
+                                qo_indptr=qo, seq_lens=seq_lens, r=r, proj_t=proj_t, gate=gate,
+                                sinks=sinks, scale=D**-0.5, o=o if write_o else None,
+                                lse=lse if write_o else None)  # fmt: skip
+        return (y, o, lse) if write_o else (y,)
+
+    for write_o in (False, True):
+        clean = run(kc, vc, write_o)
+        poisoned = run(k_poisoned, v_poisoned, write_o)
+        for want, got in zip(clean, poisoned):
+            bad = (~torch.isfinite(got)).flatten(1).any(1).sum().item()
+            assert bad == 0, f"{bad} of {got.shape[0]} tokens not finite"
+            assert torch.equal(got, want)
+
+
 def _ua_backend(**values):
     from types import SimpleNamespace
 
@@ -1094,6 +1195,7 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     assert torch.equal(attn.ua_proj_t, proj.data.t())
 
 
+@pytest.mark.parametrize("unified_memory", [False, True])
 @pytest.mark.parametrize(
     "kv_cache_dtype, model_dtype, takes",
     [
@@ -1105,11 +1207,13 @@ def test_prepare_loop_refills_ua_proj_t_in_place(monkeypatch, eligible):
     ],
 )
 def test_ua_eligibility_follows_the_resolved_kv_dtype(
-    monkeypatch, kv_cache_dtype, model_dtype, takes
+    monkeypatch, kv_cache_dtype, model_dtype, takes, unified_memory
 ):
     """At load, --kv-cache-dtype counts as the runner will resolve it: bf16 is bfloat16 and
     auto is the model's dtype. Only a layer on a bf16 KV cache gets the transposed
-    projection, and with it the refusal of direct weight updates."""
+    projection, and with it the refusal of direct weight updates. Under
+    --enable-unified-memory the runner translates its KV ids, so the forward never takes
+    the fork, and no layer gets either."""
     from types import SimpleNamespace
 
     from sglang.srt.layers.attention import triton_backend_hip
@@ -1117,16 +1221,8 @@ def test_ua_eligibility_follows_the_resolved_kv_dtype(
         _direct_weight_update_error,
     )
     from sglang.srt.models import inkling2
+    from sglang.srt.runtime_context import get_context
 
-    no_det = SimpleNamespace(enable_deterministic_inference=False)
-    args = SimpleNamespace(kv_cache_dtype=kv_cache_dtype)
-    monkeypatch.setattr(inkling2, "get_model", lambda: args)
-    monkeypatch.setattr(
-        inkling2, "get_exec", lambda: SimpleNamespace(deterministic=no_det)
-    )
-    monkeypatch.setattr(
-        inkling2, "get_schedule", lambda: SimpleNamespace(page_size=128)
-    )
     monkeypatch.setattr(inkling2, "is_gfx95_supported", lambda: True)
     monkeypatch.setattr(triton_backend_hip, "ua_available", lambda: True)
     # a global layer at Inkling2-Small's TP8 geometry
@@ -1146,10 +1242,17 @@ def test_ua_eligibility_follows_the_resolved_kv_dtype(
     model = torch.nn.Module()
     model.layers = torch.nn.ModuleList([layer])
     model.config = SimpleNamespace(loop_config=None)
-    assert inkling2.Inkling2CausalLLM._takes_ua_prefill(attn) is takes
-    inkling2.Inkling2CausalLLM.prepare_loop(model)
-    assert (attn.ua_proj_t is not None) is takes
-    assert (_direct_weight_update_error(model) is not None) is takes
+    eligible = takes and not unified_memory
+    # published as the server does at startup; the loader reads them from there
+    with get_context().override_server_args(
+        kv_cache_dtype=kv_cache_dtype,
+        page_size=128,
+        enable_unified_memory=unified_memory,
+    ):
+        assert inkling2.Inkling2CausalLLM._takes_ua_prefill(attn) is eligible
+        inkling2.Inkling2CausalLLM.prepare_loop(model)
+    assert (attn.ua_proj_t is not None) is eligible
+    assert (_direct_weight_update_error(model) is not None) is eligible
 
 
 def test_ua_available_falls_back_when_the_fork_fails_to_compile(monkeypatch):

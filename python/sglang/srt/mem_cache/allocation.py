@@ -12,13 +12,17 @@ from sglang.kernels.ops.memory.allocator import append_in_page, batch_scan_width
 from sglang.kernels.ops.memory.common import (
     get_last_loc_triton,
     get_last_loc_triton_safe,
-    get_last_loc_triton_safe_i32,
     write_req_to_token_pool_triton,
 )
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_write_dsv4_decode,
     maybe_write_dsv4_extend,
+)
+from sglang.srt.hardware_backend.npu.ring_swa import extend_locs as ring_extend_locs
+from sglang.srt.hardware_backend.npu.ring_swa import (
+    ring_regions_of,
+    ring_write_slots,
 )
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
@@ -38,7 +42,11 @@ from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
-from sglang.srt.runtime_context import attention_backends, get_parallel, get_schedule
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.utils import (
     is_cpu,
     is_cuda,
@@ -147,24 +155,6 @@ def write_cache_indices(
             pt += extend_len
 
 
-def last_loc_uses_triton_dispatch() -> bool:
-    """Whether the last_loc computation may be done with a Triton kernel.
-
-    The `ascend` and `torch_native` backends have no Triton runtime, so both
-    last_loc call sites -- `get_last_loc` (extend) and the paged branch of
-    `alloc_for_decode` -- must stay in torch for them. Shared rather than
-    duplicated so the two cannot drift apart on backend support.
-
-    Note this is deliberately *not* `support_triton()`: that helper excludes
-    `intel_amx` but not `ascend`, which is the backend that matters here.
-    """
-    prefill_backend, decode_backend = attention_backends()
-    return prefill_backend not in ("ascend", "torch_native") and decode_backend not in (
-        "ascend",
-        "torch_native",
-    )
-
-
 def get_last_loc(
     req_to_token: torch.Tensor,
     req_pool_indices_tensor: torch.Tensor,
@@ -175,7 +165,11 @@ def get_last_loc(
             req_to_token, req_pool_indices_tensor, prefix_lens_tensor
         )
 
-    uses_triton_dispatch = last_loc_uses_triton_dispatch()
+    prefill_backend, decode_backend = attention_backends()
+    uses_triton_dispatch = prefill_backend not in (
+        "ascend",
+        "torch_native",
+    ) and decode_backend not in ("ascend", "torch_native")
 
     if (_is_hip or _is_npu) and uses_triton_dispatch:
         # HIP and NPU DSV4: the legacy get_last_loc_triton kernel emits a
@@ -468,6 +462,62 @@ def reuses_block_kv(req: Req) -> bool:
     return bool(req.dllm_incomplete_ids) and req.kv.holds_kv
 
 
+def _ring_window(batch: ScheduleBatch) -> Optional[int]:
+    """Sliding window when per-request prompt+ring regions are in play."""
+    regions = ring_regions_of(batch.token_to_kv_pool_allocator)
+    return None if regions is None else regions.window
+
+
+def _ring_regions(allocator):
+    """The pool-wide run allocator, created once by the KV configurator."""
+    regions = ring_regions_of(allocator)
+    if regions is None:
+        raise RuntimeError(
+            "ring SWA is enabled but no KV region allocator was installed; "
+            "check that --uocr-ring-swa reached the memory pool configurator"
+        )
+    return regions
+
+
+def _ring_bases(batch: ScheduleBatch, req_pool_indices) -> torch.Tensor:
+    """Region base per request: allocate for a fresh prompt, otherwise reuse."""
+    regions = _ring_regions(batch.token_to_kv_pool_allocator)
+    if batch.req_to_token_pool is None:
+        raise RuntimeError("ring SWA needs the request page table")
+    bases = []
+    fresh = []
+    try:
+        for row, req, prefix_len, seq_len in zip(
+            req_pool_indices.tolist(),
+            batch.reqs,
+            batch.prefix_lens,
+            batch.seq_lens_cpu.tolist(),
+        ):
+            prompt_len = len(req.origin_input_ids)
+            if prefix_len == 0:
+                if seq_len > prompt_len + regions.window:
+                    raise RuntimeError(
+                        "ring SWA does not support re-prefilling generated tokens"
+                    )
+                base = regions.alloc(prompt_len)
+                if base is None:
+                    raise RuntimeError(
+                        f"ring SWA out of KV regions: need "
+                        f"{regions.pages_for(prompt_len)} pages for a "
+                        f"{prompt_len}-token prompt"
+                    )
+                regions.base_by_row[row] = base
+                fresh.append(base)
+                bases.append(base)
+            else:
+                bases.append(int(batch.req_to_token_pool.req_to_token[row, 0]))
+    except Exception:
+        for base in fresh:
+            regions.free_run(base)
+        raise
+    return torch.tensor(bases, dtype=torch.int64, device=batch.device)
+
+
 def alloc_for_extend(
     batch: ScheduleBatch,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -479,7 +529,9 @@ def alloc_for_extend(
     if the pool can't satisfy the batch (fail-loud — see its docstring).
     """
     # free out-of-window swa tokens
-    batch.maybe_evict_swa()
+    ring_window = _ring_window(batch)
+    if ring_window is None:
+        batch.maybe_evict_swa()
 
     prefixes = [_prefix_kv_indices(batch, r) for r in batch.reqs]
     prefix_tensors = [t for t, _ in prefixes]
@@ -520,7 +572,16 @@ def alloc_for_extend(
 
     # Allocate KV cache (throws exception on failure)
     alloc_page_size = _alloc_page_size(batch)
-    if reuse_kv is not None and any(reuse_kv):
+    if ring_window is not None:
+        if reuse_kv is not None and any(reuse_kv):
+            raise RuntimeError("ring SWA does not support KV reuse")
+        out_cache_loc = ring_extend_locs(
+            bases=_ring_bases(batch, req_pool_indices_device),
+            prefix_lens=prefix_lens_device,
+            seq_lens=batch.seq_lens,
+            device=batch.device,
+        )
+    elif reuse_kv is not None and any(reuse_kv):
         out_cache_loc = _alloc_extend_loc_with_kv_reuse(
             batch,
             reuse_kv,
@@ -591,77 +652,78 @@ def alloc_for_extend(
             batch=batch,
         )
 
-    # Write to req_to_token_pool
-    if is_cp_sharded_padded():
-        # Rollback owns physical rows; the request table and caller need cache ids.
-        physical_out_cache_loc = out_cache_loc
-        strategy = get_cp_strategy()
-        page_size = get_schedule().page_size
-        c = strategy.cp_size
-        group_size = c * page_size
-        prefixes = prefix_lens_cpu.tolist()
-        lengths = (prefix_lens_cpu + extend_lens_cpu).tolist()
-        outputs = []
-        offset = 0
-        # Reuse the old prefix tail, then project only freshly allocated pages.
-        for indices, prefix, length in zip(prefix_tensors, prefixes, lengths):
-            start = _ceil_group_count(prefix, group_size) * group_size
-            end = _ceil_group_count(length, group_size) * group_size
-            old_tail = min(length, start) - prefix
-            if old_tail:
-                outputs.append(
-                    indices[-1].to(
-                        device=out_cache_loc.device, dtype=out_cache_loc.dtype
-                    )
-                    + torch.arange(
-                        1,
-                        old_tail + 1,
-                        device=out_cache_loc.device,
-                        dtype=out_cache_loc.dtype,
-                    )
-                )
-            local_count = (end - start) // c
-            if local_count:
-                outputs.append(
-                    from_cp_sharded_expanded_indices(
-                        out_cache_loc[offset : offset + local_count]
-                    )[: length - start].to(out_cache_loc.dtype)
-                )
-            offset += local_count
-        out_cache_loc = torch.cat(outputs) if outputs else out_cache_loc.new_empty((0,))
-    write_cache_indices(
-        out_cache_loc,
-        req_pool_indices_device,
-        req_pool_indices_cpu,
-        prefix_lens_device,
-        prefix_lens_cpu,
-        batch.seq_lens,
-        batch.seq_lens_cpu,
-        extend_lens_device,
-        extend_lens_cpu,
-        prefix_tensors,
-        batch.req_to_token_pool,
-        prefix_in_place,
-    )
+    # Write to req_to_token_pool. Until the row lengths below record them, the
+    # taken slots are this call's to give back if a step here fails.
+    physical_out_cache_loc = out_cache_loc
     try:
+        if is_cp_sharded_padded() and ring_window is None:
+            # The request table and caller need cache ids.
+            strategy = get_cp_strategy()
+            page_size = get_schedule().page_size
+            c = strategy.cp_size
+            group_size = c * page_size
+            prefixes = prefix_lens_cpu.tolist()
+            lengths = (prefix_lens_cpu + extend_lens_cpu).tolist()
+            outputs = []
+            offset = 0
+            # Reuse the old prefix tail, then project only freshly allocated pages.
+            for indices, prefix, length in zip(prefix_tensors, prefixes, lengths):
+                start = _ceil_group_count(prefix, group_size) * group_size
+                end = _ceil_group_count(length, group_size) * group_size
+                old_tail = min(length, start) - prefix
+                if old_tail:
+                    outputs.append(
+                        indices[-1].to(
+                            device=out_cache_loc.device, dtype=out_cache_loc.dtype
+                        )
+                        + torch.arange(
+                            1,
+                            old_tail + 1,
+                            device=out_cache_loc.device,
+                            dtype=out_cache_loc.dtype,
+                        )
+                    )
+                local_count = (end - start) // c
+                if local_count:
+                    outputs.append(
+                        from_cp_sharded_expanded_indices(
+                            out_cache_loc[offset : offset + local_count]
+                        )[: length - start].to(out_cache_loc.dtype)
+                    )
+                offset += local_count
+            out_cache_loc = (
+                torch.cat(outputs) if outputs else out_cache_loc.new_empty((0,))
+            )
+        write_cache_indices(
+            out_cache_loc,
+            req_pool_indices_device,
+            req_pool_indices_cpu,
+            prefix_lens_device,
+            prefix_lens_cpu,
+            batch.seq_lens,
+            batch.seq_lens_cpu,
+            extend_lens_device,
+            extend_lens_cpu,
+            prefix_tensors,
+            batch.req_to_token_pool,
+            prefix_in_place,
+        )
         batch.req_to_token_pool.alloc_aux_to_lengths(
             req_pool_indices_cpu=req_pool_indices_cpu,
             target_seq_lens_cpu=batch.seq_lens_cpu,
         )
-    except Exception:
-        if is_cp_sharded_padded():
-            out_cache_loc = physical_out_cache_loc
-        storage.free_tokens(out_cache_loc)
-        raise
 
-    # DSV4-NPU hook: no-op on non-DSV4 paths.
-    if _is_npu:
-        maybe_write_dsv4_extend(
-            batch,
-            req_pool_indices_cpu,
-            prefix_lens_cpu,
-            batch.seq_lens_cpu,
-        )
+        # DSV4-NPU hook: no-op on non-DSV4 paths.
+        if _is_npu:
+            maybe_write_dsv4_extend(
+                batch,
+                req_pool_indices_cpu,
+                prefix_lens_cpu,
+                batch.seq_lens_cpu,
+            )
+    except Exception:
+        storage.free_tokens(physical_out_cache_loc)
+        raise
 
     for req, seq_len in zip(batch.reqs, batch.seq_lens_cpu.tolist()):
         req.kv.set_row_len(seq_len)
@@ -797,18 +859,38 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         out_cache_loc: allocated cache locations
     """
 
-    batch.maybe_evict_swa()
+    ring_window = _ring_window(batch)
+    if ring_window is None:
+        batch.maybe_evict_swa()
 
     seq_lens_gpu = batch.seq_lens
     bs = seq_lens_gpu.shape[0]
 
     page_size = _alloc_page_size(batch)
     fused_write = False
-    if page_size == 1:
+    if ring_window is not None:
+        # Position of the new token is the length before the increment.
+        if token_per_req != 1:
+            raise RuntimeError("ring SWA decode supports one token per request")
+        bases = batch.req_to_token_pool.req_to_token[batch.req_pool_indices, 0].to(
+            torch.int64
+        )
+        prompt_lens = torch.tensor(
+            [len(req.origin_input_ids) for req in batch.reqs],
+            dtype=torch.int64,
+            device=seq_lens_gpu.device,
+        )
+        # Store the physical ring slot, not the unbounded base + position, so
+        # row values (and frees) stay inside the request's own region.
+        out_cache_loc = ring_write_slots(
+            cache_loc=bases + seq_lens_gpu,
+            region_base=bases,
+            prompt_lens=prompt_lens,
+            window=ring_window,
+        )
+    elif page_size == 1:
         # Non-paged allocation
         out_cache_loc = alloc_token_slots(batch.tree_cache, bs * token_per_req)
-        # No seq_lens_next is materialised on this branch; see the stash below.
-        seq_lens_next = None
     elif (
         _is_cuda
         and token_per_req == 1
@@ -824,9 +906,6 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
             batch.req_to_token_pool.req_to_token, batch.req_pool_indices, seq_lens_gpu
         )
         fused_write = True
-        # append_in_page never builds `seq_lens + 1`, so there is nothing to hand
-        # over and the consumer falls back to its own add, as on the branch above.
-        seq_lens_next = None
     else:
         # Paged allocation
         fused_write = (
@@ -835,48 +914,31 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
             and type(batch.req_to_token_pool).write is ReqToTokenPool.write
             and batch.tree_cache.token_to_kv_pool_allocator.supports_fused_decode_write
         )
-        if fused_write:
-            # alloc_decode reads last_loc from req_to_token in its own launch.
-            last_loc = None
-        elif (
-            batch.req_to_token_pool.req_to_token.device.type != "cpu"
-            and last_loc_uses_triton_dispatch()
-        ):
-            # One fused Triton launch replaces the equivalent torch expression
-            # `req_to_token[req_pool_indices, seq_lens_gpu - 1]`, which costs two
-            # launches: an elementwise `sub` on a [bs] tensor and an advanced-index
-            # gather. Decode runs this per step on bs-sized (e.g. 16) tensors where
-            # kernel-launch overhead dominates the arithmetic entirely, so halving
-            # the launch count here is the whole point.
-            #
-            # The _i32 variant is deliberate: plain indexing returns req_to_token's
-            # own dtype (int32, memory_pool.py ReqToTokenPool.__init__), and the
-            # consumer `alloc_decode_kernel` reads last_loc through a bare
-            # `tl.load`, so staying in int32 reproduces today's numerics exactly
-            # and avoids paying a promotion kernel that would undo the saving.
-            #
-            # Guarded, because Triton is not implied by taking this branch. The
-            # generic paged allocator does launch `alloc_decode_kernel` below
-            # (allocator/paged.py), but the NPU allocator's `alloc_decode`
-            # (hardware_backend/npu/allocator_npu.py) is pure torch, so `ascend`
-            # reaches here with no Triton runtime. The predicate is the one
-            # `get_last_loc` already applies to the identical computation on the
-            # extend side, plus its host-table check: an external platform may
-            # keep req_to_token on the host, where no Triton kernel can read it.
-            last_loc = get_last_loc_triton_safe_i32(
-                batch.req_to_token_pool.req_to_token,
+        last_loc = (
+            None
+            if fused_write
+            else batch.req_to_token_pool.req_to_token[
                 batch.req_pool_indices,
-                seq_lens_gpu,
-            )
-        else:
-            last_loc = batch.req_to_token_pool.req_to_token[
-                batch.req_pool_indices, seq_lens_gpu - 1
+                (
+                    batch.encoder_lens + seq_lens_gpu - 1
+                    if batch.model_config.is_encoder_decoder
+                    else seq_lens_gpu - 1
+                ),
             ]
+        )
         seq_lens_next = seq_lens_gpu + token_per_req
+        seq_lens_next_cpu = batch.seq_lens_cpu + token_per_req
+        if batch.model_config.is_encoder_decoder:
+            # Row layout is [0:encoder_len) encoder KV + [encoder_len:...) decoder KV;
+            # page boundaries must be computed on full row positions.
+            seq_lens_next = seq_lens_next + batch.encoder_lens
+            seq_lens_next_cpu = seq_lens_next_cpu + torch.tensor(
+                batch.encoder_lens_cpu, dtype=torch.int64
+            )
         out_cache_loc = alloc_paged_token_slots_decode(
             tree_cache=batch.tree_cache,
             seq_lens=seq_lens_next,
-            seq_lens_cpu=batch.seq_lens_cpu + token_per_req,
+            seq_lens_cpu=seq_lens_next_cpu,
             last_loc=last_loc,
             token_per_req=token_per_req,
             req_pool_indices=batch.req_pool_indices,
@@ -893,18 +955,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
         if batch.model_config.is_encoder_decoder:
             locs = batch.encoder_lens + seq_lens_gpu
         else:
-            # Deliberately NOT a clone. `write` is an `index_put_`, which only ever
-            # READS its index tensor, and every `self.seq_lens` update in
-            # managers/schedule_batch.py rebinds a fresh tensor rather than mutating
-            # (its out-of-place `self.seq_lens = self.seq_lens + 1` is itself
-            # documented there as avoiding races with overlap-queued refs). Aliasing
-            # is therefore safe and saves one [bs] copy_ launch per decode step.
-            #
-            # Relies on the repo rule that ScheduleBatch fields are rebound,
-            # never mutated in place (.claude/rules/
-            # schedule-batch-out-of-place-mutation.md); an in-place
-            # `seq_lens.add_(...)` anywhere would break this aliasing.
-            locs = seq_lens_gpu
+            locs = seq_lens_gpu.clone()
 
         batch.req_to_token_pool.write(
             (batch.req_pool_indices, locs), out_cache_loc.to(torch.int32)
@@ -927,26 +978,6 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
     except Exception:
         _storage(batch.tree_cache).free_tokens(out_cache_loc)
         raise
-
-    # Hand the already-computed `seq_lens + token_per_req` to the caller rather
-    # than making it recompute the same [bs] add. Safe to reuse as batch state:
-    # it is a freshly allocated tensor (aliasing nothing), and no alloc_decode
-    # implementation writes to the seq_lens argument it was passed. Checked
-    # against every implementation in the tree, which fall into two kinds: the
-    # Triton ones only `tl.load` from it (allocator/paged.py alloc_decode_kernel),
-    # and the torch ones only derive new tensors from it (the NPU allocator's
-    # `(seq_lens % page_size == 1)`); the remainder delegate to one of those.
-    #
-    # Published only after the aux-length allocation above has committed, so the
-    # field never describes slots that the failure path just freed.
-    #
-    # The hand-off contract is specifically "seq_lens advanced by one token",
-    # which is what the sole consumer (ScheduleBatch.prepare_for_decode) then
-    # adopts as the new batch.seq_lens. Publishing None for any other
-    # token_per_req, and for the page_size == 1 branch that never builds the
-    # tensor, makes that consumer fall back to its own add instead of silently
-    # adopting a wrong sequence length -- which would corrupt attention.
-    batch.seq_lens_next = seq_lens_next if token_per_req == 1 else None
 
     for req in batch.reqs:
         req.kv.allocate_decode(token_per_req)

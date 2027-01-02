@@ -74,6 +74,9 @@ from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.inkling2 import Inkling2QuantConfig
 from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.models.inkling_common.inkling2_expert_placement import (
+    expert_slots_for_layer,
+)
 from sglang.srt.models.inkling_common.moe import renorm_topk_logits_scaled
 from sglang.srt.runtime_context import (
     cutedsl_moe_max_num_tokens,
@@ -115,7 +118,7 @@ class RoutedOutput(NamedTuple):
 
 
 class Inkling2Gate(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, expert_slots: torch.Tensor | None = None):
         super().__init__()
         self.topk = config.num_experts_per_tok
         self.route_scale = config.route_scale
@@ -134,6 +137,21 @@ class Inkling2Gate(nn.Module):
         self.register_buffer(
             "_one", torch.ones((), dtype=torch.float32), persistent=False
         )
+        # Row s scores the logical expert in physical slot s, so routed ids are slot ids.
+        self.expert_slots = expert_slots
+        if expert_slots is not None:
+            for param in (self.weight, self.bias):
+                if param is not None:
+                    set_weight_attrs(param, {"weight_loader": self._load_placed_rows})
+
+    def _load_placed_rows(self, param, loaded):
+        # Keeps default_weight_loader's size check: index_select would silently
+        # take a subset of a wrong-sized checkpoint tensor.
+        if loaded.shape != param.shape:
+            raise ValueError(
+                f"Gate tensor shape mismatch: {tuple(loaded.shape)} != {tuple(param.shape)}"
+            )
+        param.data.copy_(loaded.index_select(0, self.expert_slots.to(loaded.device)))
 
     def partials(self, x):
         """FP32 router split-K partials, [groups, tokens, experts]."""
@@ -156,7 +174,14 @@ class Inkling2Gate(nn.Module):
 
 
 class Inkling2Experts(nn.Module):
-    def __init__(self, config, num_experts, checkpoint_prefix, quant_config):
+    def __init__(
+        self,
+        config,
+        num_experts,
+        checkpoint_prefix,
+        quant_config,
+        expert_slots: torch.Tensor | None = None,
+    ):
         super().__init__()
         self.moe_a2a_backend = get_moe_a2a_backend()
         parallel = get_parallel()
@@ -164,6 +189,8 @@ class Inkling2Experts(nn.Module):
         self.ep_rank = parallel.moe_ep_rank
         self.ep_size = parallel.moe_ep_size
         self.num_global_experts = num_experts
+        # Logical expert per physical slot (see inkling2_expert_placement); None is contiguous.
+        self.expert_slots = expert_slots
         if num_experts % self.ep_size:
             raise ValueError("The expert count must be divisible by expert parallelism")
         num_experts //= self.ep_size
@@ -180,8 +207,23 @@ class Inkling2Experts(nn.Module):
         )
         self._nvfp4_scale_shapes: dict[str, tuple[int, ...]] = {}
         self.hip = get_platform().is_hip
-        # The ROCm path (uses_hip_path) loads quantized experts in MFMA order.
+        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
+        # The ROCm path (uses_hip_path) loads quantized experts in MFMA order, except
+        # for AITER's fused MoE, which requantizes the checkpoint layout at load.
         hip_path = self.uses_hip_path()
+        self.aiter_layout = hip_path and self._aiter_moe_applies(
+            quant_config,
+            checkpoint_prefix,
+            config.hidden_size,
+            intermediate,
+            num_experts,
+        )
+        # AITER's prepared state (inkling2_moe_aiter.prepare); None until prepared.
+        self.aiter_moe = None
+        # In-place reloads of prepared AITER experts stage every tensor in checkpoint layout and requantize the
+        # layer into the AITER storage only once all of them arrived, so no layer ever serves checkpoint bytes.
+        self.aiter_staged: dict[str, torch.Tensor] = {}
+        self._aiter_checkpoint: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
         for name, shape, dim, quantized in (
             (
                 "w13",
@@ -202,7 +244,7 @@ class Inkling2Experts(nn.Module):
                 and checkpoint_prefix + name + "_weight" in quant_config.nvfp4_weights
             )
             weight_reorder = scale_reorder = None
-            if quantized and hip_path:
+            if quantized and hip_path and not self.aiter_layout:
                 from sglang.srt.models.inkling_common import inkling2_moe_hip
 
                 weight_reorder, scale_reorder = inkling2_moe_hip.mfma_reorders(shape)
@@ -229,7 +271,10 @@ class Inkling2Experts(nn.Module):
                 self._empty_weight(weight_shape, weight_dtype), requires_grad=False
             )
             self.register_parameter(name + "_weight", weight)
-            set_weight_attrs(weight, {"weight_loader": loader})
+            self._aiter_checkpoint[name + "_weight"] = (weight_shape, weight_dtype)
+            set_weight_attrs(
+                weight, {"weight_loader": partial(loader, aiter_name=name + "_weight")}
+            )
             if quantized:
                 scale = nn.Parameter(
                     torch.empty(
@@ -240,6 +285,10 @@ class Inkling2Experts(nn.Module):
                     requires_grad=False,
                 )
                 self.register_parameter(name + "_scale", scale)
+                self._aiter_checkpoint[name + "_scale"] = (
+                    tuple(scale.shape),
+                    scale.dtype,
+                )
                 if nvfp4:
                     # Replaced by the swizzled GEMM layout after loading.
                     self._nvfp4_scale_shapes[name] = tuple(scale.shape)
@@ -248,7 +297,10 @@ class Inkling2Experts(nn.Module):
                     )
                 if scale_reorder is not None:
                     loader = partial(loader, reorder=scale_reorder)
-                set_weight_attrs(scale, {"weight_loader": loader})
+                set_weight_attrs(
+                    scale,
+                    {"weight_loader": partial(loader, aiter_name=name + "_scale")},
+                )
             else:
                 self.register_buffer(name + "_scale", None, persistent=False)
             if nvfp4:
@@ -260,15 +312,21 @@ class Inkling2Experts(nn.Module):
                         torch.empty(size, dtype=torch.float32), requires_grad=False
                     )
                     self.register_parameter(name + "_" + suffix, param)
+                    self._aiter_checkpoint[name + "_" + suffix] = (
+                        tuple(param.shape),
+                        param.dtype,
+                    )
                     set_weight_attrs(
                         param,
                         {
                             "weight_loader": partial(
-                                self._load_shard, dim=None, expert_axis=suffix == "amax"
+                                self._load_shard,
+                                dim=None,
+                                expert_axis=suffix == "amax",
+                                aiter_name=name + "_" + suffix,
                             )
                         },
                     )
-        self.gate_cap, self.up_cap = config.mlp_gate_softcap, config.mlp_up_softcap
         platform = get_platform()
         # SM120 has no NVLink multicast.
         self.multicast_combine = not platform.is_sm120
@@ -280,6 +338,7 @@ class Inkling2Experts(nn.Module):
             ROUTE_MAX_ROWS * config.num_experts_per_tok, ROUTE_MAX_IDS
         )
         self.top_k = config.num_experts_per_tok
+        self._verify_gemm_tokens = range(0)
         self.route_scale = config.route_scale
         self.mega = None
         self._mega_padded = None
@@ -335,14 +394,74 @@ class Inkling2Experts(nn.Module):
                 return weight
         return torch.empty(shape, dtype=dtype)
 
-    def _load_shard(
-        self, param, loaded, dim, expert_axis=True, checkpoint_shape=None, reorder=None
+    def _aiter_moe_applies(
+        self, quant_config, checkpoint_prefix, hidden, intermediate, num_local
     ):
+        from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+        names = [checkpoint_prefix + name + "_weight" for name in ("w13", "w2")]
+        if not (self.quantize_w13 and self.quantize_w2):
+            fmt = None
+        elif all(name in quant_config.nvfp4_weights for name in names):
+            fmt = "nvfp4"
+        elif not any(name in quant_config.nvfp4_weights for name in names):
+            fmt = "mxfp8"
+        else:
+            fmt = None
+        return inkling2_moe_aiter.applies(
+            fmt=fmt,
+            hidden=hidden,
+            intermediate=intermediate,
+            moe_tp_size=self.tp_size,
+            ep_size=self.ep_size,
+            num_local=num_local,
+            gate_cap=self.gate_cap,
+            up_cap=self.up_cap,
+        )
+
+    def _load_shard(
+        self,
+        param,
+        loaded,
+        dim,
+        expert_axis=True,
+        checkpoint_shape=None,
+        reorder=None,
+        aiter_name=None,
+    ):
+        if self.aiter_moe is not None and aiter_name is not None:
+            self._stage_aiter_reload(aiter_name, loaded, dim, expert_axis, param.device)
+            return
         # Reload in place: captured CUDA graphs hold the swizzled buffer address.
         swizzled = (
             checkpoint_shape is not None and tuple(param.shape) != checkpoint_shape
         )
         target = param.data.new_empty(checkpoint_shape) if swizzled else param.data
+        self._copy_shard(target, loaded, dim, expert_axis)
+        if swizzled:
+            param.data.copy_(swizzle_blockscale(target).flatten(1))
+        if reorder is not None:
+            # One expert at a time bounds the temporary.
+            for expert in param.data:
+                expert.copy_(reorder(expert[None])[0])
+            param.mfma_order = True
+
+    def _stage_aiter_reload(self, name, loaded, dim, expert_axis, device):
+        shape, dtype = self._aiter_checkpoint[name]
+        staged = torch.empty(shape, dtype=dtype, device=device)
+        self._copy_shard(staged, loaded, dim, expert_axis)
+        self.aiter_staged[name] = staged
+        if self.aiter_staged.keys() == self._aiter_checkpoint.keys():
+            from sglang.srt.models.inkling_common import inkling2_moe_aiter
+
+            staged, self.aiter_staged = self.aiter_staged, {}
+            inkling2_moe_aiter.reprepare(self, staged)
+
+    def discard_staged_reload(self):
+        """Drop tensors a failed reload staged, so they never pair with the next reload's."""
+        self.aiter_staged = {}
+
+    def _copy_shard(self, target, loaded, dim, expert_axis):
         expected = list(target.shape)
         if expert_axis:
             expected[0] *= self.ep_size
@@ -352,22 +471,15 @@ class Inkling2Experts(nn.Module):
             raise ValueError(
                 f"Expert tensor shape mismatch: {loaded.shape} != {expected}"
             )
-        if loaded.dtype != param.dtype:
+        if loaded.dtype != target.dtype:
             raise ValueError(
-                f"Expert tensor dtype mismatch: {loaded.dtype} != {param.dtype}"
+                f"Expert tensor dtype mismatch: {loaded.dtype} != {target.dtype}"
             )
         if expert_axis:
-            loaded = loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+            loaded = self._local_expert_rows(loaded)
         target.copy_(
             loaded if dim is None else loaded.chunk(self.tp_size, dim=dim)[self.tp_rank]
         )
-        if swizzled:
-            param.data.copy_(swizzle_blockscale(target).flatten(1))
-        if reorder is not None:
-            # One expert at a time bounds the temporary.
-            for expert in param.data:
-                expert.copy_(reorder(expert[None])[0])
-            param.mfma_order = True
 
     def in_mfma_order(self, name):
         """Whether name's quantized weights and scales were loaded in MFMA order."""
@@ -375,6 +487,16 @@ class Inkling2Experts(nn.Module):
         order = getattr(weight, "mfma_order", False)
         assert order == getattr(scale, "mfma_order", False), name
         return order
+
+    # loaded is a [num_global_experts, ...] checkpoint tensor; returns this rank's experts.
+    def _local_expert_rows(self, loaded):
+        if self.expert_slots is None:
+            return loaded.chunk(self.ep_size, dim=0)[self.ep_rank]
+        num_local = self.num_global_experts // self.ep_size
+        slots = self.expert_slots[
+            self.ep_rank * num_local : (self.ep_rank + 1) * num_local
+        ]
+        return loaded.index_select(0, slots.to(loaded.device))
 
     def _mega_covers(self, low, high):
         return self.mega is not None and (low > high or self.mega.min_tokens <= low)
@@ -591,7 +713,8 @@ class Inkling2Experts(nn.Module):
     def swizzle_nvfp4_scales(self):
         """Convert freshly loaded NVFP4 block scales to the GEMM layout once (on Hopper
         and SM120 without the native path, repack NVFP4 and MXFP8 experts for
-        Marlin; ROCm keeps the checkpoint layout)."""
+        Marlin; on ROCm, inkling2_moe_hip.prepare_experts: AITER's layout where its
+        fused MoE applies, else the checkpoint or MFMA-order layout as loaded)."""
         if self.hip:
             from sglang.srt.models.inkling_common import inkling2_moe_hip
 
@@ -617,6 +740,13 @@ class Inkling2Experts(nn.Module):
                 weight.data = weight.data.new_empty((weight.shape[0], 0, 0))
                 scale.data = scale.data.new_empty((scale.shape[0], 0, 0))
             if self._marlin:
+                self._verify_gemm_tokens = marlin_sm90.verify_gemm_tokens(
+                    top_k=self.top_k,
+                    experts=self.w13_weight.shape[0],
+                    hidden=self.output_sizes["w2"],
+                    intermediate=self.output_sizes["w13"] // 2,
+                    nvfp4=self._marlin["w13"][2] is not None,
+                )
                 self._identity = torch.arange(
                     1 << 17, dtype=torch.int32, device=self.w13_weight.device
                 )
@@ -1057,15 +1187,20 @@ class Inkling2Experts(nn.Module):
                 nvfp4,
                 combine,
             )
-        if not batch_invariant and marlin_sm90.uses_decode_compact(
-            self._marlin["w13"],
-            self._marlin["w2"],
-            tokens,
-            num_local,
-            top_k,
-            x.shape[1],
-            w13_n,
-            w2_n,
+        verify_gemm = not batch_invariant and tokens in self._verify_gemm_tokens
+        if (
+            not batch_invariant
+            and not verify_gemm
+            and marlin_sm90.uses_decode_compact(
+                self._marlin["w13"],
+                self._marlin["w2"],
+                tokens,
+                num_local,
+                top_k,
+                x.shape[1],
+                w13_n,
+                w2_n,
+            )
         ):
             return self._forward_source_decode_compact(
                 x,
@@ -1097,8 +1232,15 @@ class Inkling2Experts(nn.Module):
                 tokens=tokens,
             )
         else:
-            routing = marlin_sm90.route(counts, offsets, n, tokens, dst2src)
-            matmul = partial(marlin_sm90.gemm, routing=routing)
+            routing = marlin_sm90.route(
+                counts,
+                offsets,
+                n,
+                tokens,
+                dst2src,
+                block_size=16 if verify_gemm else None,
+            )
+            matmul = partial(marlin_sm90.gemm, routing=routing, verify_gemm=verify_gemm)
         caps = (self.gate_cap, self.up_cap)
         if nvfp4:
             xq, x_amax = marlin_sm90.fake_quantize_sm90(x.contiguous(), nvfp4=True)
@@ -1585,10 +1727,20 @@ class Inkling2MoE(nn.Module):
             parallel.moe_ep_size > 1 and parallel.moe_tp_size > 1
         ):
             raise ValueError("Inkling2 experts support tensor or expert parallelism")
-        self.gate = Inkling2Gate(config)
+        # Gate rows and expert shards must use the same placement, so resolve it once.
+        expert_slots = expert_slots_for_layer(
+            layer_id=layer_id,
+            num_experts=config.n_routed_experts,
+            ep_size=parallel.moe_ep_size,
+        )
+        self.gate = Inkling2Gate(config, expert_slots=expert_slots)
         checkpoint_prefix = "model." + prefix + ".experts."
         self.experts = Inkling2Experts(
-            config, config.n_routed_experts, checkpoint_prefix, quant_config
+            config,
+            config.n_routed_experts,
+            checkpoint_prefix,
+            quant_config,
+            expert_slots=expert_slots,
         )
 
     def local_input_rows(self, tokens, combine):

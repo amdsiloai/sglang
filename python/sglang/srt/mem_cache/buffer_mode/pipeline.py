@@ -685,6 +685,10 @@ class BufferModePipeline:
             tail = self._swa_tail_pages(pool)
             if tail and len(keys) > tail:
                 pool_keys[pool] = keys[-tail:]
+        if self._cache.backup_skips_swa(snapshot.node_id):
+            # A device-only interior resume point: Full KV only.
+            for component in self._swa_components():
+                pool_keys.pop(component.pool_name, None)
         for spec in self._cache.sidecar_pool_specs:
             source = pool_keys.get(spec.indices_from_pool)
             if source:
@@ -872,7 +876,8 @@ class BufferModePipeline:
         return anchor_need > self._backup_pool_capacity(cc.mem_pool_host)
 
     def _backup_pool_capacity(self, host_pool) -> int:
-        return host_pool.size
+        # Slots it hands out: a Mamba pool can use fewer than it has allocated.
+        return host_pool.logical_size
 
     def _aux_loads_margin(self, pool_name, host_pool) -> int:
         """Aux-pool tokens reserved for loads: at least one trailing window

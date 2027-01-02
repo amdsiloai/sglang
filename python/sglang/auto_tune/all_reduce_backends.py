@@ -60,8 +60,12 @@ SCAN_DIRS: Tuple[str, ...] = (
     "sglang/srt/distributed/device_communicators",
 )
 
+# An entry with dots is the full name of one class, for a name that two packages share.
 SKIP_CLASSES = frozenset(
     {
+        # The same out-of-place ncclAllReduce as AITER's PyNcclCommunicator, which competes: timing both
+        # lets noise pick the champion and makes a server open two RCCL communicators.
+        "sglang.srt.distributed.device_communicators.pynccl.PyNcclCommunicator",
         "FlyDSLQuickAllReduce",  # wrapper around ops.flydsl.quick_allreduce.FlyQuickAllReduce
         "CudaCommunicator",  # dispatcher: calls the first of the other AITER classes that accepts
         "DeviceCommunicatorBase",  # base class of CudaCommunicator, plain torch.distributed
@@ -101,6 +105,13 @@ def _capture_register_enabled() -> bool:
     return not envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
 
 
+def _tlx_max_bytes() -> int:
+    """Maximum message size in bytes for ``TlxAllReduce`` (``SGLANG_TLX_ALLREDUCE_MAX_BYTES``)."""
+    from sglang.srt.environ import envs
+
+    return envs.SGLANG_TLX_ALLREDUCE_MAX_BYTES.get()
+
+
 # Constructor parameters the tuner fills in, by name, from the process group, device and FlyDSL
 # schedule of the opener. A name not here is filled only if it has a default. Each value is
 # computed when that parameter is asked for, so a class that does not take it reads nothing.
@@ -112,9 +123,15 @@ CONSTRUCT_PARAM_VAL: Dict[str, Callable[[ProcessGroup, torch.device, str], Any]]
     "device": lambda group, device, algorithm: device,
     "rank": lambda group, device, algorithm: dist.get_rank(group=group),
     "world_size": lambda group, device, algorithm: dist.get_world_size(group=group),
+    "max_bytes": lambda group, device, algorithm: _tlx_max_bytes(),
     "enable_register_for_capturing": lambda group, device, algorithm: (
         _capture_register_enabled()
     ),
+}
+
+# Class-specific adapter overrides by full name, checked before ``CALLABLE_ADAPTER_MAP``.
+CLASS_ADAPTER_MAP: Dict[str, str] = {
+    "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce": "TlxARBackend",
 }
 
 # Default mapping from callable all-reduce method name to its ``AllReduceBackend`` adapter class.
@@ -124,7 +141,7 @@ CALLABLE_ADAPTER_MAP: Dict[str, str] = {
     HIP_QR_METHOD: "QuickARBackend",
     "custom_all_reduce": "CustomARBackend",
     "all_reduce": "PlainARBackend",
-    "allreduce": "QuantARBackend",
+    "allreduce": "AiterOpsFlydsl",
     "fly_ar": "FlyDSLBackend",
     "pcie_ipc_all_reduce": "PcieIpcBackend",
     LAMPORT_METHOD: "LamportARBackend",
@@ -192,6 +209,15 @@ class AllReduceBackend(ABC):
     def env(cls, params: ScannedParams) -> Dict[str, str]:
         """Environment variables set while the communicator is imported and constructed."""
         return {}
+
+    @classmethod
+    def pre_open_blocker(cls, group: ProcessGroup, device: torch.device) -> str:
+        """Why this backend cannot be opened on ``group``, or ``""`` when ready to construct.
+
+        Runs before the communicator class is imported or built, for classes that do not
+        refuse an unsupported setup themselves.
+        """
+        return ""
 
     @classmethod
     def unavailable_reason(cls, comm: Any) -> str:
@@ -354,7 +380,7 @@ class QuickARBackend(AllReduceBackend):
         return self.comm.quick_all_reduce(tensor)
 
 
-class QuantARBackend(AllReduceBackend):
+class AiterOpsFlydsl(AllReduceBackend):
     """FlyDSL-style quantized all-reduce, from ``min_bytes`` up, writing into a fresh tensor."""
 
     def __init__(self, comm: Any, params: ScannedParams) -> None:
@@ -434,6 +460,7 @@ class PlainARBackend(AllReduceBackend):
         self._has_symm_mem_check = hasattr(comm, "should_torch_symm_mem_allreduce")
         self._has_mscclpp_check = hasattr(comm, "should_mscclpp_allreduce")
         self._has_custom_ar_check = hasattr(comm, "should_custom_ar")
+        self._has_all_reduce_check = hasattr(comm, "should_all_reduce")
 
     def _check(self, tensor: torch.Tensor) -> Optional[str]:
         if self._outplace:
@@ -446,6 +473,8 @@ class PlainARBackend(AllReduceBackend):
             return _declined(tensor, "should_mscclpp_allreduce")
         if self._has_custom_ar_check and not self.comm.should_custom_ar(tensor):
             return _declined(tensor, "should_custom_ar")
+        if self._has_all_reduce_check and not self.comm.should_all_reduce(tensor):
+            return _declined(tensor, "should_all_reduce")
         return None
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
@@ -469,6 +498,35 @@ class LamportARBackend(AllReduceBackend):
 
     def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
         return self.comm.lamport_all_reduce(tensor)
+
+
+class TlxARBackend(AllReduceBackend):
+    """TLX one-stage all-reduce (``TlxAllReduce``): gates construction on Triton spin-loop support."""
+
+    @classmethod
+    def pre_open_blocker(cls, group: ProcessGroup, device: torch.device) -> str:
+        """Why ``TlxAllReduce`` cannot run on ``group``, or ``""``. Collective, the same answer on every rank.
+
+        The class does not check this itself; ``maybe_create_tlx_all_reduce`` does it for the server. A Triton that
+        drops the spin loops of its barriers still launches the kernel, but unsynchronized.
+        """
+        from sglang.kernels.ops.communication import tlx
+        from sglang.srt.distributed.device_communicators import tlx_all_reduce
+
+        world_size = dist.get_world_size(group=group)
+        if world_size not in tlx.ONE_STAGE_ALL_REDUCE_WORLD_SIZES:
+            return f"no kernel for {world_size} ranks"
+        return "; ".join(
+            tlx_all_reduce._group_blockers(group, device, _tlx_max_bytes())
+        )
+
+    def _check(self, tensor: torch.Tensor) -> Optional[str]:
+        if self.comm.should_all_reduce(tensor):
+            return None
+        return _declined(tensor, "should_all_reduce")
+
+    def _reduce(self, tensor: torch.Tensor) -> Optional[torch.Tensor]:
+        return self.comm.all_reduce(tensor)
 
 
 def _constructor_parameters(cls: type) -> Dict[str, inspect.Parameter]:
@@ -541,22 +599,24 @@ def open_backend(
     method = params["method"]
     if not method:
         return None, "no callable method in params"
-    adapter_name = CALLABLE_ADAPTER_MAP.get(method)
+    qualname = params["qualname"]
+    adapter_name = CLASS_ADAPTER_MAP.get(qualname) or CALLABLE_ADAPTER_MAP.get(method)
     if adapter_name is not None:
         adapter_cls: type[AllReduceBackend] = globals()[adapter_name]
     else:
-        adapter_cls = QuantARBackend if params["quant_suffix"] else PlainARBackend
+        adapter_cls = AiterOpsFlydsl if params["quant_suffix"] else PlainARBackend
 
-    qualname = params["qualname"]
     backend: Optional[AllReduceBackend] = None
     why = ""
     with _temporary_env(adapter_cls.env(params)):
         try:
-            module_name, _, class_name = qualname.rpartition(".")
-            cls = getattr(importlib.import_module(module_name), class_name)
-            comm = _construct(cls, group, device, algorithm)
-            backend = adapter_cls(comm, params)
-            why = adapter_cls.unavailable_reason(comm)
+            why = adapter_cls.pre_open_blocker(group, device)
+            if not why:
+                module_name, _, class_name = qualname.rpartition(".")
+                cls = getattr(importlib.import_module(module_name), class_name)
+                comm = _construct(cls, group, device, algorithm)
+                backend = adapter_cls(comm, params)
+                why = adapter_cls.unavailable_reason(comm)
         except Exception as error:
             why = f"{type(error).__name__}: {error}"
     if not agree(not why, group) or backend is None:

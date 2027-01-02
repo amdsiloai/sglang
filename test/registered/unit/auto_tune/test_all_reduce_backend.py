@@ -220,7 +220,9 @@ class RunBackendTest(CustomTestCase):
              mock.patch.object(worker, "graph_error", return_value=(0.25, "")):  # fmt: skip
             rows, _, bursts = self.run_backend(backend(), mode="graph", n_warmup=2)
         self.assertEqual({r["precision_error"] for r in rows}, {0.25})
-        self.assertEqual(capture.call_args.args[2], 10)  # ingraph_calls
+        inps = capture.call_args.args[2]
+        self.assertEqual(len(inps), 10)  # ingraph_calls
+        self.assertEqual(len({x.data_ptr() for x in inps}), 10)  # distinct buffers
         self.assertEqual(
             graph.replay.call_count, 2
         )  # the warm-up replays, none of them timed
@@ -447,7 +449,7 @@ class ReadFactsTest(CustomTestCase):
         self.assertTrue(self.Destroys.torn_down)
 
     def test_a_class_that_declares_them_is_read_and_not_defaulted(self):
-        opened = backends.QuantARBackend(self.Declared(), self._params("quant"))
+        opened = backends.AiterOpsFlydsl(self.Declared(), self._params("quant"))
         self.assertEqual(opened._floor, 4096)
         self.assertTrue(opened._has_preload)
         self.assertEqual(
@@ -581,7 +583,7 @@ class QuantBackendTest(CustomTestCase):
             "quant_env": "",
             "cast_env": "",
         }
-        return comm, backends.QuantARBackend(comm, params)
+        return comm, backends.AiterOpsFlydsl(comm, params)
 
     def test_only_a_bf16_payload_over_the_declared_floor_is_taken(self):
         _, opened = self.open()
@@ -785,6 +787,27 @@ class OpenBackendTest(CustomTestCase):
         opened, why = self.open(("all_reduce",))
         self.assertEqual((why, opened.name), ("", "fake.Comm"))
         self.assertEqual(opened.check(torch.zeros(4)), None)
+
+    def test_a_blocked_adapter_is_not_built(self):
+        comm = mock.Mock()
+        with (
+            mock.patch.dict(backends.CLASS_ADAPTER_MAP, {"fake.Comm": "TlxARBackend"}),
+            mock.patch.object(
+                backends.TlxARBackend, "pre_open_blocker", return_value="no TLX"
+            ),
+        ):
+            opened, why = self.open(("all_reduce",), comm=comm)
+        self.assertIsNone(opened)
+        self.assertEqual(why, "no TLX")
+        comm.assert_not_called()
+
+    def test_tlx_uses_tlx_adapter(self):
+        self.assertEqual(
+            backends.CLASS_ADAPTER_MAP.get(
+                "sglang.srt.distributed.device_communicators.tlx_all_reduce.TlxAllReduce"
+            ),
+            "TlxARBackend",
+        )
 
     def test_a_class_without_a_capture_context_of_its_own_brings_none(self):
         opened, _ = self.open(("all_reduce",))

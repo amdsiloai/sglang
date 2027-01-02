@@ -28,7 +28,7 @@ PAD_SLOT_ID = -1
 CAUSAL_CONV1D_FWD_BLOCK_M = 16
 
 
-@triton.jit(do_not_specialize=["num_cache_lines"])
+@triton.jit(do_not_specialize=["total_tokens", "num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
     # Pointers to matrices
     x_ptr,  # (dim, cu_seqlen) holding `batch` of actual sequences + padded sequences
@@ -130,7 +130,34 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead.
+            for idx_token in tl.static_range(BLOCK_M):
+                if idx_token < segment_len:
+                    output_token = (sequence_start_index + token_offset + idx_token).to(
+                        tl.int64
+                    )
+                    if OUTPUT_SPLIT_SIZE:
+                        o_ptrs = (
+                            o_ptr
+                            + (idx_feats // OUTPUT_SPLIT_SIZE).to(tl.int64)
+                            * total_tokens
+                            * OUTPUT_SPLIT_SIZE
+                            + output_token * OUTPUT_SPLIT_SIZE
+                            + (idx_feats % OUTPUT_SPLIT_SIZE).to(tl.int64)
+                        )
+                    else:
+                        o_ptrs = (
+                            o_ptr
+                            + output_token * stride_o_token
+                            + idx_feats.to(tl.int64) * stride_o_dim
+                        )
+                    tl.store(
+                        o_ptrs,
+                        tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty),
+                        mask=idx_feats < dim,
+                    )
             return
     conv_states_base = (
         conv_states_ptr
@@ -624,7 +651,9 @@ def _causal_conv1d_fn_triton(
     elif out.dim() == 2:
         stride_o_seq = 0
         stride_o_dim = out.stride(0)
-        stride_o_token = out.stride(1)
+        # empty_like keeps the pitch of x for a single token and packs the rest;
+        # a kernel is compiled per pitch.
+        stride_o_token = out.stride(1) if cu_seqlen > 1 else dim
     else:
         stride_o_seq = out.stride(0)
         stride_o_dim = out.stride(1)
@@ -1052,7 +1081,9 @@ def _qwen38_gdn_new_state(x_seq, stride_x_token, seqlen, p, s0, s1, s2):
     sequence, or the old state's position seqlen + p before the sequence."""
     src = seqlen - 3 + p
     old = tl.where(seqlen + p == 0, s0, tl.where(seqlen + p == 1, s1, s2))
-    from_x = tl.load(x_seq + src * stride_x_token, mask=src >= 0, other=0.0)
+    # 64-bit: src * a 16384-element row stride passes 2^31 at token 131072.
+    x_ptrs = x_seq + src.to(tl.int64) * stride_x_token
+    from_x = tl.load(x_ptrs, mask=src >= 0, other=0.0)
     return tl.where(src >= 0, from_x, old)
 
 
@@ -1115,9 +1146,10 @@ def _qwen38_gdn_prologue_kernel(
     if t0 >= seqlen:
         return
     cache_idx = tl.load(cache_indices_ptr + i_seq).to(tl.int64)
-    if cache_idx == pad_slot_id:
-        return
-    has_init = tl.load(has_initial_state_ptr + i_seq).to(tl.int1)
+    # A padded row reads no input or state and writes no state: q, k and v come
+    # out zero, as causal_conv1d_fn leaves them; its gates still come from a, b.
+    live = cache_idx != pad_slot_id
+    has_init = tl.load(has_initial_state_ptr + i_seq).to(tl.int1) & live
 
     # 64-bit scalar bases per tile; offsets inside the tile stay 32-bit.
     offs_m = tl.arange(0, BLOCK_M)
@@ -1142,7 +1174,9 @@ def _qwen38_gdn_prologue_kernel(
     if HAS_BIAS:
         acc = (
             tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-            + tl.load(bias_ptr + feat0 + offs_n).to(tl.float32)[None, :]
+            + tl.load(
+                bias_ptr + feat0 + offs_n, mask=(offs_n < BLOCK_N) & live, other=0.0
+            ).to(tl.float32)[None, :]
         )
     else:
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -1152,7 +1186,7 @@ def _qwen38_gdn_prologue_kernel(
         src = rows - back
         xj = tl.load(
             x_tile + (offs_m - back)[:, None] * stride_x_token + offs_n[None, :],
-            mask=((src >= 0) & in_seq)[:, None],
+            mask=((src >= 0) & in_seq & live)[:, None],
             other=0.0,
         )
         # Only a first block has rows before the start: the branch (uniform
@@ -1226,7 +1260,7 @@ def _qwen38_gdn_prologue_kernel(
             mask=out_mask,
         )
 
-    if first:
+    if first & live:
         # The new conv state: the sequence's last 3 tokens, preceded by the old
         # state's tail when the sequence is shorter than that. Stored after
         # every lane of this program has read the old state.
@@ -1445,7 +1479,35 @@ def _causal_conv1d_update_kernel(
         conv_state_batch_coord = idx_seq
     if USE_PAD_SLOT:  # noqa
         if conv_state_batch_coord == pad_slot_id:
-            # not processing as this is not the actual sequence
+            # not processing as this is not the actual sequence, but its output
+            # rows belong to the caller's `out` buffer and must not stay
+            # uninitialized: zero them instead. conv_state/conv_window stay
+            # untouched for padded slots.
+            zeros = tl.zeros((BLOCK_N,), dtype=o_ptr.dtype.element_ty)
+            for idx_token in tl.static_range(seqlen):
+                o_ptrs = (
+                    o_ptr
+                    + idx_seq.to(tl.int64) * stride_o_seq
+                    + idx_token * stride_o_token
+                    + idx_feats.to(tl.int64) * stride_o_dim
+                )
+                tl.store(o_ptrs, zeros, mask=idx_feats < dim)
+            if HAS_EAGLE_TREE_CUSTOM_ATTN_MASK:
+                if tl.program_id(1) == 0:
+                    idx_tokens = tl.arange(0, NP2_SEQLEN)
+                    retrieve_parent_token_ptrs = (
+                        retrieve_parent_token_ptr
+                        + idx_seq.to(tl.int64) * stride_retrieve_parent_token_seq
+                        + idx_tokens.to(tl.int64) * stride_retrieve_parent_token_token
+                    )
+                    tl.store(
+                        retrieve_parent_token_ptrs,
+                        tl.zeros(
+                            (NP2_SEQLEN,),
+                            dtype=retrieve_parent_token_ptr.dtype.element_ty,
+                        ),
+                        mask=idx_tokens < seqlen,
+                    )
             return
 
     if IS_SPEC_DECODING:

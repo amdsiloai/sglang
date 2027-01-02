@@ -31,6 +31,7 @@ from sglang.srt.distributed.communication_op import (
     control_request_all_gather_object,
     control_request_barrier,
 )
+from sglang.srt.live_update.lifecycle import Stage, mark_stage
 from sglang.srt.managers.io_struct import (
     BeginWeightUpdateReqInput,
     BeginWeightUpdateReqOutput,
@@ -75,6 +76,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import is_hip
 from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
 if TYPE_CHECKING:
@@ -135,7 +137,7 @@ class _WeightUpdateSession(msgspec.Struct, frozen=True):
 @dataclass(kw_only=True, slots=True)
 class SchedulerWeightUpdaterManager:
     tp_worker: Any
-    draft_worker: Any
+    spec_worker: Any
     memory_saver_adapter: Any
     flush_cache: Callable[..., bool]
     is_fully_idle: Callable[..., bool]
@@ -146,10 +148,33 @@ class SchedulerWeightUpdaterManager:
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
     _session: Optional[_WeightUpdateSession] = None
     _plugin_state: Dict[str, Any] = field(default_factory=dict)
+    # role -> why some PP stage's group32 FP8 layers reject updates on gfx942
+    _gfx942_fp8_rejections: Dict[str, str] = field(default_factory=dict)
     tp_cpu_group: Any = field(init=False)
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+
+    def share_gfx942_fp8_rejections(self) -> None:
+        """Share the gfx942 group32 FP8 rejection of each role across PP stages.
+
+        A stage may own no such layer, or no draft at all, and would accept an
+        update another stage rejects. Collective over PP: every stage calls it once
+        at startup, never on an update, which stage 0 handles before forwarding it.
+        """
+        pp_group = get_parallel().pp_group
+        # is_hip() is the same on every stage; the GPU type might not be.
+        if pp_group.world_size == 1 or not is_hip():
+            return
+        local = {
+            role: module._derived_weight_cache_error
+            for role in ("target", "draft")
+            for _, runner in self._select_runners(role)
+            for module in runner.model.modules()
+            if getattr(module, "_gfx942_group32_fp8_rejects_updates", False)
+        }
+        for rejections in pp_group.all_gather_object(local):
+            self._gfx942_fp8_rejections.update(rejections)
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -183,12 +208,13 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
+    @mark_stage(Stage.WEIGHTS)
     def _refresh_draft_weight_copies(self) -> None:
         """Let the draft re-copy weights it derived from the model (a DFlash2
         draft's hot lm_head rows). Runs on the stage that hosts the draft after
         any update path that may have written weights, failed ones included."""
-        if self.draft_worker is not None:
-            self.draft_worker.refresh_weight_copies()
+        if self.spec_worker is not None:
+            self.spec_worker.refresh_weight_copies()
 
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
@@ -203,15 +229,19 @@ class SchedulerWeightUpdaterManager:
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
             target_updated = False
-            for role, runner in self._select_runners():
-                success, message = runner.weight_updater.update_weights_from_disk(
-                    recv_req.model_path,
-                    recv_req.load_format,
-                    recapture_cuda_graph=recv_req.recapture_cuda_graph,
-                )
-                if not success:
-                    break
-                target_updated |= role == "target"
+            try:
+                for role, runner in self._select_runners():
+                    success, message = runner.weight_updater.update_weights_from_disk(
+                        recv_req.model_path,
+                        recv_req.load_format,
+                        recapture_cuda_graph=recv_req.recapture_cuda_graph,
+                    )
+                    if not success:
+                        break
+                    target_updated |= role == "target"
+            finally:
+                if recv_req.recapture_cuda_graph:
+                    self.scheduler.emit_graph_memory_usage()
             self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
@@ -244,8 +274,8 @@ class SchedulerWeightUpdaterManager:
         runners: List[Tuple[str, Any]] = []
         if "target" in roles:
             runners += self.tp_worker.weight_update_runners()
-        if "draft" in roles and self.draft_worker is not None:
-            runners += self.draft_worker.weight_update_runners()
+        if "draft" in roles and self.spec_worker is not None:
+            runners += self.spec_worker.weight_update_runners()
         return runners
 
     def _derived_copy_write_error(
@@ -278,10 +308,13 @@ class SchedulerWeightUpdaterManager:
     def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
         if (
             "draft" in _parse_runner_selector(selector)
-            and self.draft_worker is not None
-            and self.draft_worker.draft_weight_update_error is not None
+            and self.spec_worker is not None
+            and self.spec_worker.draft_weight_update_error is not None
         ):
-            return self.draft_worker.draft_weight_update_error
+            return self.spec_worker.draft_weight_update_error
+        for role in _parse_runner_selector(selector):
+            if role in self._gfx942_fp8_rejections:
+                return self._gfx942_fp8_rejections[role]
         # Validate every selected runner before the first restore or write.
         # Shared modules carry their dependent model's constraints as well.
         for _, runner in self._select_runners(selector):
@@ -477,6 +510,7 @@ class SchedulerWeightUpdaterManager:
             message=" | ".join(dict.fromkeys(group_errors)) or "Success",
         )
 
+    @mark_stage(Stage.WEIGHTS)
     def plugin_weight_update(self, recv_req: PluginWeightUpdateReqInput):
         """Receive weights through a platform transport, then load them as update_weights_from_distributed does."""
         if self._session is None:
@@ -494,10 +528,10 @@ class SchedulerWeightUpdaterManager:
         runners = self._select_runners(recv_req.selector)
         # The load-side guards, before the transport runs: they are startup-determined and
         # rank-uniform, and a transport that writes parameters itself never reaches a load.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("plugin_weight_update")
-            if rejection is not None:
-                return PluginWeightUpdateReqOutput(success=False, message=rejection)
+        if error := self._weight_update_error(
+            "plugin_weight_update", recv_req.selector
+        ):
+            return PluginWeightUpdateReqOutput(success=False, message=error)
         context = PluginWeightUpdateContext(
             runners=runners,
             tp_rank=get_parallel().tp_rank,
@@ -700,8 +734,8 @@ class SchedulerWeightUpdaterManager:
         url = params["url"]
         draft_runner = None
         draft_url = None
-        if self.draft_worker is not None:
-            draft_runners = self.draft_worker.weight_update_runners()
+        if self.spec_worker is not None:
+            draft_runners = self.spec_worker.weight_update_runners()
             if len(draft_runners) > 1:
                 raise ValueError(
                     f"save_remote_model supports at most one draft runner, "

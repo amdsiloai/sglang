@@ -221,7 +221,8 @@ class ExecFeatures(msgspec.Struct):
         Optional[bool],
         Arg(
             help="Enable DeepSeek-V4.1 decoder SWA bounded replay. Defaults on "
-            "for supported configurations. Not numerically equivalent to full "
+            "for supported configurations. On Ascend A2, opt in on the eager "
+            "prefill server with CANN 9.2. Not numerically equivalent to full "
             "prefill; requests for prompt logprobs compute every prompt row. Use "
             "--no-enable-decoder-swa-bounded-replay to retain full prefill, e.g. "
             "for RL rollouts whose logprobs must match the trainer.",
@@ -278,6 +279,11 @@ class ExecKernel(msgspec.Struct):
         "Use Lean Attention for supported Triton decode batches. By default, "
         "select the kernel by workload. Pass --no-enable-lean-attention to "
         "always use standard Triton decode.",
+    ] = None
+    model_forward_backend: A[
+        Optional[Literal["mono"]],
+        "Use mono for the ROCm model forward and its supported draft. "
+        "Omit to use SGLang's built-in forward. Experimental feature.",
     ] = None
     enable_megakernel: A[
         bool,
@@ -343,7 +349,7 @@ class ExecKernel(msgspec.Struct):
     fp4_gemm_runner_backend: A[
         str,
         Arg(
-            help="Choose the runner backend for FP4 GEMM operations (NVFP4 on CUDA, Quark MXFP4 dense linear on ROCm). Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, triton on ROCm, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+), 'aiter' (ROCm gfx95 only; AITER CK/ASM MXFP4 GEMM with preshuffled weights, uses AITER's tuned a4w4 GEMM configs), 'triton' (ROCm only; AITER Triton MXFP4 GEMM fallback). ",
+            help="Choose the runner backend for NVFP4 GEMM operations. Options: 'auto' (default; selects flashinfer_cutedsl on SM100, marlin on SM80-SM90, flashinfer_cutlass otherwise (including SM120)), 'flashinfer_cutlass' (FlashInfer CUTLASS backend), 'flashinfer_cudnn' (FlashInfer cuDNN backend, optimal on CUDA 13+ with cuDNN 9.15+), 'flashinfer_cutedsl' (FlashInfer CuTe DSL backend), 'flashinfer_trtllm' (FlashInfer TensorRT-LLM backend, requires different weight preparation with shuffling), 'marlin' (weight-only W4A16 fallback for SM80+). ",
             cli_name="--fp4-gemm-backend",
             choices=FP4_GEMM_RUNNER_BACKEND_CHOICES,
             resolvable=True,
@@ -465,8 +471,8 @@ class ExecKernel(msgspec.Struct):
     dsa_paged_mqa_logits_backend: A[
         str,
         Arg(
-            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'cutedsl' (CuTe DSL kernel, SM 100 (Blackwell) only; wins at low batch size and long context), 'aiter' (ROCm only).",
-            choices=["auto", "deepgemm", "cutedsl", "aiter"],
+            help="DSA indexer paged MQA logits kernel backend. Options: 'auto' (default; DeepGEMM on CUDA, aiter on ROCm), 'deepgemm', 'flashinfer' (FlashInfer CuTe DSL kernel, SM 100 (Blackwell) only), 'aiter' (ROCm only).",
+            choices=["auto", "deepgemm", "flashinfer", "aiter"],
         ),
     ] = "auto"
     dsa_topk_backend: A[
@@ -540,11 +546,13 @@ class ExecKernel(msgspec.Struct):
     enable_dsa_fused_indexer: A[
         Optional[bool],
         Arg(
-            help="Use the four-kernel fused DSA indexer decode path in place of "
-            "the 12-launch aiter/torch chain. By default this is enabled "
-            "wherever it is supported -- gfx950 (MI355X) with aiter preshuffle "
-            "and an fp8 e4m3fn index cache -- and the runtime declines with a "
-            "logged reason wherever any of that is missing. Pass "
+            help="Use a fused DSA indexer: on gfx950 (MI355X) with aiter "
+            "preshuffle and an fp8 e4m3fn index cache, the four-kernel decode "
+            "path in place of the 12-launch aiter/torch chain; on SM12x, "
+            "FlashInfer's SM120 indexer, which scores and selects the top-k in "
+            "one pass, for decode and extend. By default this is enabled "
+            "wherever it is supported, and the runtime declines with a logged "
+            "reason wherever any of that is missing. Pass "
             "--no-enable-dsa-fused-indexer to force the standard path.",
             action=argparse.BooleanOptionalAction,
             resolvable=True,
@@ -714,7 +722,7 @@ class ExecMamba(msgspec.Struct):
     linear_attn_verify_backend: A[
         Optional[str],
         Arg(
-            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends. aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
+            help="Override the kernel backend for linear attention speculative target-verify. If not set, follows the decode backend (flashinfer decode -> flashinfer verify, except KDA with --enable-linear-replayssm-spec which falls back to triton; otherwise triton). KDA supports triton, nv_cutedsl, and flashinfer verify backends (flashinfer verify is unsupported with --enable-linear-replayssm-spec). aiter (ROCm, GDN only) runs linear-chain verify on aiter's FlyDSL kernels.",
             choices=LINEAR_ATTN_KERNEL_BACKEND_CHOICES + ["nv_cutedsl", "aiter"],
         ),
     ] = None
@@ -1024,6 +1032,7 @@ class ExecMoe(msgspec.Struct):
             "pplx",
             "flashinfer_megamoe",
             "mscclpp",
+            "mlu",
         ]
         | None,
         Arg(
@@ -1044,6 +1053,7 @@ class ExecMoe(msgspec.Struct):
                 "ascend_ops",
                 "flashinfer_megamoe",
                 "mscclpp",
+                "mlu",
             ],
             resolvable=True,
             fallback="none",
@@ -1079,10 +1089,12 @@ class ExecMoe(msgspec.Struct):
         Arg(no_cli=True),
     ] = None
     flashinfer_mxfp4_moe_precision: A[
-        Literal["default", "bf16", "fp8"],
+        Literal["default", "bf16", "fp8", "fp4"],
         "Choose the computation precision of flashinfer mxfp4 moe. "
         "On SM90, `fp8` selects the Humming-style MXFP4-weight x FP8-activation "
-        "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18.",
+        "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18. "
+        "With `--moe-runner-backend flashinfer_batch_invariant`, `default`/`fp8` "
+        "selects MXFP4 x MXFP8 and `fp4` selects MXFP4 x MXFP4.",
     ] = "default"
     deepep_mode: A[
         Literal["auto", "normal", "low_latency"],
@@ -1183,6 +1195,10 @@ class ExecMoe(msgspec.Struct):
         bool,
         "Enable Waterfill: dispatch the fused shared expert as an extra routed expert slot to the least-loaded EP rank. Supports DeepEP and MegaMOE MoE A2A backends, implicitly enables shared-expert fusion, and supports --deepep-mode auto, normal, or low_latency when used with DeepEP. Use auto or low_latency for production DeepEP decode so CUDA graph remains enabled. Supported on DeepSeek-V3/R1 with EP >= 2.",
     ] = False
+    enable_aiter_mega_moe_tp: A[
+        bool,
+        "Run the eager extend forwards (up to SGLANG_AITER_MEGA_MOE_TP_MAX_TOKENS tokens, default 4096) of a GLM-5-Next model (Glm5NextForConditionalGeneration, e.g. GLM-5.3-Flash) as one AITER MegaMoE-TP kernel that fuses the routed experts, the shared expert and the TP all-reduce. Any other model is refused at load. Needs MXFP4 experts on the AITER MoE runner, ROCm gfx950 and TP 2-8 on one node. Decode, CUDA graphs and torch.compile keep the stock MoE path; online weight updates are not supported.",
+    ] = False
     ep_join_mode: A[
         Optional[Literal["scale", "recover"]],
         Arg(
@@ -1200,12 +1216,16 @@ class ExecMoe(msgspec.Struct):
         "finishes. 'external' parks it instead, so an orchestrator can terminate it "
         "after /is_scaling_elastic_ep reports the survivors committed.",
     ] = "self_exit"
+    elastic_ep_live_scale: A[
+        bool, "Keep serving on existing ranks during elastic EP scale-up preparation."
+    ] = False
     elastic_ep_reuse_cuda_graph: A[
         bool,
         "Keep the decode CUDA graphs across an elastic EP scale-down instead of "
         "recapturing them. NIXL and elastic Mooncake a2a only. The dispatch keeps "
         "the width it was captured at, and the transport masks the retired ranks. "
-        "A scale-up still recaptures.",
+        "A synchronous scale-up still recaptures; --elastic-ep-live-scale growth "
+        "with NIXL reuses them.",
     ] = False
     disable_flashinfer_cutlass_moe_fp4_allgather: A[
         bool, "Disables quantize before all-gather for flashinfer cutlass moe."

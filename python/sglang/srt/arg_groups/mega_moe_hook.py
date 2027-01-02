@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -28,6 +28,44 @@ def handle_mega_moe(server_args: ServerArgs) -> None:
     check_mega_moe_compat(server_args)
 
 
+def check_aiter_mega_moe_tp_compat(server_args: ServerArgs) -> None:
+    cfg = resolving_view(server_args)
+    if not cfg.enable_aiter_mega_moe_tp:
+        return
+    from sglang.srt.layers.moe.aiter_mega_moe_tp import comm_options
+
+    # TP > 8 and the token window are checked by the kernel when it is built.
+    unsupported = (
+        (not get_platform().is_hip, "a non-ROCm platform"),
+        (cfg.tp_size < 2, "--tp-size < 2 (the kernel fuses the TP all-reduce)"),
+        (cfg.ep_size > 1 or cfg.moe_dp_size > 1, "expert or MoE data parallelism"),
+        (cfg.moe_a2a_backend not in (None, "none"), "an MoE all-to-all backend"),
+        (cfg.pp_size > 1, "pipeline parallelism"),
+        (cfg.nnodes > 1, "multi-node TP (hipIpc symmetric memory is single-node)"),
+        (attn_dp_enabled_of(cfg) or cfg.attn_cp_size > 1, "attention DP or CP"),
+        (cfg.enable_attn_tp_input_scattered, "scattered attention TP input"),
+        (
+            cfg.enable_layernorm_sp,
+            "LayerNorm sequence parallelism (each TP rank holds its own token rows)",
+        ),
+        (cfg.enable_two_batch_overlap, "two-batch overlap"),
+        (cfg.enable_single_batch_overlap, "single-batch overlap"),
+        (cfg.enable_hierarchical_cache, "HiCache (its copy streams share the GPU)"),
+        (cfg.enable_lora, "LoRA (its MoE wrappers would be bypassed)"),
+        (cfg.speculative_algorithm is not None, "speculative decoding"),
+        (
+            cfg.enable_deterministic_inference,
+            "deterministic inference (the batch token count selects the MoE kernel)",
+        ),
+    )
+    for failed, reason in unsupported:
+        if failed:
+            raise ValueError(
+                f"--enable-aiter-mega-moe-tp is not supported with {reason}."
+            )
+    comm_options(envs.SGLANG_AITER_MEGA_MOE_TP_COMM_DTYPE.get())
+
+
 def check_mega_moe_compat(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe":
@@ -40,7 +78,11 @@ def check_mega_moe_compat(server_args: ServerArgs) -> None:
             "--enable-single-batch-overlap."
         )
     platform = get_platform()
-    if not (
+    if platform.is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe import validate_mega_moe
+
+        validate_mega_moe(platform.device_sm)
+    elif not (
         (platform.is_cuda and (platform.is_sm90 or platform.is_sm100))
         or platform.is_hip
     ):
@@ -81,8 +123,16 @@ def mega_moe_needs_token_budget(
     return model_arch in MEGA_MOE_NO_FALLBACK_ARCHS or nvfp4_experts
 
 
-def validate_mega_moe_token_budget_for_model(server_args: ServerArgs) -> None:
+def validate_mega_moe_token_budget_for_model(
+    server_args: ServerArgs, draft_runner=None
+) -> None:
     # Runs after speculative resolution so the decode / verify bound is final.
+    if get_platform().is_sail:
+        from sglang.srt.hardware_backend.sail.moe.mega_moe_config import validate_config
+
+        return validate_config(server_args, draft_runner)
+    if draft_runner is not None:
+        return
     cfg = resolving_view(server_args)
     if cfg.moe_a2a_backend != "megamoe" or cfg.encoder_only:
         return
@@ -267,6 +317,92 @@ def _eagle_draft_extend_graph_rows(cfg) -> int:
             # The runner captures the request cap in place of the larger buckets.
             largest_bs = max_requests
     return largest_bs * (cfg.speculative_num_draft_tokens or 1)
+
+
+def _max_ernie_per_rank_requests(
+    view: Any,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    sharded: bool,
+) -> int:
+    attn_tp_size = attn_tp_size_of(view)
+    if attn_tp_size > 1:
+        if sharded:
+            return (max_tokens_per_rank * attn_tp_size) // tokens_per_req
+        if attn_dp_enabled_of(view):
+            return max_tokens_per_rank // (tokens_per_req * view.attn_dp_size)
+    return max_tokens_per_rank // tokens_per_req
+
+
+def a2a_max_running_requests_for_budget(
+    view: Any,
+    backend: str,
+    tokens_per_req: int,
+    max_tokens_per_rank: int,
+    *,
+    model_arch: str | None,
+    draft_a2a_backend: str | None = None,
+) -> int:
+    """Largest global request cap whose per-rank A2A decode/verify rows fit the budget."""
+    attn_dp_size = max(int(view.attn_dp_size or 1), 1)
+    attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
+    unsharded_per_rank = max_tokens_per_rank // tokens_per_req
+    if model_arch == ERNIE5_5_MOE_ARCH:
+        limits: list[int] = []
+        if view.moe_a2a_backend == backend:
+            sharded = _gathered_buffer_required_of(view)
+            if backend == "megamoe":
+                limits.append(
+                    _max_ernie_per_rank_requests(
+                        view,
+                        tokens_per_req,
+                        max_tokens_per_rank,
+                        sharded=sharded,
+                    )
+                )
+            else:
+                # Non-MegaMoE validators (e.g. FlashInfer/DeepEP v2) budget full
+                # per-DP-rank decode tokens without dividing by attn_tp_size.
+                limits.append(unsharded_per_rank)
+                if not sharded:
+                    limits.append(
+                        _max_ernie_per_rank_requests(
+                            view,
+                            tokens_per_req,
+                            max_tokens_per_rank,
+                            sharded=False,
+                        )
+                    )
+        effective_draft = (
+            draft_a2a_backend
+            if draft_a2a_backend is not None
+            else (view.speculative_moe_a2a_backend or view.moe_a2a_backend)
+        )
+        decode = view.cuda_graph_config.decode if view.cuda_graph_config else None
+        draft_extend_graph_active = (
+            decode is None or decode.backend != "disabled"
+        ) and not envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.get()
+        if (
+            view.speculative_algorithm in ("EAGLE", "EAGLE3", "NEXTN")
+            and effective_draft == backend
+            and draft_extend_graph_active
+        ):
+            limits.append(
+                _max_ernie_per_rank_requests(
+                    view,
+                    tokens_per_req,
+                    max_tokens_per_rank,
+                    sharded=False,
+                )
+            )
+        per_rank = min(limits) if limits else unsharded_per_rank
+        return (per_rank // attn_tp_size) * attn_tp_size * attn_dp_size
+
+    per_rank = unsharded_per_rank
+    if backend == "megamoe" and not get_platform().is_hip:
+        per_rank = (per_rank // attn_tp_size) * attn_tp_size
+    return per_rank * attn_dp_size
 
 
 def _ernie_moe_decode_rows_per_rank(cfg, decode_tokens: int) -> int:

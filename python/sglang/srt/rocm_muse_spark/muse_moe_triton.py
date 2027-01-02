@@ -328,6 +328,48 @@ def finalize_norm_weighted_sum_kernel(
     )
 
 
+def finalize_norm_weighted_sum(
+    y: torch.Tensor,  # [M * topk, H] bf16, or fp32 K-partial slabs of it (split_k > 1)
+    scores: torch.Tensor,  # [M, topk] fp32, contiguous
+    ids: torch.Tensor,  # [M, topk] int32 global expert ids, contiguous
+    local_expert_start: int,
+    num_local_experts: int,
+    post_norm_weight: torch.Tensor | None,
+    eps: float,
+    post_norm_gain: float,
+    has_norm: bool,
+    split_k: int = 1,
+    stride_yk: int = 0,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Per-expert RMSNorm and routing-weighted sum of the per-slot expert rows, dtype [M, H]."""
+    M, topk = ids.shape
+    H = y.shape[-1]
+    out = torch.empty((M, H), dtype=dtype, device=y.device)
+    has_scale = has_norm and post_norm_weight is not None
+    w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
+    finalize_norm_weighted_sum_kernel[(M,)](
+        y,
+        w_arg,
+        scores,
+        ids,
+        out,
+        H,
+        local_expert_start,
+        num_local_experts,
+        eps,
+        float(post_norm_gain),
+        stride_yk,
+        TOP_K=topk,
+        HAS_NORM=has_norm,
+        HAS_SCALE=has_scale,
+        BLOCK_H=triton.next_power_of_2(H),
+        SPLIT_K=split_k,
+        num_warps=4,
+    )
+    return out
+
+
 # ------------------------------------------------------------------- block alignment
 def moe_align_block_size_torch(
     topk_ids: torch.Tensor,
@@ -455,7 +497,7 @@ def moe_align_block_size_sgl(
     return sorted_ids, expert_ids, num_post
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "cap", "num_blocks"])
 def _align_small_kernel(
     ids_ptr,
     sorted_ptr,
@@ -472,36 +514,53 @@ def _align_small_kernel(
     NB_BLOCK: tl.constexpr,
 ):
     """One program: local-id mapping + per-expert counting + BLOCK_M-padded slot sort for n <= BLOCK
-    routed slots. Same contract as the sgl_kernel path: sorted_ptr[cap] (sentinel = n for padding),
+    routed slots; non-local slots are dropped. Writes sorted_ptr[cap] (sentinel = n for padding),
     expert_ptr[num_blocks] (-1 for unused blocks), num_post_ptr[1]."""
     offs = tl.arange(0, BLOCK)
-    valid_slot = offs < n
-    g = tl.load(ids_ptr + offs, mask=valid_slot, other=-1)
-    local = g - local_start
-    ok = valid_slot & (local >= 0) & (local < E)
-    # sentinel / -1 fills first, then overwrite the used positions
-    for c in tl.static_range(0, CAP_BLOCK, BLOCK):
-        po = c + offs
-        tl.store(sorted_ptr + po, tl.full((BLOCK,), 0, tl.int32) + n, mask=po < cap)
+    e_offs = tl.arange(0, E)
+    local = tl.load(ids_ptr + offs, mask=offs < n, other=-1) - local_start
+    ok = (offs < n) & (local >= 0) & (local < E)
+    hit = ok[:, None] & (local[:, None] == e_offs[None, :])
+    counts = tl.sum(hit.to(tl.int32), axis=0)
+    blocks = (counts + BLOCK_M - 1) // BLOCK_M
+    start = tl.cumsum(blocks, axis=0) - blocks
+    used = tl.sum(blocks, axis=0)
+    first_block = tl.sum(tl.where(hit, start[None, :], 0), axis=1)
+    # 0-based rank among the slots of the same expert
+    earlier = (
+        ok[None, :]
+        & (local[None, :] == local[:, None])
+        & (offs[None, :] < offs[:, None])
+    )
+    rank = tl.sum(earlier.to(tl.int32), axis=1)
+    # Nothing orders the stores of different warps, so no two stores below write the same address.
+    # sorted_ptr: the slots, the padding behind each expert's slots, the unused tail
+    tl.store(sorted_ptr + first_block * BLOCK_M + rank, offs.to(tl.int32), mask=ok)
+    j = tl.arange(0, BLOCK_M)
+    tl.store(
+        sorted_ptr + (start * BLOCK_M + counts)[:, None] + j[None, :],
+        tl.full((E, BLOCK_M), 0, tl.int32) + n,
+        mask=j[None, :] < (blocks * BLOCK_M - counts)[:, None],
+    )
+    po = tl.arange(0, CAP_BLOCK)
+    tl.store(
+        sorted_ptr + po,
+        tl.full((CAP_BLOCK,), 0, tl.int32) + n,
+        mask=(po >= used * BLOCK_M) & (po < cap),
+    )
+    # expert_ptr: the first slot of a block labels it, then the unused tail
+    tl.store(
+        expert_ptr + first_block + rank // BLOCK_M,
+        local.to(tl.int32),
+        mask=ok & (rank % BLOCK_M == 0),
+    )
     bo = tl.arange(0, NB_BLOCK)
-    tl.store(expert_ptr + bo, tl.full((NB_BLOCK,), -1, tl.int32), mask=bo < num_blocks)
-    block_start = 0
-    for e in tl.static_range(E):
-        hit = ok & (local == e)
-        cnt = tl.sum(hit.to(tl.int32), axis=0)
-        rank = (
-            tl.cumsum(hit.to(tl.int32), axis=0) - 1
-        )  # 0-based rank among this expert's slots
-        pos = block_start * BLOCK_M + rank
-        tl.store(sorted_ptr + pos, offs.to(tl.int32), mask=hit)
-        nb = (cnt + BLOCK_M - 1) // BLOCK_M
-        tl.store(
-            expert_ptr + bo,
-            tl.full((NB_BLOCK,), e, tl.int32),
-            mask=(bo >= block_start) & (bo < block_start + nb),
-        )
-        block_start += nb
-    tl.store(num_post_ptr, (block_start * BLOCK_M).to(tl.int32))
+    tl.store(
+        expert_ptr + bo,
+        tl.full((NB_BLOCK,), -1, tl.int32),
+        mask=(bo >= used) & (bo < num_blocks),
+    )
+    tl.store(num_post_ptr, used * BLOCK_M)
 
 
 ALIGN_SMALL_MAX = 64
@@ -515,7 +574,8 @@ def moe_align_block_size_small(
     E = num_local_experts
     cap = n + E * (block_m - 1)
     num_blocks = triton.cdiv(cap, block_m)
-    cap_block = max(64, triton.next_power_of_2(cap))
+    # sized for the most slots, not for n: one compiled kernel serves every row count
+    cap_max = ALIGN_SMALL_MAX + E * (block_m - 1)
     sorted_ids = torch.empty(cap, dtype=torch.int32, device=dev)
     expert_ids = torch.empty(num_blocks, dtype=torch.int32, device=dev)
     num_post = torch.empty(1, dtype=torch.int32, device=dev)
@@ -530,15 +590,17 @@ def moe_align_block_size_small(
         num_blocks,
         E=E,
         BLOCK_M=block_m,
-        BLOCK=64,
-        CAP_BLOCK=cap_block,
-        NB_BLOCK=max(2, triton.next_power_of_2(num_blocks)),
-        num_warps=1,
+        BLOCK=ALIGN_SMALL_MAX,
+        CAP_BLOCK=triton.next_power_of_2(cap_max),
+        NB_BLOCK=triton.next_power_of_2(triton.cdiv(cap_max, block_m)),
+        num_warps=4,
     )
     return sorted_ids, expert_ids, num_post
 
 
-@triton.jit
+# The slot and block counts of the next two kernels stay dynamic, so a new prompt length does not compile them again
+# (Triton would otherwise specialize an int argument on being a multiple of 16).
+@triton.jit(do_not_specialize=["n"])
 def _align_count_kernel(
     ids_ptr, counts_ptr, n, local_start, E: tl.constexpr, BLOCK: tl.constexpr
 ):
@@ -555,7 +617,7 @@ def _align_count_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n", "num_blocks"])
 def _align_scatter_kernel(
     ids_ptr,
     counts_ptr,
@@ -572,7 +634,8 @@ def _align_scatter_kernel(
 ):
     # counts_ptr: [E] local slot counts (from _align_count_kernel), then [E] zeroed cursors. Each local slot takes
     # the next free position of its expert's BLOCK_M-padded segment (any order within the segment: the GEMM's rows
-    # are independent and land at their token slot). Program 0 also pads the segments and labels the blocks.
+    # are independent and land at their token slot). Program 0 also pads the segments; program i labels blocks
+    # [i * NB_BLOCK, (i + 1) * NB_BLOCK).
     e_offs = tl.arange(0, E)
     counts = tl.load(counts_ptr + e_offs)
     padded = (counts + BLOCK_M - 1) // BLOCK_M * BLOCK_M
@@ -593,10 +656,10 @@ def _align_scatter_kernel(
             tl.full((E, BLOCK_M), 0, tl.int32) + n,
             mask=j[None, :] < (padded - counts)[:, None],
         )
-        b = tl.arange(0, NB_BLOCK)
-        owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
-        tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
         tl.store(num_post_ptr, tl.sum(padded, axis=0))
+    b = tl.program_id(0) * NB_BLOCK + tl.arange(0, NB_BLOCK)
+    owner = tl.sum((cum[None, :] <= (b * BLOCK_M)[:, None]).to(tl.int32), axis=1)
+    tl.store(expert_ptr + b, tl.minimum(owner, E - 1), mask=b < num_blocks)
 
 
 ALIGN_TRITON_MIN = 16384  # routed slots (2048 tokens x top-8: the SP prefill widths) from which the Triton align runs
@@ -617,27 +680,29 @@ def moe_align_block_size_triton(
     expert_ids = torch.empty((num_blocks,), dtype=torch.int32, device=dev)
     num_post = torch.empty((1,), dtype=torch.int32, device=dev)
     ids = topk_ids.reshape(-1)
-    block = 1024
+    block = 256
     _align_count_kernel[(triton.cdiv(n, block),)](
         ids, counts, n, local_start, E, block, num_warps=4
     )
-    _align_scatter_kernel[(triton.cdiv(n, block),)](
-        ids, counts, sorted_ids, expert_ids, num_post, n, local_start, num_blocks, E, block_m, block,
-        triton.next_power_of_2(num_blocks), num_warps=4,
+    nb_block = 64
+    _align_scatter_kernel[(max(triton.cdiv(n, block), triton.cdiv(num_blocks, nb_block)),)](
+        ids, counts, sorted_ids, expert_ids, num_post, n, local_start, num_blocks, E, block_m, block, nb_block,
+        num_warps=4,
     )  # fmt: skip
     return sorted_ids, expert_ids, num_post
 
 
 def moe_align_block_size(topk_ids, num_local_experts, local_start, block_m):
-    if (
-        topk_ids.numel() >= ALIGN_TRITON_MIN
-        and num_local_experts & (num_local_experts - 1) == 0
+    # tl.arange in the Triton kernels needs powers of two
+    pow2 = (
+        num_local_experts & (num_local_experts - 1) == 0
         and block_m & (block_m - 1) == 0
-    ):
+    )
+    if topk_ids.numel() >= ALIGN_TRITON_MIN and pow2:
         return moe_align_block_size_triton(
             topk_ids, num_local_experts, local_start, block_m
         )
-    if topk_ids.numel() <= ALIGN_SMALL_MAX and ALIGN_BACKEND != "torch":
+    if topk_ids.numel() <= ALIGN_SMALL_MAX and pow2 and ALIGN_BACKEND != "torch":
         return moe_align_block_size_small(
             topk_ids, num_local_experts, local_start, block_m
         )
@@ -925,29 +990,20 @@ def muse_moe_triton(
         )
         stride_yk = 0
 
-    out = torch.empty((M, H), dtype=hidden_states.dtype, device=dev)
-    has_scale = has_norm and post_norm_weight is not None
-    w_arg = post_norm_weight if has_scale else out  # dummy pointer when unused
-    finalize_norm_weighted_sum_kernel[(M,)](
+    return finalize_norm_weighted_sum(
         y,
-        w_arg,
         scores32,
         ids32,
-        out,
-        H,
         local_expert_start,
         E,
+        post_norm_weight,
         eps,
-        float(post_norm_gain),
+        post_norm_gain,
+        has_norm,
+        split_k,
         stride_yk,
-        TOP_K=topk,
-        HAS_NORM=has_norm,
-        HAS_SCALE=has_scale,
-        BLOCK_H=triton.next_power_of_2(H),
-        SPLIT_K=split_k,
-        num_warps=4,
+        dtype=hidden_states.dtype,
     )
-    return out
 
 
 # ----------------------------------------------------------------- MXFP4 reference

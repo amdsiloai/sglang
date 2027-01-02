@@ -49,16 +49,18 @@ def _make_inputs(
     projection_stride: bool = True,
     has_bias: bool = True,
     seed: int = 20260921,
+    lead_rows: int = 0,
 ) -> dict[str, torch.Tensor | list[int] | None]:
     torch.manual_seed(seed)
     tokens = sum(lengths)
     if projection_stride:
+        # lead_rows unused rows precede the first sequence in the buffer.
         qkvz = torch.randn(
-            tokens,
+            lead_rows + tokens,
             QWEN38_GDN_QKV_DIM + QWEN38_GDN_NUM_V_HEADS * QWEN38_GDN_HEAD_DIM,
             dtype=torch.bfloat16,
             device="cuda",
-        )
+        )[lead_rows:]
         x = qkvz[:, :QWEN38_GDN_QKV_DIM].transpose(0, 1)
     else:
         x = torch.randn(
@@ -248,22 +250,12 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
         self.assertLessEqual(int(ulps.max()), 1, name)
         self.assertLess(float((ulps > 0).float().mean()), 1e-3, name)
 
-    def _assert_prologue_exact(
+    def _assert_matches_unfused(
         self,
-        lengths: list[int],
-        *,
-        has_initial_state: bool,
-        projection_stride: bool = True,
-        has_bias: bool = True,
-    ) -> None:
-        inputs = _make_inputs(
-            lengths,
-            has_initial_state=has_initial_state,
-            projection_stride=projection_stride,
-            has_bias=has_bias,
-        )
-        ref_state = inputs["conv_state"].clone()
-        fused_state = inputs["conv_state"].clone()
+        inputs: dict[str, torch.Tensor | list[int] | None],
+        ref_state: torch.Tensor,
+        fused_state: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
         expected = _legacy_prologue(inputs, ref_state)
         actual = qwen38_gdn_prefill_prologue(
             inputs["x"],
@@ -287,6 +279,65 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
         self._assert_within_one_ulp("q", actual[0], expected[5])
         self._assert_within_one_ulp("k", actual[1], expected[6])
         self._assert_exact("conv_state", fused_state, ref_state)
+        return actual
+
+    def _assert_prologue_exact(
+        self,
+        lengths: list[int],
+        *,
+        has_initial_state: bool,
+        projection_stride: bool = True,
+        has_bias: bool = True,
+    ) -> None:
+        inputs = _make_inputs(
+            lengths,
+            has_initial_state=has_initial_state,
+            projection_stride=projection_stride,
+            has_bias=has_bias,
+        )
+        self._assert_matches_unfused(
+            inputs, inputs["conv_state"].clone(), inputs["conv_state"].clone()
+        )
+
+    def test_state_tail_past_int32_offset_exact(self):
+        """At the 16384-element QKVZ row stride, a sequence's token 131072 lies
+        2**31 elements past its start. The saved 3-row state, and the extend
+        resuming from it, must match on both sides of that boundary."""
+        stride = QWEN38_GDN_QKV_DIM + QWEN38_GDN_NUM_V_HEADS * QWEN38_GDN_HEAD_DIM
+        boundary = 2**31 // stride
+        for tokens in (boundary, boundary + 1, boundary + 3):
+            with self.subTest(tokens=tokens):
+                # The lead rows keep a wrapped (negative) offset inside the buffer.
+                inputs = _make_inputs(
+                    [tokens], has_initial_state=False, lead_rows=boundary
+                )
+                ref_state = inputs["conv_state"].clone()
+                fused_state = inputs["conv_state"].clone()
+                self._assert_matches_unfused(inputs, ref_state, fused_state)
+                resumed = _make_inputs([5], has_initial_state=True)
+                self._assert_matches_unfused(resumed, ref_state, fused_state)
+
+    def test_padded_rows_match_unfused_and_write_no_state(self):
+        """Rows with cache slot -1 (one token, and two token tiles) get the
+        unfused path's zeros and gates although the outputs start as NaN, and
+        no state changes for them."""
+        inputs = _make_inputs([1, 2, 40], has_initial_state=True)
+        inputs["cache_indices"] = torch.tensor(
+            [-1, 1, -1], dtype=torch.int32, device="cuda"
+        )
+        # A guard slot ahead of the pool, where slot -1 would point.
+        pool = torch.cat([inputs["conv_state"][:1], inputs["conv_state"]])
+        fused_pool = pool.clone()
+        # Makes torch.empty, so the producer's output buffers, start as NaN.
+        self.addCleanup(
+            torch.use_deterministic_algorithms,
+            torch.are_deterministic_algorithms_enabled(),
+        )
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        outputs = self._assert_matches_unfused(inputs, pool[1:].clone(), fused_pool[1:])
+        for output in outputs:
+            self.assertTrue(torch.isfinite(output.float()).all())
+        self._assert_exact("guard_slot", fused_pool[0], pool[0])
 
     def test_dense_and_packed_varlen_exact(self):
         cases = (
@@ -574,13 +625,20 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
     """GDNAttnBackend.forward_extend with the producer on and off."""
 
     def setUp(self):
+        self._build(
+            num_k_heads=QWEN38_GDN_NUM_QK_HEADS,
+            head_k_dim=QWEN38_GDN_HEAD_DIM,
+            head_v_dim=QWEN38_GDN_HEAD_DIM,
+        )
+
+    def _build(self, *, num_k_heads, head_k_dim, head_v_dim, runner_batch_size=None):
         # A fresh request, a fresh request resuming a retained state (as after an
         # eviction) and a request with a cached prefix.
         case = gdn_kit.GDNAttentionCase(
             name="qwen38_prologue_dispatch",
             backend="triton",
             forward_mode=ForwardMode.EXTEND,
-            num_k_heads=QWEN38_GDN_NUM_QK_HEADS,
+            num_k_heads=num_k_heads,
             num_v_heads=QWEN38_GDN_NUM_V_HEADS,
             page_size=16,
             prefix_lens=(0, 0, 48),
@@ -596,9 +654,10 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
             self.fixture = gdn_kit.build_gdn_attention_fixture(
                 self,
                 case,
-                head_k_dim=QWEN38_GDN_HEAD_DIM,
-                head_v_dim=QWEN38_GDN_HEAD_DIM,
+                head_k_dim=head_k_dim,
+                head_v_dim=head_v_dim,
                 max_context_len=128,
+                runner_batch_size=runner_batch_size,
             )
         self.addCleanup(self.fixture.runner._server_args_override.restore)
         torch.manual_seed(7)
@@ -671,6 +730,25 @@ class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
 
         torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
         torch.testing.assert_close(ssm, ssm_ref, atol=2e-3, rtol=2e-2)
+
+    def test_other_head_layouts_take_the_unfused_path(self):
+        # Qwen3.8's 10240 channels and 48 gates split into other heads: the
+        # flag must change no output and no state slot.
+        for num_k_heads, head_k_dim, head_v_dim in ((8, 256, 128), (8, 64, 192)):
+            with self.subTest(head_k_dim=head_k_dim, head_v_dim=head_v_dim):
+                # An unowned fourth slot follows the three requests' slots.
+                self._build(
+                    num_k_heads=num_k_heads,
+                    head_k_dim=head_k_dim,
+                    head_v_dim=head_v_dim,
+                    runner_batch_size=4,
+                )
+                out_ref, conv_ref, ssm_ref, _, _ = self._forward(False)
+                out, conv, ssm, calls, _ = self._forward(True)
+                self.assertTrue(torch.equal(ssm, ssm_ref))
+                self.assertTrue(torch.equal(conv, conv_ref))
+                self.assertTrue(torch.equal(out, out_ref))
+                self.assertEqual(calls, 0)
 
 
 class TestQwen38GDNPrologueKernelSupport(CustomTestCase):

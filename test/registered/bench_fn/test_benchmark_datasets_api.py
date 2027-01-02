@@ -43,6 +43,7 @@ from sglang.benchmark.datasets.generated_shared_prefix import (
 )
 from sglang.benchmark.datasets.image import (
     ImageDataset,
+    get_image_token_id,
     create_mm_data_row,
     parse_random_image_resolution,
     resolve_image_placeholder,
@@ -568,6 +569,37 @@ class TestBenchmarkDatasetsAPI(CustomTestCase):
         self.assertEqual(len(rows), 2)
         self.assertTrue(all(isinstance(row, DatasetRow) for row in rows))
         self.assertTrue(all(row.image_data for row in rows))
+
+    def test_image_sampler_excludes_image_token_id_from_text(self):
+        image_token_id = 100
+        rows = sample_image_requests(
+            num_requests=4,
+            image_count=1,
+            input_len=4000,
+            output_len=4,
+            range_ratio=1.0,
+            processor=self.processor,
+            image_content="blank",
+            image_format="png",
+            image_resolution="8x8",
+            backend="sglang-oai-chat",
+            random_image_count=False,
+            image_token_id=image_token_id,
+        )
+        for row in rows:
+            ids = self.tokenizer.encode(row.prompt, add_special_tokens=False)
+            self.assertNotIn(image_token_id, ids)
+
+    def test_get_image_token_id_reads_config_for_bare_tokenizer(self):
+        with patch(
+            "sglang.benchmark.datasets.image.AutoConfig.from_pretrained",
+            return_value=SimpleNamespace(image_token_id=7),
+        ) as from_pretrained:
+            # A checkpoint without a multimodal processor loads as a bare tokenizer.
+            self.assertEqual(get_image_token_id(self.tokenizer, "test-model"), 7)
+            # A real processor keeps its own (here unset) image token id.
+            self.assertIsNone(get_image_token_id(self.processor, "test-model"))
+        from_pretrained.assert_called_once_with("test-model", trust_remote_code=True)
 
     def test_image_sampler_chat_backends_use_raw_prompt(self):
         for backend in ("sglang-oai-chat", "vllm-chat", "lmdeploy-chat"):
@@ -1670,12 +1702,53 @@ class _NoChatTemplateProcessor(DummyProcessor):
         return {"input_ids": _DummyTokenTensor(text_len + 4 * n)}
 
 
+class _NoPlaceholderProcessor(_NoChatTemplateProcessor):
+    """Exposes neither `image_token` nor `image_token_id`, so no placeholder resolves."""
+
+    def __init__(self, tokenizer):
+        super().__init__(tokenizer)
+        self.image_token = None
+
+
+_IMAGE_URL = "data:image/jpeg;base64,AAAA"
+
+# Emits the processor's own image token once per image, as a checkpoint shipping
+# chat_template.jinja does; this is the render the fallback is meant to keep.
+_MATCHING_TEMPLATE = (
+    "{% for message in messages %}{{ message['role'] }}:"
+    "{% if message['content'] is string %}{{ message['content'] }}{% else %}"
+    "{% for item in message['content'] %}"
+    "{% if item['type'] == 'text' %}{{ item['text'] }}{% else %}"
+    + _NoChatTemplateProcessor.IMAGE_TOKEN
+    + "{% endif %}{% endfor %}{% endif %}\n{% endfor %}"
+)
+
+# Has no image branch, so list content goes through str() and every data URL
+# lands in the rendered text.
+_STRINGIFYING_TEMPLATE = (
+    "{% for message in messages %}{{ message['role'] }}:"
+    "{{ message['content'] }}\n{% endfor %}"
+)
+
+
+def _tokenizer_with_template(chat_template: str) -> PreTrainedTokenizerFast:
+    tokenizer = create_lightweight_tokenizer()
+    tokenizer.chat_template = chat_template
+    return tokenizer
+
+
 class TestImagePlaceholderFallback(CustomTestCase):
     def setUp(self):
         self.tokenizer = create_lightweight_tokenizer()
         self.image = Image.new("RGB", (8, 8), (128, 128, 128))
 
-    def _row(self, processor, n_images, monkeypatched_render=None):
+    def _row(
+        self,
+        processor,
+        n_images,
+        monkeypatched_render=None,
+        backend="sglang-oai-chat",
+    ):
         original = image_module.render_with_tokenizer_template
         if monkeypatched_render is not None:
             image_module.render_with_tokenizer_template = monkeypatched_render
@@ -1683,10 +1756,10 @@ class TestImagePlaceholderFallback(CustomTestCase):
             return create_mm_data_row(
                 "hello world",
                 [self.image] * n_images,
-                ["data:image/jpeg;base64,AAAA"] * n_images,
+                [_IMAGE_URL] * n_images,
                 16,
                 processor,
-                "sglang-oai-chat",
+                backend,
             )
         finally:
             image_module.render_with_tokenizer_template = original
@@ -1721,6 +1794,29 @@ class TestImagePlaceholderFallback(CustomTestCase):
     def test_chat_backend_still_sends_raw_text(self):
         processor = _NoChatTemplateProcessor(self.tokenizer)
         self.assertEqual(self._row(processor, 1).prompt, "hello world")
+
+    def test_accepted_template_render_keeps_scaffolding_out_of_vision_count(self):
+        """A kept render sends the template's own placeholders and role scaffolding,
+        and the scaffolding cancels out of vision_prompt_len."""
+        processor = _NoChatTemplateProcessor(
+            _tokenizer_with_template(_MATCHING_TEMPLATE)
+        )
+        row = self._row(processor, 2, backend="sglang-native")
+        self.assertIn("user:", row.prompt)
+        self.assertEqual(row.prompt.count(_NoChatTemplateProcessor.IMAGE_TOKEN), 2)
+        # 4 vision tokens per placeholder; the identical "user:...\n" scaffolding
+        # is in both lengths, so their difference is purely vision.
+        self.assertEqual(row.vision_prompt_len, 8)
+
+    def test_render_embedding_the_image_payload_is_rejected(self):
+        """A template that stringifies list content must never put the image's data
+        URL into the prompt, which native /generate would send as request text."""
+        processor = _NoPlaceholderProcessor(
+            _tokenizer_with_template(_STRINGIFYING_TEMPLATE)
+        )
+        row = self._row(processor, 1, backend="sglang-native")
+        self.assertNotIn(_IMAGE_URL, row.prompt)
+        self.assertEqual(row.prompt, "<image>hello world")
 
 
 if __name__ == "__main__":

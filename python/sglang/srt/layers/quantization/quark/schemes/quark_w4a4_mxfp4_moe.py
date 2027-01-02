@@ -18,8 +18,10 @@ from sglang.srt.layers.quantization.dequantization import (
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.mxfp4 import (
+    _aiter_situ_uses_a4w4,
     _aiter_situ_uses_gu_interleaved_weights,
 )
+from sglang.srt.layers.quantization.mxfp8_input import batch_invariant_or_deterministic
 from sglang.srt.layers.quantization.online_quantization import CopyNumelCounter
 from sglang.srt.layers.quantization.quark.schemes import QuarkMoEScheme
 from sglang.srt.layers.quantization.quark.utils import Nvfp4SourceConfig
@@ -151,6 +153,13 @@ def _route_w4a16_experts(arch, topk_ids, topk_weights, num_experts):
 
 
 _TRITON_W4A16_NUM_WARPS = 8
+# The most rows gfx942 runs in moe.w4a16_experts_gfx942, which takes no more a call;
+# it measured faster than triton_kernels at every row count timed, from 1 to 64:
+# MiniMax-M3.1 at TP4 on MI300X, at TP2 and TP8 on MI325X.
+_W4A16_EXPERTS_GFX942_MAX_ROWS = 64
+# An expert's w13 rows as _process_weights_triton_w4a16 swizzles them: as loaded,
+# its gate rows, then its up rows. moe.w4a16_experts_gfx942 takes this order alone.
+_W4A16_W13_ROWS = "gate rows first"
 
 # gfx942 (MI300X / MI325X) tile overrides for the two W4A16 grouped GEMMs, keyed by
 # (num_experts, hidden_size, per-rank intermediate_size) and then by a token bucket.
@@ -209,6 +218,87 @@ _GFX942_W4A16_OPT_FLAGS = {
             2048: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
             4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
             8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+    },
+    # GLM-5.4 MXFP4 (256 routed experts, hidden 6144, top-8, plain SiLU) at TP4 (512) and
+    # TP8 (256). Down-projection buckets without a tile within tolerance keep the defaults.
+    (256, 6144, 512): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=8, split_k=1),
+            1024: dict(block_n=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_m=128, num_warps=4),
+            16384: dict(block_m=128, block_k=64, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=128, num_warps=4),
+            32: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            512: dict(block_m=16, block_n=128, block_k=256, num_warps=4, split_k=1),
+            1024: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: {},
+            16384: {},
+        },
+    },
+    (256, 6144, 256): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            1024: dict(block_n=128, block_k=128, num_warps=4, split_k=1),
+            2048: dict(block_m=64, block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64),
+            8192: dict(block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_k=64),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=64, num_warps=4),
+            32: dict(block_m=16, block_n=256),
+            128: dict(block_m=16, block_n=256),
+            512: dict(block_m=16, block_n=256),
+            1024: {},
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4),
+            8192: dict(block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=64, block_n=128, block_k=64, num_warps=4),
+        },
+    },
+    # Qwen3-Coder-480B-A35B MXFP4 (160 experts, hidden 6144, top-8) at TP4, swept on MI300X.
+    (160, 6144, 640): {
+        "w13": {
+            1: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            8: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            32: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            128: dict(block_m=16, block_n=64, block_k=256, num_warps=4),
+            512: dict(block_k=256),
+            1024: dict(block_n=128, num_warps=4),
+            2048: dict(block_n=128, num_warps=4),
+            4096: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_m=128, block_n=128, block_k=64, num_warps=4),
+            16384: dict(block_m=128, block_n=128, block_k=64, num_warps=4, split_k=1),
+        },
+        "w2": {
+            1: dict(block_m=16, block_n=64, num_warps=4),
+            8: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            32: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            128: dict(block_m=16, block_n=128, num_warps=4, split_k=1),
+            512: {},
+            1024: {},
+            2048: dict(block_n=128, block_k=64, num_warps=4),
+            4096: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
+            8192: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
             16384: dict(block_n=128, block_k=64, num_warps=4, split_k=1),
         },
     },
@@ -287,6 +377,17 @@ def _clamped_swiglu_oai(
     return gate * torch.sigmoid(alpha * gate) * (up + 1)
 
 
+def _clamped_silu_and_mul(
+    gate_up: torch.Tensor, intermediate_size: int, limit: float
+) -> torch.Tensor:
+    """silu(gate) * up over split gate/up halves, both clamped before the SiLU:
+    the swiglu_limit activation of GLM-5.3-Flash."""
+    gate_up = gate_up.view(-1, 2 * intermediate_size)
+    gate = gate_up[..., :intermediate_size].clamp(max=limit)
+    up = gate_up[..., intermediate_size:].clamp(min=-limit, max=limit)
+    return torch.nn.functional.silu(gate) * up
+
+
 def _swizzle_mxfp4(quant_tensor, scale, num_warps):
     """Convert packed MXFP4 weights and their scales to the triton_kernels matmul
     layouts. triton_kernels comes from the ROCm image, not the sglang-kernel wheel."""
@@ -334,6 +435,10 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         self.static_input_scales = not self.input_quant.get("is_dynamic")
         self.with_bias = False
+        # Set where the W4A16 weights are processed, on gfx942, for a covered layer.
+        self._w4a16_experts = None
+        # Per-expert GEMM biases of the W4A16 path (gpt-oss has them), else None.
+        self._w13_bias = self._w2_bias = None
 
         if not self.is_checkpoint_mxfp4_serialized:
             if not is_gfx95_supported():
@@ -1177,18 +1282,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             return 0
         return getattr(layer, "intermediate_pad", 0)
 
-    def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
-        """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
+    def _shuffle_a16w4(self, layer: torch.nn.Module, gate_up: bool) -> None:
+        """Preshuffle for the A16W4 / A8W4 kernels: w13 gate/up-interleaved
+        when ``gate_up`` (A8W4, deterministic mode), separated otherwise (A16W4).
 
         Scales stay 2-D; opus_moe rejects the 3-D form the a4w4 path keeps.
         """
         num_experts = layer.w13_weight_scale.shape[0]
 
-        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, True)
+        layer.w13_weight.data = shuffle_weight_a16w4(layer.w13_weight, 16, gate_up)
         w13_weight_scale = shuffle_scale_a16w4(
             layer.w13_weight_scale.view(-1, layer.w13_weight_scale.shape[-1]),
             num_experts,
-            True,
+            gate_up,
         )
         layer.w2_weight.data = shuffle_weight_a16w4(layer.w2_weight, 16, False)
         w2_weight_scale = shuffle_scale_a16w4(
@@ -1201,6 +1307,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         # and aiter's fused_moe selects the preshuffle_on kernel family.
         layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
+        # apply_weights passes the matching gate_mode.
+        layer.w13_gu_interleaved = gate_up
 
         layer.w13_weight_scale = torch.nn.Parameter(
             w13_weight_scale, requires_grad=False
@@ -1244,16 +1352,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             assert layer.w13_weight_scale.dtype == torch.uint8
             assert layer.w2_weight_scale.dtype == torch.uint8
 
-        # AITER picks the SiTUv2 activation dtype at runtime: A8W4 and the
-        # A16W4 default read the preshuffled GU-interleaved layout, only A4W4
-        # reads the separated layout below. The mxfp4 MoE method agrees.
+        # AITER picks the SiTUv2 activation dtype at runtime. A8W4 reads the
+        # GU-interleaved layout and the A16W4 default the separated one, both
+        # with 2-D scales from _shuffle_a16w4. A4W4 takes the generic path
+        # below. The mxfp4 MoE method agrees.
         if (
             _is_shuffle_moe_mxfp4
             and not _is_gfx1250
             and layer.moe_runner_config.activation == "situ"
-            and _aiter_situ_uses_gu_interleaved_weights()
+            and not _aiter_situ_uses_a4w4()
         ):
-            self._shuffle_gu_interleaved(layer)
+            self._shuffle_a16w4(
+                layer, gate_up=_aiter_situ_uses_gu_interleaved_weights()
+            )
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     build_dispatcher_quant_config(
@@ -1270,8 +1381,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             and not _is_gfx1250
             and self._runs_aiter_deterministic_moe(layer)
         ):
-            self._shuffle_gu_interleaved(layer)
-            layer.w13_gu_interleaved = True
+            self._shuffle_a16w4(layer, gate_up=True)
             if hasattr(layer, "dispatcher"):
                 layer.dispatcher.set_quant_config(
                     {"weight_dtype": torch.float4_e2m1fn_x2}
@@ -1409,7 +1519,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
             # Quark checkpoints store gate and up projections as separate
             # contiguous row ranges. Keep that ordering for correctness, unless the
-            # weights were preshuffled GU-interleaved (deterministic mode).
+            # weights were preshuffled GU-interleaved (A8W4 SiTU, deterministic mode).
             _fused_moe_kwargs = {
                 "gate_mode": (
                     GateMode.INTERLEAVE.value
@@ -1467,29 +1577,33 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 "Disable --moe-a2a-backend for this path."
             )
         # Resolve the activation once, here, so the eager forward does no per-call
-        # work. The clamped SwiGLU-OAI (up + 1) bias is correct only for the
-        # OpenAI variant, which sets gemm1_alpha; a clamp configured without an
-        # alpha is a different mode and is not supported (it would wrongly apply
-        # the +1 bias, e.g. gate=1, up=0 -> ~0.846 instead of 0).
-        clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
+        # work. With gemm1_alpha a clamp is SwiGLU-OAI. Without it, swiglu_limit
+        # clamps the gate before the SiLU (GLM-5.3-Flash), while gemm1_clamp_limit
+        # alone clamps after it (Ling-3), which this path does not implement.
         alpha = cfg.gemm1_alpha
-        if clamp_limit and alpha is None:
+        if alpha is None and cfg.gemm1_clamp_limit and not cfg.swiglu_limit:
             raise NotImplementedError(
-                "W4A16 clamped MoE supports only the SwiGLU-OAI variant "
-                "(gemm1_alpha set); got a clamp with no alpha."
+                "W4A16 clamped MoE supports gemm1_clamp_limit only with gemm1_alpha "
+                "(SwiGLU-OAI); without it, only swiglu_limit is supported."
             )
+        if alpha is None:
+            clamp_limit = float(cfg.swiglu_limit or 0.0)
+        else:
+            clamp_limit = float(cfg.gemm1_clamp_limit or cfg.swiglu_limit or 0.0)
         self._w4a16_clamp_limit = clamp_limit
         self._w4a16_alpha = float(alpha) if alpha is not None else None
         logger.info_once(
-            "Quark MXFP4 MoE on consumer RDNA: no FP4 hardware, running the W4A4 MXFP4 "
-            "checkpoint as W4A16 (bf16 activations, MXFP4 weights upcast in "
-            "triton_kernels)."
+            f"Quark MXFP4 MoE on {_arch}: no FP4 MoE kernel, running the checkpoint as "
+            "W4A16 (bf16 activations, MXFP4 weights upcast in triton_kernels)."
         )
         self.num_experts = layer.w13_weight.shape[0]
         self.intermediate_size = layer.w13_weight.shape[1] // 2
         self._w4a16_tile_table = _w4a16_opt_flags_table(
             self.num_experts, layer.w2_weight.shape[1], self.intermediate_size
         )
+        # A change of the w13 row order below names its order here: the kernel reads
+        # the rows in place and cannot tell one order from another.
+        w13_rows = _W4A16_W13_ROWS
         precision_configs = []
         for name in ("w13", "w2"):
             weight, flex, scale = _swizzle_mxfp4(
@@ -1509,10 +1623,63 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                 )
             )
         self.w13_precision_config, self.w2_precision_config = precision_configs
+        for name in ("w13", "w2"):
+            bias = getattr(layer, f"{name}_weight_bias", None)
+            setattr(self, f"_{name}_bias", None if bias is None else bias.data)
+        # Holds the swizzled tensors' addresses: build it again if one is replaced.
+        self._w4a16_experts = self._prepare_w4a16_experts_gfx942(
+            layer, w13_rows=w13_rows
+        )
+        if self._w4a16_experts is not None:
+            # The table can be allocated in the memory saver's weights region: as a
+            # buffer it is restored in place when the weights resume without a backup.
+            layer.register_buffer(
+                "w4a16_sigmoid_table", self._w4a16_experts.sigmoid, persistent=False
+            )
         # The swizzled copies above own the data now; drop the loaded tensors.
         for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
             delattr(layer, name)
         torch.cuda.empty_cache()
+
+    def _prepare_w4a16_experts_gfx942(self, layer: torch.nn.Module, *, w13_rows: str):
+        cfg = self.moe_runner_config
+        # The kernel supports only clamped SwiGLU-OAI without bias and takes
+        # top_k routed columns alone. Its sums follow the batch's routing, so
+        # deterministic inference skips it.
+        if (
+            _arch != "gfx942"
+            or not self._w4a16_clamp_limit
+            or self._w4a16_alpha is None
+            or cfg.num_fused_shared_experts
+            or self._w13_bias is not None
+            or self._w2_bias is not None
+            or batch_invariant_or_deterministic()
+        ):
+            return None
+        from sglang.kernels.ops.moe.w4a16_experts_gfx942 import MAX_ROWS, prepare
+
+        assert _W4A16_EXPERTS_GFX942_MAX_ROWS <= MAX_ROWS
+        experts = prepare(
+            w13=self.w13_triton_weight.storage.data,
+            s13=self.w13_precision_config.b_mx_scale.storage.data,
+            w2=self.w2_triton_weight.storage.data,
+            s2=self.w2_precision_config.b_mx_scale.storage.data,
+            w13_rows=w13_rows,
+            num_experts=self.num_experts,
+            # fp4x2: two K a byte
+            hidden_size=2 * layer.w13_weight.shape[2],
+            intermediate_size=self.intermediate_size,
+            top_k=cfg.top_k,
+            alpha=self._w4a16_alpha,
+            limit=self._w4a16_clamp_limit,
+        )
+        if experts is not None:
+            logger.info_once(
+                "Quark MXFP4 W4A16 on gfx942: batches of up to "
+                f"{_W4A16_EXPERTS_GFX942_MAX_ROWS} rows run in "
+                "moe.w4a16_experts_gfx942."
+            )
+        return experts
 
     def _apply_triton_w4a16(
         self, dispatch_output: StandardDispatchOutput
@@ -1533,6 +1700,26 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             # view(num_tokens, top_k, -1) cannot infer the hidden dim. Return the
             # empty combine input before the grouped GEMMs. x is (0, hidden_size).
             return StandardCombineInput(hidden_states=x)
+
+        # A batch of up to 64 rows, a decode step or a prefill that short,
+        # runs on gfx942 in a hand-written kernel over the same weights.
+        if (
+            self._w4a16_experts is not None
+            and num_tokens <= _W4A16_EXPERTS_GFX942_MAX_ROWS
+            and top_k == self.moe_runner_config.top_k
+            and x.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.moe.w4a16_experts_gfx942 import (
+                w4a16_experts_gfx942,
+            )
+
+            out = w4a16_experts_gfx942(
+                layer=self._w4a16_experts,
+                x=x,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+            )
+            return StandardCombineInput(hidden_states=out)
 
         # Expert-major routing for triton_kernels: row i of the grouped GEMM is flat
         # slot combine[i] (= token * top_k + j), sorted by expert id. Everything
@@ -1555,12 +1742,16 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         gate_up = w13_matmul(
             x,
             self.w13_triton_weight,
-            None,
+            self._w13_bias,
             a_ragged_metadata=ragged,
             gather_indx=gather,
             precision_config=self.w13_precision_config,
         )
-        if self._w4a16_clamp_limit:
+        if self._w4a16_clamp_limit and self._w4a16_alpha is None:
+            act = _clamped_silu_and_mul(
+                gate_up, self.intermediate_size, self._w4a16_clamp_limit
+            ).to(x.dtype)
+        elif self._w4a16_clamp_limit:
             act = _clamped_swiglu_oai(
                 gate_up,
                 self.intermediate_size,
@@ -1577,7 +1768,7 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         out = w2_matmul(
             act,
             self.w2_triton_weight,
-            None,
+            self._w2_bias,
             a_ragged_metadata=ragged,
             scatter_indx=combine,
             gammas=gammas,

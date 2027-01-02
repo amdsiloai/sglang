@@ -419,6 +419,8 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
         hidden = 8
 
         class _StubModel:
+            use_data_parallel = False
+            _encode_spans = DeepseekV4ForCausalLM._encode_spans
             config = SimpleNamespace(vision_downsample_ratio=3, hidden_size=hidden)
             image_start = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
             image_newline = torch.zeros(hidden, device=device, dtype=torch.bfloat16)
@@ -426,7 +428,7 @@ class TestDeepseekV41ImageProcessor(CustomTestCase):
             vit_graph_runner = None
             _encode_image = DeepseekV4ForCausalLM._encode_image
 
-            def vision(self, patches, h, w):
+            def vision(self, patches, h, w, inputs=None):
                 seen_patches.append(patches.cpu())
                 return patches
 
