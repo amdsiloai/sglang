@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from sglang.srt.arg_groups.engram_config import (
     EngramConfig,
     EngramLookup,
+    EngramPlacement,
     EngramPoolConfig,
     EngramReplication,
     cols_per_rank,
@@ -18,6 +19,9 @@ from sglang.srt.arg_groups.model_override_base import (
     resolved_view,
     resolving_view,
 )
+from sglang.srt.arg_groups.model_overrides.deepseek_v4 import (
+    deepseek_v4_attention_is_tensor_parallel,
+)
 from sglang.srt.arg_groups.overrides import (
     _deepseek_v4_kv_cache_dtype,
     declare_resolution,
@@ -27,7 +31,6 @@ from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.runtime_context import (
     attn_dp_enabled_of,
-    derive_attn_tp_size,
     get_platform,
 )
 from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
@@ -46,32 +49,6 @@ def _is_npu_arch35() -> bool:
     return is_npu_arch35()
 
 
-def _attention_is_tensor_parallel(cfg) -> bool:
-    # validate_deepseek_v4_cp sets attn_cp_size to the whole TP group after this runs.
-    if cfg.enable_prefill_cp:
-        return False
-    attn_tp_size = derive_attn_tp_size(
-        tp_size=cfg.tp_size,
-        attn_cp_size=cfg.attn_cp_size,
-        attn_dp_size=cfg.attn_dp_size,
-    )
-    return attn_tp_size > 1
-
-
-def _warn_dp_breakable_prefill_on_hip(cfg) -> None:
-    if (
-        get_platform().is_hip
-        and attn_dp_enabled_of(cfg)
-        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
-    ):
-        logger.warning(
-            "DP attention with --cuda-graph-backend-prefill breakable pads every "
-            "DP rank to one shared prefill graph bucket; on ROCm this can be "
-            "slower than eager prefill for long inputs. Use "
-            "--cuda-graph-backend-prefill disabled if prefill throughput matters."
-        )
-
-
 def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
     from sglang.srt.utils.device import is_sm100_supported
 
@@ -83,7 +60,10 @@ def _default_dsv4_attention_backend(server_args: ServerArgs) -> str:
         or not is_sm100_supported()
         or cfg.kv_cache_dtype != "fp8_e4m3"
         # MegaAttention pads each rank to a 64-head tile under attention TP.
-        or (cfg.disaggregation_mode == "null" and _attention_is_tensor_parallel(cfg))
+        or (
+            cfg.disaggregation_mode == "null"
+            and deepseek_v4_attention_is_tensor_parallel(cfg)
+        )
         or (layout.is_set() and layout.get().lower() not in ("auto", "v41", "v41_new"))
     ):
         return "flashmla"
@@ -121,11 +101,20 @@ def _resolve_engram_config(server_args: ServerArgs) -> None:
             "--engram-config: lookup 'all_gather' needs ROCm on gfx950, "
             "--tp-size above 1 and no DP attention."
         )
+    cp_all_to_all = (
+        config.lookup == EngramLookup.ALL_TO_ALL
+        and cfg.enable_prefill_cp
+        and cfg.tp_size > 1
+        and cfg.attn_dp_size == 1
+        and config.placement == EngramPlacement.CPU
+        and config.replication == EngramReplication.NONE
+    )
     if config.lookup in (EngramLookup.REDUCE_SCATTER, EngramLookup.ALL_TO_ALL) and (
-        cfg.attn_dp_size <= 1 or not get_platform().is_cuda
+        (cfg.attn_dp_size <= 1 and not cp_all_to_all) or not get_platform().is_cuda
     ):
         raise ValueError(
-            f"--engram-config: lookup {config.lookup!r} applies to DP attention on CUDA."
+            f"--engram-config: lookup {config.lookup!r} needs DP attention on CUDA "
+            "or, for all_to_all, TP-sized prefill CP with per-rank CPU tables."
         )
     if config.lookup in (EngramLookup.ALL_TO_ALL, EngramLookup.ALL_GATHER):
         text_config = model_config_of(server_args).hf_text_config
@@ -489,7 +478,29 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "both servers use the same block size and target/draft KV layout."
             )
 
-    _warn_dp_breakable_prefill_on_hip(cfg)
+    if cfg.enable_decoder_swa_bounded_replay and is_npu() and not _is_npu_arch35():
+        if (
+            cfg.cuda_graph_config.prefill.backend != Backend.DISABLED
+            or cfg.enable_prefill_cp
+            or cfg.attn_cp_size != 1
+            or cfg.dcp_size != 1
+            or cfg.enable_mixed_chunk
+            or lora
+            or cfg.disaggregation_mode == "decode"
+        ):
+            raise ValueError(
+                "Ascend decoder SWA bounded replay requires eager prefill without "
+                "CP, mixed chunks or LoRA. Enable it on the prefill server only."
+            )
+        if attn_dp_enabled_of(cfg) and cfg.moe_a2a_backend not in (
+            "none",
+            "ascend_ops",
+        ):
+            raise ValueError(
+                "Ascend decoder SWA replay with DP requires none or ascend_ops"
+            )
+        return
+
     incompatible = (
         (
             "LoRA without --lora-backend triton_v2",
